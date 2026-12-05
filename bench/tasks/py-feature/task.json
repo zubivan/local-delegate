@@ -1,0 +1,4 @@
+{"mode": "edit",
+ "prompt": "Implement `parse_ini` in ini.py exactly as its docstring specifies (replace the NotImplementedError). Add your own unittest tests in test_ini.py covering the spec, and make sure `python3 -m unittest -q` passes.",
+ "allow_commands": ["python3 -m unittest", "python3"],
+ "verify": ["python3", "-m", "unittest", "-q"]}

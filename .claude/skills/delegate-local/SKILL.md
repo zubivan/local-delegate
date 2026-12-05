@@ -1,0 +1,57 @@
+---
+name: delegate-local
+description: Offload work to the local model on this Mac via the local-delegate MCP tools (local_ask, local_task). Use when a task involves reading large files/logs you only need a summary of, bulk or mechanical edits, writing tests to a clear spec, fixing lint/type/test failures, or answering "where/how is X done in this codebase" questions — anything well-specified and verifiable where your own tokens/context would mostly be spent on grunt work.
+---
+
+# Delegating to the local model
+
+A local model (default alias `ld-coder`, see `local_status`) runs on this Mac's GPU. It is free,
+private, and fast (~1,300 tok/s prefill, ~90 tok/s decode), and roughly a strong mid-2025 frontier model at
+well-specified coding work. It is **not** as good as you at ambiguous design, subtle debugging,
+or judgement calls. Treat it as a capable junior engineer: crisp instructions in, verified output out.
+
+## Choose the tool
+
+| Situation | Tool |
+|---|---|
+| Summarise / explain / extract from files you have not read yet | `local_ask` with `files` (contents never enter your context) |
+| Draft text: docs, commit message, changelog, test cases from a spec | `local_ask` |
+| "Where/how does this codebase do X?" needing several greps and reads | `local_task` mode `read` |
+| Mechanical multi-file edit, rename, pattern migration | `local_task` mode `edit` |
+| Make failing tests / build / lints pass with a clear target | `local_task` mode `edit` |
+| Implement a function/module from a precise spec + tests | `local_task` mode `edit` |
+| Architecture, API design, security-sensitive code, vague bugs | **do it yourself** |
+
+## How to write the delegation
+
+1. **Self-contained.** The worker sees none of your conversation. Include the goal, the relevant
+   paths, constraints ("don't change the public API"), and conventions.
+2. **Acceptance criteria + a verification command** (`cargo test -q`, `npm test`, `pytest -x`). In edit mode
+   the worker runs shell commands in an OS sandbox (writes confined to `cwd`, **no network**: make sure
+   dependencies are already fetched/built).
+3. **Scope it.** One coherent task per call. Split big jobs into several calls (they can run in parallel
+   if Ollama has `OLLAMA_NUM_PARALLEL>=2`).
+4. **Ask for the output shape you want** ("report as a bullet list of path:line — finding").
+
+## After it returns
+
+- `local_task` returns the worker's report plus `git status`/diffstat. **Review the diff** (`git diff`)
+  before building on it, and re-run the verification command yourself. A clean tree before delegating
+  makes this trivial.
+- If it failed or half-did the job, either fix the remainder yourself or re-delegate with a sharper
+  prompt that quotes the specific failure. Do not loop more than twice; take over instead.
+- Results report `[... turns=N secs in=... out=...]`. Use this to calibrate what is worth delegating.
+
+## Examples
+
+```
+local_ask  prompt="List every public function with a one-line summary, as path:line — summary"
+           files=["src/**/*.rs"]  cwd="/abs/repo"
+
+local_task task="Add unit tests for parse_duration in src/time.rs covering empty input, each unit,
+                 combined units, overflow and malformed strings. All tests must pass: cargo test -q time::"
+           cwd="/abs/repo"  mode="edit"
+
+local_task task="Which code paths can write to the audit log, and which env vars or flags disable them?
+                 Answer with path:line references."  cwd="/abs/repo"
+```

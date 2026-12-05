@@ -1,0 +1,109 @@
+//! Server-side file attachment: paths, globs and `path:START-END` line ranges.
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+
+fn parse_range(spec: &str) -> (&str, Option<(usize, usize)>) {
+    if let Some((p, r)) = spec.rsplit_once(':') {
+        let (a, b) = r.split_once('-').unwrap_or((r, r));
+        if let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) {
+            return (p, Some((a, b)));
+        }
+    }
+    (spec, None)
+}
+
+fn expand(path: &str, base: &Path) -> PathBuf {
+    let p = match path.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest),
+        None => PathBuf::from(path),
+    };
+    if p.is_absolute() { p } else { base.join(p) }
+}
+
+/// Returns (attachment blob, notes about missing/truncated files).
+pub fn read_files(specs: &[String], base: &Path, budget: usize) -> (String, Vec<String>) {
+    let mut parts = Vec::new();
+    let mut notes = Vec::new();
+    let mut total = 0usize;
+    for spec in specs {
+        let (path_s, range) = parse_range(spec);
+        let p = expand(path_s, base);
+        let matches: Vec<PathBuf> = if path_s.contains(['*', '?', '[']) {
+            glob::glob(&p.to_string_lossy())
+                .map(|g| g.filter_map(Result::ok).collect())
+                .unwrap_or_default()
+        } else {
+            vec![p]
+        };
+        if matches.is_empty() {
+            notes.push(format!("no match: {spec}"));
+        }
+        for m in matches {
+            if m.is_dir() {
+                continue;
+            }
+            let text = match std::fs::read(&m) {
+                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Err(e) => {
+                    notes.push(format!("unreadable {}: {e}", m.display()));
+                    continue;
+                }
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            let (start, slice) = match range {
+                Some((a, b)) => {
+                    let a = a.max(1);
+                    let lo = (a - 1).min(lines.len());
+                    let hi = b.min(lines.len()).max(lo);
+                    (a, &lines[lo..hi])
+                }
+                None => (1, &lines[..]),
+            };
+            let mut body = String::new();
+            for (i, l) in slice.iter().enumerate() {
+                let _ = writeln!(body, "{}\t{l}", start + i);
+            }
+            if total + body.len() > budget {
+                notes.push(format!("truncated at {} (attachment budget {budget} chars)", m.display()));
+                let mut cut = budget.saturating_sub(total);
+                while !body.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                body.truncate(cut);
+            }
+            total += body.len();
+            let shown = m.strip_prefix(base).unwrap_or(&m).display().to_string();
+            let attr = range.map(|(a, b)| format!(" lines=\"{a}-{b}\"")).unwrap_or_default();
+            parts.push(format!("<file path=\"{shown}\"{attr}>\n{body}</file>"));
+            if total >= budget {
+                return (parts.join("\n\n"), notes);
+            }
+        }
+    }
+    (parts.join("\n\n"), notes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range("a.rs:10-20"), ("a.rs", Some((10, 20))));
+        assert_eq!(parse_range("a.rs:7"), ("a.rs", Some((7, 7))));
+        assert_eq!(parse_range("a.rs"), ("a.rs", None));
+        assert_eq!(parse_range("C:weird"), ("C:weird", None));
+    }
+
+    #[test]
+    fn reads_range_and_budget() {
+        let dir = std::env::temp_dir().join(format!("ld-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.txt"), "a\nb\nc\nd\n").unwrap();
+        let (blob, notes) = read_files(&["x.txt:2-3".into(), "nope.txt".into()], &dir, 10_000);
+        assert!(blob.contains("2\tb\n3\tc\n") && !blob.contains("\ta\n"), "{blob}");
+        assert_eq!(notes.len(), 1);
+        let (_, notes) = read_files(&["*.txt".into()], &dir, 3);
+        assert!(notes[0].contains("truncated"));
+    }
+}

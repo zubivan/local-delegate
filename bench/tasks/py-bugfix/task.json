@@ -1,0 +1,4 @@
+{"mode": "edit",
+ "prompt": "The tests in test_stats.py fail. Fix the bugs in stats.py (not the tests) so that `python3 -m unittest -q` passes. Keep the public API unchanged; every function must raise ValueError on empty input.",
+ "allow_commands": ["python3 -m unittest", "python3"],
+ "verify": ["python3", "-m", "unittest", "-q"]}

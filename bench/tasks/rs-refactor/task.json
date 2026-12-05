@@ -1,0 +1,5 @@
+{"mode": "edit",
+ "prompt": "Refactor config loading in this Rust crate so it never panics. Change `parse_config` in src/config.rs to return `Result<Config, ConfigError>`, where `ConfigError` is a new public enum in src/config.rs with exactly these variants: `MissingKey(String)` (the missing key name), `BadNumber { key: String, value: String }`, and `UnknownKey(String)`. Implement std::fmt::Display and std::error::Error for it. Update every caller (src/main.rs, src/lib.rs) and the existing tests accordingly; main should print the error and exit with code 2. `cargo test` must pass with no warnings.",
+ "allow_commands": ["cargo test", "cargo build", "cargo check"],
+ "verify": ["cargo", "test", "-q"],
+ "timeout_s": 900}

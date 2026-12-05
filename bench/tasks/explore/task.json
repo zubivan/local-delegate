@@ -1,0 +1,4 @@
+{"mode": "read",
+ "prompt": "Answer these questions about this codebase, citing file paths: (1) Which environment variable disables audit logging, and what is the name of the function that checks it? (2) What is the maximum number of retry attempts for outbound webhooks, and in which file is that limit defined? (3) Which HTTP endpoint path deletes a project?",
+ "allow_commands": [],
+ "expect_all": ["SVC_AUDIT_OFF", "audit_enabled", "7", "infra/backoff.py", "/v2/projects/{pid}/purge"]}

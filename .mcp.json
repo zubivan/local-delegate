@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "local-delegate": {
+      "command": "${HOME}/.cargo/bin/ldg",
+      "args": ["mcp"],
+      "env": {
+        "LOCAL_DELEGATE_LOG": "${HOME}/.local/state/local-delegate.jsonl"
+      }
+    }
+  }
+}

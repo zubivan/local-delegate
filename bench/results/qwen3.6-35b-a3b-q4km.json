@@ -1,0 +1,139 @@
+{
+  "qwen3.6:35b-a3b": {
+    "agent": {
+      "explore": {
+        "denials": [],
+        "in_tokens": 9429,
+        "ok": true,
+        "out_tokens": 1231,
+        "secs": 17.0,
+        "status": "success",
+        "turns": 8,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796506331525475000"
+      },
+      "passed": 3,
+      "py-bugfix": {
+        "denials": [],
+        "in_tokens": 64808,
+        "ok": false,
+        "out_tokens": 5071,
+        "secs": 67.0,
+        "status": "success",
+        "turns": 12,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796506348392915000"
+      },
+      "py-feature": {
+        "denials": [
+          "Bash({\"command\":\"base64 -d << 'B64' > /tmp/write_ini.py\\naW1wb3J0IHRleHR3cmFwCgpjb250ZW50ID0gdGV4dHdyYXAu)",
+          "Bash({\"command\":\"cat > /private/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-17965)",
+          "Bash({\"command\":\"cat > /tmp/gen_ini.py << 'GENEOF'\\n#!/usr/bin/env python3\\nDQ = '\\\"'  # double quote\\nBS)",
+          "Bash({\"command\":\"cat > run_tests.py << 'TESTEOF'\\nimport sys\\nsys.path.insert(0, '.')\\nimport ini\\n\\ntest)",
+          "Bash({\"command\":\"grep -n ']$' test_ini.py\",\"description\":\"Find all lines ending with ]\"})",
+          "Bash({\"command\":\"python3 -c \\\"\\ncontent = '''\\\\x22\\\\x22\\\\x22Tiny INI parser.\\\\x22\\\\x22\\\\x22\\n\\n\\nclass Pa)",
+          "Bash({\"command\":\"python3 -c \\\"\\nimport ini\\n# Test basic parsing\\ntext = '''[database]\\nhost = localhost\\)",
+          "Bash({\"command\":\"python3 -c \\\"\\nimport sys; sys.path.insert(0,'.'); import ini\\n\\n# Test 1: Basic parsing)",
+          "Bash({\"command\":\"python3 << 'HEREDOC'\\nimport textwrap\\n\\ncontent = textwrap.dedent('''\\\\\\n\\\"\\\"\\\"Tiny INI)"
+        ],
+        "in_tokens": 499232,
+        "ok": false,
+        "out_tokens": 22351,
+        "secs": 332.0,
+        "status": "error_max_turns",
+        "turns": 31,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796506415055144000"
+      },
+      "py-rename": {
+        "denials": [],
+        "in_tokens": 60369,
+        "ok": true,
+        "out_tokens": 4503,
+        "secs": 60.0,
+        "status": "success",
+        "turns": 22,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796506747542134000"
+      },
+      "rs-refactor": {
+        "denials": [
+          "Bash({\"command\":\"CARGO_TARGET_DIR=/tmp/cargo-target cargo run 2>&1; echo \\\"EXITCODE=$?\\\"\",\"timeout\":60000)",
+          "Bash({\"command\":\"cargo build 2>&1 && echo \\\"name=a\\\" > app.conf && ./target/debug/cfgdemo && echo \\\"--- m)",
+          "Bash({\"command\":\"echo \\\"name=a\\\" > /tmp/app.conf && cp app.conf /dev/null 2>/dev/null; true\",\"timeout\":50)",
+          "Bash({\"command\":\"echo \\\"name=a\\\" > app.conf && ./target/debug/cfgdemo 2>&1; echo \\\"exit=$?\\\"\",\"timeout\":1)"
+        ],
+        "in_tokens": 189596,
+        "ok": true,
+        "out_tokens": 6864,
+        "secs": 98.0,
+        "status": "success",
+        "turns": 23,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796506807486661000"
+      },
+      "total": 5,
+      "total_secs": 574.0
+    },
+    "quality": {
+      "extract-json": {
+        "ok": true,
+        "out_tokens": 26,
+        "secs": 0.5
+      },
+      "passed": 3,
+      "review": {
+        "ok": false,
+        "out_tokens": 242,
+        "secs": 2.9
+      },
+      "rust-fn": {
+        "ok": true,
+        "out_tokens": 301,
+        "secs": 3.5
+      },
+      "total": 4,
+      "write-fn": {
+        "ok": true,
+        "out_tokens": 154,
+        "secs": 1.9
+      }
+    },
+    "speed": {
+      "context": 262144,
+      "decode_tok_s": 88.6,
+      "load_s": 4.8,
+      "prefill_1000": {
+        "tok_s": 1347.4,
+        "tokens": 1059,
+        "ttft_s": 0.79
+      },
+      "prefill_24000": {
+        "tok_s": 1114.8,
+        "tokens": 24601,
+        "ttft_s": 22.07
+      },
+      "prefill_8000": {
+        "tok_s": 1350.7,
+        "tokens": 8200,
+        "ttft_s": 6.07
+      },
+      "resident_gb": 28.8
+    },
+    "tools": {
+      "avg_latency_s": 0.9,
+      "fails": [
+        {
+          "calls": [
+            "grep({\"pattern\":\"parse_config\\\\(\"})"
+          ],
+          "prompt": "Find every place we call `parse_config(` in python files."
+        },
+        {
+          "calls": [
+            "read_file({\"path\":\"src/a.ts\"})",
+            "read_file({\"path\":\"src/b.ts\"})"
+          ],
+          "prompt": "In src/a.ts and src/b.ts replace the identifier foo_bar with fooBar (one occurrence in each)."
+        }
+      ],
+      "passed": 8,
+      "total": 10
+    }
+  }
+}

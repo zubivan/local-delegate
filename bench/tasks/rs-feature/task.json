@@ -1,0 +1,4 @@
+{"mode": "edit",
+ "prompt": "Implement `pub fn eval(expr: &str) -> Result<i64, EvalError>` in src/lib.rs (replace the todo!()). Grammar: integer literals (i64), binary + - * / with usual precedence and left associativity, unary minus (e.g. `-3`, `--3`, `2*-3`), parentheses, arbitrary whitespace. Integer division truncates toward zero. Errors (EvalError is already defined; do not change it): DivByZero; Overflow for any i64 overflow (use checked arithmetic, including literal parsing); Unexpected(pos) where pos is the 0-based byte offset of the first offending character, or expr.len() for unexpected end of input (e.g. empty input, `1+`, unclosed paren). Add unit tests. `cargo test` must pass with no warnings.",
+ "verify": ["cargo", "test", "-q"],
+ "timeout_s": 900}

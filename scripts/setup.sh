@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# One-shot setup for local delegation on Apple Silicon.
+#   scripts/setup.sh                 build+install ldg, pull models, create aliases
+#   scripts/setup.sh --register      ...and register the MCP server + symlink skills for all your projects
+#   scripts/setup.sh --server-env    ...and set recommended Ollama server env (restarts Ollama.app)
+# Override models: LD_SMART=<tag> LD_FAST=<tag> scripts/setup.sh
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SMART=${LD_SMART:-qwen3.6:35b-a3b-coding-nvfp4}
+FAST=${LD_FAST:-qwen3.6:35b-a3b-coding-nvfp4}
+REGISTER=0; SERVER_ENV=0
+for a in "$@"; do
+  case $a in
+    --register) REGISTER=1 ;;
+    --server-env) SERVER_ENV=1 ;;
+    *) echo "unknown flag $a"; exit 2 ;;
+  esac
+done
+
+say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
+
+command -v ollama >/dev/null || { echo "Install Ollama first: brew install --cask ollama"; exit 1; }
+curl -sf localhost:11434/api/version >/dev/null || { say "starting Ollama"; open -a Ollama; sleep 5; }
+ver=$(curl -s localhost:11434/api/version | sed -E 's/.*"([0-9.]+)".*/\1/')
+say "ollama $ver (MLX models need >= 0.19)"
+
+say "building ldg"
+cargo install --path "$ROOT" --locked --quiet
+LD="$HOME/.cargo/bin/ldg"
+
+if [[ $SERVER_ENV == 1 ]]; then
+  say "setting Ollama server env (launchctl; persists until reboot, re-run after reboot)"
+  # Keep the model warm: cold loads cost ~5-10s per delegation.
+  launchctl setenv OLLAMA_KEEP_ALIVE 30m
+  # Never hold two ~24 GB models at once on a 48 GB machine.
+  launchctl setenv OLLAMA_MAX_LOADED_MODELS 1
+  # Two parallel delegations share one loaded model (each gets its own KV slot).
+  launchctl setenv OLLAMA_NUM_PARALLEL 2
+  osascript -e 'quit app "Ollama"' 2>/dev/null || true; sleep 2; open -a Ollama; sleep 5
+fi
+
+for m in $(printf '%s\n' "$SMART" "$FAST" | sort -u); do
+  say "pulling $m"; ollama pull "$m"
+done
+
+mk() { # alias base modelfile
+  local tmp; tmp=$(mktemp)
+  sed "s|{{MODEL}}|$2|" "$ROOT/modelfiles/$3" > "$tmp"
+  ollama create "$1" -f "$tmp" >/dev/null && say "alias $1 -> $2"
+  rm -f "$tmp"
+}
+mk ld-coder "$SMART" ld-coder.Modelfile
+mk ld-fast "$FAST" ld-fast.Modelfile
+
+if [[ $REGISTER == 1 ]]; then
+  say "registering MCP server (user scope)"
+  claude mcp remove --scope user local-delegate >/dev/null 2>&1 || true
+  claude mcp add --scope user local-delegate \
+    -e LOCAL_DELEGATE_LOG="$HOME/.local/state/local-delegate.jsonl" -- "$LD" mcp
+  mkdir -p "$HOME/.local/state"
+  say "linking skills into ~/.claude/skills (the repo stays the source of truth)"
+  mkdir -p "$HOME/.claude/skills"
+  for d in "$ROOT"/.claude/skills/*/; do
+    n=$(basename "$d")
+    if [[ -e "$HOME/.claude/skills/$n" && ! -L "$HOME/.claude/skills/$n" ]]; then
+      echo "   skip $n: ~/.claude/skills/$n exists and is not a symlink"; continue
+    fi
+    ln -sfn "${d%/}" "$HOME/.claude/skills/$n" && echo "   $n"
+  done
+fi
+
+"$LD" status
+say "done. Try: ldg ask 'summarise this repo' -f 'src/*.rs'"

@@ -1,0 +1,346 @@
+//! The three delegation operations, shared by the CLI and the MCP server.
+use crate::{config::Config, files::read_files, ollama::Ollama};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+pub const MAX_FILE_CHARS: usize = 600_000; // ~150-180k tokens of attachments
+pub const MAX_TASK_SECS: u64 = 1800;
+
+const ASK_SYSTEM: &str = "You are a precise assistant working for a senior engineer. Answer exactly \
+what is asked, concisely, without preamble. When referring to code, cite path:line.";
+
+const READ_TOOLS: &[&str] = &["Read", "Grep", "Glob", "LS"];
+const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit"];
+// Server-side tools don't exist locally; subagents would just multiply local latency.
+const NEVER_TOOLS: &[&str] = &["WebSearch", "WebFetch", "Agent", "Task", "NotebookEdit"];
+
+/// Optional progress callback (MCP progress notifications).
+pub type Progress<'a> = Option<&'a (dyn Fn(String) + Sync)>;
+
+/// Run `f`, emitting a progress message every 10s while it runs.
+pub fn heartbeat<T>(progress: Progress, label: &str, f: impl FnOnce() -> T) -> T {
+    let done = AtomicBool::new(false);
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        if let Some(p) = progress {
+            let done = &done;
+            s.spawn(move || {
+                let mut next = 10;
+                while !done.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let el = t0.elapsed().as_secs();
+                    if el >= next {
+                        p(format!("{label}: {el}s"));
+                        next += 10;
+                    }
+                }
+            });
+        }
+        let r = f();
+        done.store(true, Ordering::Relaxed);
+        r
+    })
+}
+
+fn strs(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ ask
+pub fn ask(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
+    let model = cfg.resolve(a["model"].as_str());
+    let prompt = a["prompt"].as_str().context("`prompt` is required")?;
+    let base = match a["cwd"].as_str() {
+        Some(c) => PathBuf::from(c),
+        None => std::env::current_dir()?,
+    };
+    let (blob, notes) = read_files(&strs(&a["files"]), &base, MAX_FILE_CHARS);
+    let user = if blob.is_empty() { prompt.to_string() } else { format!("{blob}\n\n{prompt}") };
+    let mut body = json!({
+        "model": model,
+        "stream": false,
+        "think": a["think"].as_bool().unwrap_or(false),
+        "keep_alive": "30m",
+        "messages": [
+            {"role": "system", "content": a["system"].as_str().unwrap_or(ASK_SYSTEM)},
+            {"role": "user", "content": user},
+        ],
+        "options": {
+            "num_predict": a["max_tokens"].as_u64().unwrap_or(4096),
+            "temperature": a["temperature"].as_f64().unwrap_or(0.3),
+        },
+    });
+    if let Some(n) = a["num_ctx"].as_u64() {
+        body["options"]["num_ctx"] = n.into(); // note: changing num_ctx reloads the model
+    }
+    if a["json"].as_bool().unwrap_or(false) {
+        body["format"] = "json".into();
+    }
+    let ol = Ollama::new(&cfg.ollama, Duration::from_secs(MAX_TASK_SECS));
+    let t0 = Instant::now();
+    let r = heartbeat(progress, &format!("local_ask[{model}]"), || ol.chat(body))?;
+    let secs = t0.elapsed().as_secs_f64();
+    let text = r["message"]["content"].as_str().unwrap_or("").trim().to_string();
+    let (pin, pout) = (r["prompt_eval_count"].as_u64(), r["eval_count"].as_u64());
+    cfg.log(json!({"tool": "local_ask", "model": model, "in": pin, "out": pout, "secs": secs}));
+    let notes = if notes.is_empty() { String::new() } else { format!(" notes={}", notes.join("; ")) };
+    Ok(format!(
+        "{text}\n\n[local_ask model={model} in={} out={} {secs:.1}s{notes}]",
+        pin.unwrap_or(0),
+        pout.unwrap_or(0)
+    ))
+}
+
+// ------------------------------------------------------------------ task
+#[derive(Debug, Default)]
+pub struct TaskOutcome {
+    pub model: String,
+    pub mode: String,
+    pub result: String,
+    pub status: String,
+    pub turns: u64,
+    pub secs: f64,
+    pub in_tokens: u64,
+    pub out_tokens: u64,
+    pub changes: String,
+    pub denials: Vec<String>,
+    pub timed_out: bool,
+}
+
+impl TaskOutcome {
+    pub fn render(&self) -> String {
+        let mut s = self.result.trim().to_string();
+        if !self.changes.is_empty() {
+            s += &format!("\n\n[git changes]\n{}", self.changes.trim());
+        }
+        if !self.denials.is_empty() {
+            s += &format!("\n\n[denied tool calls]\n{}", self.denials.join("\n"));
+        }
+        s + &format!(
+            "\n\n[local_task model={} mode={} turns={} {:.0}s in={} out={} status={}]",
+            self.model, self.mode, self.turns, self.secs, self.in_tokens, self.out_tokens, self.status
+        )
+    }
+}
+
+fn git(cwd: &Path, args: &[&str]) -> Option<String> {
+    let o = Command::new("git").arg("-C").arg(cwd).args(args).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+pub fn task(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
+    Ok(task_run(cfg, a, progress)?.render())
+}
+
+pub fn task_run(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutcome> {
+    let model = cfg.resolve(a["model"].as_str());
+    let prompt = a["task"].as_str().context("`task` is required")?;
+    let cwd = PathBuf::from(a["cwd"].as_str().context("`cwd` is required")?);
+    let cwd = cwd.canonicalize().with_context(|| format!("cwd {}", cwd.display()))?;
+    if !cwd.is_dir() {
+        bail!("cwd is not a directory: {}", cwd.display());
+    }
+    let edit = a["mode"].as_str() == Some("edit");
+    let max_turns = a["max_turns"].as_u64().unwrap_or(if edit { 50 } else { 30 });
+    // Edit mode: any shell command, but inside Claude Code's OS sandbox (Seatbelt on macOS):
+    // writes confined to cwd (+ temp), no network. The allowlist still applies when sandbox=false.
+    let sandbox = edit && a["sandbox"].as_bool().unwrap_or(true);
+    let timeout = a["timeout_s"].as_u64().unwrap_or(900).min(MAX_TASK_SECS);
+
+    let mut allowed: Vec<String> = READ_TOOLS.iter().map(|s| s.to_string()).collect();
+    let mut disallowed: Vec<String> = NEVER_TOOLS.iter().map(|s| s.to_string()).collect();
+    for c in strs(&a["allow_commands"]) {
+        let c = c.trim_end_matches(['*', ' ']).to_string();
+        allowed.push(format!("Bash({c})"));
+        allowed.push(format!("Bash({c} *)"));
+    }
+    if edit {
+        allowed.extend(EDIT_TOOLS.iter().map(|s| s.to_string()));
+    } else {
+        disallowed.extend(EDIT_TOOLS.iter().map(|s| s.to_string()));
+    }
+    let guidance = format!(
+        "You are a delegated worker running on a local model. A supervising agent reads ONLY your final \
+message, so make it a complete, self-contained report: what you found or changed (file paths, line \
+numbers), how you verified it, and anything you could not do. Stay strictly within the task; do not \
+ask questions, make reasonable assumptions and state them. {}{}",
+        if edit {
+            "You may edit files under the working directory. Verify your changes (run the tests / build) \
+before finishing. Shell commands run in a sandbox: writes outside the working directory and network \
+access fail. Prefer the Edit/Write tools over shell redirection for changing files. "
+        } else {
+            "You are read-only: never attempt to modify anything. "
+        },
+        a["system"].as_str().unwrap_or("")
+    );
+
+    let mut cmd = Command::new(&cfg.claude);
+    cmd.current_dir(&cwd)
+        .args(["--bare", "-p", prompt, "--model", &model])
+        .args(["--output-format", "json", "--max-turns", &max_turns.to_string()])
+        .args(["--permission-mode", if edit { "acceptEdits" } else { "default" }])
+        .args(["--no-session-persistence", "--strict-mcp-config"])
+        .args(["--append-system-prompt", &guidance])
+        .args(if sandbox {
+            vec!["--settings", r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#]
+        } else {
+            vec![]
+        })
+        .arg("--allowedTools")
+        .args(&allowed)
+        .arg("--disallowedTools")
+        .args(&disallowed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, _) in std::env::vars() {
+        if k.starts_with("ANTHROPIC_") || k.starts_with("CLAUDE_CODE_") || k == "CLAUDECODE" {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.envs(cfg.claude_env(&model));
+
+    let before = git(&cwd, &["status", "--porcelain"]);
+    let t0 = Instant::now();
+    let (stdout, stderr, timed_out) = heartbeat(progress, &format!("local_task[{model}]"), || {
+        run_with_timeout(cmd, Duration::from_secs(timeout))
+    })?;
+    let secs = t0.elapsed().as_secs_f64();
+
+    let mut o = TaskOutcome {
+        model: model.clone(),
+        mode: if sandbox { "edit+sandbox" } else if edit { "edit" } else { "read" }.into(),
+        secs,
+        timed_out,
+        ..Default::default()
+    };
+    match serde_json::from_str::<Value>(&stdout) {
+        Ok(v) => {
+            o.result = v["result"].as_str().unwrap_or("").to_string();
+            o.status = v["subtype"].as_str().unwrap_or("?").to_string();
+            o.turns = v["num_turns"].as_u64().unwrap_or(0);
+            let u = &v["usage"];
+            o.in_tokens = u["input_tokens"].as_u64().unwrap_or(0) + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+            o.out_tokens = u["output_tokens"].as_u64().unwrap_or(0);
+            if let Some(d) = v["permission_denials"].as_array() {
+                let mut names: Vec<String> = d
+                    .iter()
+                    .map(|x| {
+                        let input = x["tool_input"].to_string();
+                        format!("{}({})", x["tool_name"].as_str().unwrap_or("?"), &input[..input.len().min(100)])
+                    })
+                    .collect();
+                names.sort();
+                names.dedup();
+                names.truncate(10);
+                o.denials = names;
+            }
+        }
+        Err(_) => {
+            o.status = if timed_out { "timeout".into() } else { "error".into() };
+            o.result = format!(
+                "local_task produced no JSON result{}.\nstdout tail: {}\nstderr tail: {}",
+                if timed_out { format!(" (timed out after {timeout}s; partial edits may be on disk)") } else { String::new() },
+                tail(&stdout, 1500),
+                tail(&stderr, 1500)
+            );
+        }
+    }
+    if o.timed_out {
+        o.status = "timeout".into();
+    }
+    let after = git(&cwd, &["status", "--porcelain"]);
+    if after.is_some() && after != before {
+        let stat = git(&cwd, &["diff", "--stat"]).unwrap_or_default();
+        o.changes = format!("{}\n{}", after.unwrap_or_default().trim_end(), stat.trim_end());
+    }
+    cfg.log(json!({"tool": "local_task", "model": o.model, "mode": o.mode, "turns": o.turns,
+                   "secs": o.secs, "status": o.status, "denials": o.denials.len()}));
+    Ok(o)
+}
+
+fn tail(s: &str, n: usize) -> &str {
+    let mut i = s.len().saturating_sub(n);
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    &s[i..]
+}
+
+/// Spawn, collect stdout/stderr on threads, kill after `timeout`.
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<(String, String, bool)> {
+    let mut child = cmd.spawn().context("spawning claude (set LOCAL_DELEGATE_CLAUDE?)")?;
+    let mut so = child.stdout.take().unwrap();
+    let mut se = child.stderr.take().unwrap();
+    let ho = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = so.read_to_string(&mut s);
+        s
+    });
+    let he = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = se.read_to_string(&mut s);
+        s
+    });
+    let t0 = Instant::now();
+    let mut timed_out = false;
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if t0.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            timed_out = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok((ho.join().unwrap_or_default(), he.join().unwrap_or_default(), timed_out))
+}
+
+// ------------------------------------------------------------------ status
+pub fn status(cfg: &Config) -> Result<String> {
+    let ol = Ollama::new(&cfg.ollama, Duration::from_secs(5));
+    let ver = ol.get("/api/version").map_err(|e| {
+        anyhow::anyhow!("Ollama unreachable at {}: {e}. Start it with `open -a Ollama`.", cfg.ollama)
+    })?;
+    let tags = ol.get("/api/tags")?;
+    let ps = ol.get("/api/ps")?;
+    let empty = vec![];
+    let models = tags["models"].as_array().unwrap_or(&empty);
+    let loaded = ps["models"].as_array().unwrap_or(&empty);
+    let have = |n: &str| models.iter().any(|m| m["name"] == n || m["name"] == format!("{n}:latest"));
+    let mut out = format!(
+        "ollama {} at {}\nclaude binary: {}\naliases: smart={}{}  fast={}{}\nmodels:\n",
+        ver["version"].as_str().unwrap_or("?"),
+        cfg.ollama,
+        cfg.claude,
+        cfg.model,
+        if have(&cfg.model) { "" } else { " (MISSING: run scripts/setup.sh)" },
+        cfg.fast_model,
+        if have(&cfg.fast_model) { "" } else { " (MISSING)" },
+    );
+    for m in models {
+        let name = m["name"].as_str().unwrap_or("?");
+        let d = &m["details"];
+        let l = loaded.iter().find(|x| x["name"] == name);
+        out += &format!(
+            "  {:44} {:5.1}GB {:>7} {:8}{}\n",
+            name,
+            m["size"].as_f64().unwrap_or(0.0) / 1e9,
+            d["parameter_size"].as_str().unwrap_or(""),
+            d["quantization_level"].as_str().unwrap_or(""),
+            l.map(|l| format!("  [loaded ctx={} {:.1}GB]", l["context_length"], l["size"].as_f64().unwrap_or(0.0) / 1e9))
+                .unwrap_or_default()
+        );
+    }
+    Ok(out)
+}

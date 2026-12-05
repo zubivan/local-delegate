@@ -1,0 +1,5 @@
+# Alias for the "fast" tier: quick one-shot jobs and Claude Code's background/"haiku" calls.
+FROM {{MODEL}}
+PARAMETER num_ctx 32768
+PARAMETER temperature 0.4
+PARAMETER presence_penalty 0

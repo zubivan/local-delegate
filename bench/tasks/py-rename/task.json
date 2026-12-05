@@ -1,0 +1,14 @@
+{
+ "mode": "edit",
+ "prompt": "Rename the function `get_usr` to `get_user` everywhere in this project (definition, all call sites, imports, __all__, docstrings and README), and rename its parameter `usr_id` to `user_id`. Do not rename any other function and do not change behaviour. Verify with `python3 -m unittest -q`.",
+ "allow_commands": [
+  "python3 -m unittest",
+  "grep",
+  "python3"
+ ],
+ "verify": [
+  "sh",
+  "-c",
+  "! grep -rnwE 'get_usr' . --include=*.py --include=*.md && python3 -m unittest -q"
+ ]
+}
