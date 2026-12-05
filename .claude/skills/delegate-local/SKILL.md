@@ -21,6 +21,7 @@ or judgement calls. Treat it as a capable junior engineer: crisp instructions in
 | Make failing tests / build / lints pass with a clear target | `local_task` mode `edit` |
 | Implement a function/module from a precise spec + tests | `local_task` mode `edit` |
 | Architecture, API design, security-sensitive code, vague bugs | **do it yourself** |
+| Session budget running low / user leaving, with work remaining | `handoff_start` (skill `handoff`) |
 
 ## How to write the delegation
 

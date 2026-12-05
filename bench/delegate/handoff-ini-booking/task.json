@@ -1,0 +1,1 @@
+{"verify": ["python3", "-m", "unittest", "-q"], "min_tasks": 2, "expect_verify": "unittest"}

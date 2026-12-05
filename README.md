@@ -23,7 +23,7 @@ Built and measured on an **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26,
 ## Quick start
 
 ```bash
-scripts/setup.sh --register --server-env
+scripts/setup.sh --register --server-env --hooks
 ```
 
 This does four things:
@@ -31,6 +31,7 @@ This does four things:
 2. Pulls the recommended model and creates the `ld-coder` and `ld-fast` aliases with tuned context and sampling.
 3. Sets Ollama keep-alive and parallelism.
 4. Registers the MCP server for all your Claude Code projects and symlinks the skills from `.claude/skills/`.
+5. With `--hooks`, installs the token-budget guard and status line into `~/.claude/settings.json`.
 
 In this repo, `.mcp.json` registers the server for the project automatically. Then, in any Claude Code
 session, try: *"use local_task to find where we parse config and list every key"*.
@@ -45,13 +46,41 @@ session, try: *"use local_task to find where we parse config and list every key"
 | `ldg task "…" --cwd repo [--edit]` | Agentic task: headless Claude Code driven by the local model |
 | `ldg claude` | Interactive Claude Code fully on the local model (every tier mapped to local aliases) |
 | `ldg status` | Models, aliases, what's loaded |
-| `ldg bench` | Benchmark harness: speed, tool calling, quality, and **agentic tasks graded by hidden tests** |
+| `ldg bench` | Benchmark harness: speed, tool calling, quality, **agentic tasks graded by hidden tests**, and **delegation** (can the model supervise and write executable handoff plans?) |
 | `bench/tasks/` | 7 agentic fixtures (bug fix, feature from spec, Rust refactor, Rust feature, rename, bug-report debugging, codebase Q&A) |
+| `bench/delegate/` | Delegation fixtures: the model must write a handoff plan, which is then executed and graded |
 | `bench/results/` | Raw JSON results |
-| `.claude/skills/` | `delegate-local` (when/how Claude should delegate), `evaluate-local-model`, `local-delegate-setup` |
+| `ldg handoff …`, `ldg hook …`, `ldg statusline`, `ldg install-hooks` | Handoff runs and the token-budget guard (below) |
+| `.claude/skills/` | `delegate-local`, `handoff`, `resume-handoff`, `evaluate-local-model`, `local-delegate-setup` |
 | `modelfiles/`, `scripts/setup.sh` | Alias definitions and installer |
 | `docs/landscape.md` | Survey: delegation patterns, runtimes, candidate models |
 | `docs/benchmarks.md` | Measurements and the model decision |
+
+## Never lose work to an exhausted session: handoff → local run → frontier resume
+
+```
+ Opus session ──(guard: ctx 85% / 5h-limit 90%)──► writes .ldg/plan.md ──► handoff_start
+                                                                               │ detached, caffeinated
+                                                                               ▼
+   worktree ~/.local/state/ldg/worktrees/<repo>-<id>, branch ldg/<id> (snapshot incl. uncommitted work)
+   for each task: sandboxed local_task → verify → (retry once with failure output) → commit → journal
+                                                                               │ macOS notification
+ next Opus session ◄──(SessionStart hook: "handoff awaits review")─────────────┘
+   handoff_status → review diff → fix → git merge --squash ldg/<id> → handoff_done
+```
+
+* **Plan format**: `ldg handoff template`: goal, context (the worker sees nothing else), prepare commands
+  (network allowed), verify commands, and `### [ ] T1: …` tasks. Statuses are updated in place (`[x]`, `[!]`, `[~]`).
+* **Guard**: `ldg install-hooks` adds, append-only with a backup, a status line that records
+  `context_window.used_percentage` and `rate_limits.five_hour/seven_day.used_percentage` per session (hooks
+  don't receive these), plus hooks:
+  * UserPromptSubmit / PostToolUse / Stop → `ldg hook guard` injects "prepare a plan" at 70% context or 80% of a
+    usage limit, and "hand off now" at 85% / 90%. At "now", Stop blocks so Claude must act. It fires once per
+    level and goes quiet when a run is already active. Thresholds: `LDG_CTX_WARN`, `LDG_CTX_HANDOFF`, `LDG_LIMIT_WARN`, `LDG_LIMIT_HANDOFF`.
+  * SessionStart → surfaces unreviewed runs; PreCompact → keeps handoff state in the compaction summary.
+  * An existing status line command is preserved: it is chained via `LDG_STATUSLINE_CHAIN`.
+* **CLI**: `ldg handoff start|status|list|stop|done|validate|template`. MCP: `handoff_start`, `handoff_status`, `handoff_done`.
+* Skills: `handoff` (how to write a plan a blind worker can execute) and `resume-handoff` (how to review and integrate).
 
 ## The tools
 
@@ -106,5 +135,7 @@ See [docs/benchmarks.md](docs/benchmarks.md).
 5. **Watch the defaults.** Some Ollama tags ship `presence_penalty 1.5` (bad for code), Claude Code assumes
    a 1M context for unknown models (set `CLAUDE_CODE_AUTO_COMPACT_WINDOW`), changing `num_ctx` per request
    reloads the model, and a binary named `ld` would shadow the system linker.
-6. **The supervisor must verify.** Local models still miss edge cases (e.g. nearest-rank percentile at
+6. **Contain runaway generations.** We observed one worker response loop for 26k tokens (5 minutes). Workers
+   run with `CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000` and `API_TIMEOUT_MS=300000`, and every task has a wall-clock budget.
+7. **The supervisor must verify.** Local models still miss edge cases (e.g. nearest-rank percentile at
    p=0). Delegate with a verification command, and have Claude review the diff.

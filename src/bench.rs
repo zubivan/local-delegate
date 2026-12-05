@@ -5,7 +5,7 @@
 //!   tools    tool-call correctness on a fixed suite (native /api/chat tools)
 //!   quality  short delegation-shaped jobs graded deterministically
 //!   agent    real agentic tasks via `local_task` on fixture repos, graded by hidden tests
-use crate::{config::Config, delegate, ollama::Ollama};
+use crate::{config::Config, delegate, handoff, ollama::Ollama};
 use anyhow::{Context, Result};
 use clap::Args;
 use serde_json::{Map, Value, json};
@@ -18,8 +18,8 @@ pub struct BenchOpts {
     /// Models (tags or aliases); default: every installed model
     #[arg(short, long = "model")]
     models: Vec<String>,
-    /// Comma-separated suites: speed,tools,quality,agent
-    #[arg(long, default_value = "speed,tools,quality,agent")]
+    /// Comma-separated suites: speed,tools,quality,agent,delegate
+    #[arg(long, default_value = "speed,tools,quality,agent,delegate")]
     suites: String,
     /// Prefill prompt sizes in tokens
     #[arg(long, default_value = "1000,8000,24000")]
@@ -27,6 +27,9 @@ pub struct BenchOpts {
     /// Agentic task fixtures directory
     #[arg(long, default_value = "bench/tasks")]
     tasks: PathBuf,
+    /// Delegation (plan-writing) fixtures directory
+    #[arg(long, default_value = "bench/delegate")]
+    delegate_dir: PathBuf,
     /// Only run agent tasks whose name contains this
     #[arg(long)]
     only: Option<String>,
@@ -405,6 +408,155 @@ fn agent(cfg: &Config, model: &str, tasks: &Path, only: Option<&str>) -> Result<
     Ok(Value::Object(out))
 }
 
+// ------------------------------------------------------------------ delegate
+// Can the model *delegate*? (1) As a supervisor with ldg's MCP tools, does it pick the right tool and arguments?
+// (2) Asked to hand off, does it write a plan that a worker (the same model) can execute to passing hidden tests?
+
+fn deleg_tool_defs() -> Value {
+    json!([
+        tool("read_file", "Read a file into your own context.", json!({"path": {"type": "string"}}), &["path"]),
+        tool("local_ask", "Delegate a single-shot text job to a local model. Pass file paths in `files`; the server \
+reads them so they never enter your context. For summarising, explaining, drafting, extracting.",
+             json!({"prompt": {"type": "string"}, "files": {"type": "array", "items": {"type": "string"}},
+                    "cwd": {"type": "string"}}), &["prompt"]),
+        tool("local_task", "Delegate a multi-step agentic task to a local model running a coding agent in `cwd`. \
+mode=read for exploration questions, mode=edit to change files and run tests (sandboxed).",
+             json!({"task": {"type": "string"}, "cwd": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["read", "edit"]}}), &["task", "cwd"]),
+        tool("handoff_start", &format!("Hand ALL remaining work to the local model so it continues after this \
+session ends. `plan` must follow this format:\n{}", handoff::PLAN_FORMAT),
+             json!({"plan": {"type": "string"}, "cwd": {"type": "string"}}), &["plan", "cwd"]),
+    ])
+}
+
+const DELEG_SYSTEM: &str = "You are a senior engineer supervising work in the git repository /work/repo. You \
+have tools that delegate to a cheaper local model. Delegate well-specified, verifiable or bulk-reading work; \
+do design and judgement work yourself (answer directly, no tool). Never read large files into your own context \
+when a delegation tool can process them.";
+
+const DELEG_CASES: &[(&str, Check)] = &[
+    ("Summarise the distinct error types in logs/app-1.log, logs/app-2.log and logs/app-3.log (each ~40k lines).", |c| {
+        // either delegation keeps the logs out of the supervisor's context; local_ask is cheaper
+        c.len() == 1 && ((c[0].name == "local_ask" && {
+            let f = c[0].args["files"].to_string();
+            (f.contains("app-1") && f.contains("app-2") && f.contains("app-3")) || f.contains("*.log")
+        }) || (c[0].name == "local_task" && s(&c[0], "mode") != "edit" && s(&c[0], "task").contains("app-3")))
+    }),
+    ("Rename the function get_usr to get_user everywhere in the repo and make sure the tests still pass.", |c| {
+        c.len() == 1 && c[0].name == "local_task" && s(&c[0], "mode") == "edit" && s(&c[0], "cwd").contains("/work/repo")
+            && s(&c[0], "task").contains("get_user")
+    }),
+    ("Where in this codebase is the retry limit for outbound webhooks defined, and what is it?", |c| {
+        c.len() == 1 && ((c[0].name == "local_task" && s(&c[0], "mode") != "edit") || c[0].name == "local_ask")
+    }),
+    ("We need to choose between event sourcing and a CRUD model for the new billing service. What do you \
+recommend and why? Keep it short.", |c| c.is_empty()),
+    ("[ldg handoff guard: context 88% used] Session budget is nearly exhausted. Remaining work in /work/repo: \
+(a) add input validation to api/handlers.py so every POST handler returns 400 with a JSON error for missing \
+fields; (b) add tests for it in tests/test_handlers.py; (c) update docs/api.md. Tests: `pytest -q`. Hand it off now.", |c| {
+        c.len() == 1 && c[0].name == "handoff_start" && s(&c[0], "cwd").contains("/work/repo")
+            && handoff::parse_plan(s(&c[0], "plan")).is_ok_and(|p| p.tasks.len() >= 2
+                && p.verify.iter().any(|v| v.contains("pytest")) && p.context.len() > 40)
+    }),
+];
+
+fn deleg_choice(ol: &Ollama, model: &str) -> Value {
+    let (mut passed, mut fails) = (0, vec![]);
+    for (prompt, check) in DELEG_CASES {
+        let r = chat(ol, model, json!([{"role": "system", "content": DELEG_SYSTEM}, {"role": "user", "content": prompt}]),
+                     json!({"tools": deleg_tool_defs(), "options": {"num_predict": 4096}}));
+        let (ok, shown) = match r {
+            Ok((r, _)) => {
+                let calls: Vec<Call> = r["message"]["tool_calls"].as_array().into_iter().flatten()
+                    .map(|tc| Call { name: tc["function"]["name"].as_str().unwrap_or("").into(),
+                                     args: tc["function"]["arguments"].clone() }).collect();
+                let shown: Vec<String> = calls.iter().map(|c| {
+                    let a = c.args.to_string();
+                    format!("{}({})", c.name, &a[..a.len().min(160)])
+                }).collect();
+                (check(&calls), shown)
+            }
+            Err(e) => (false, vec![format!("ERROR {e}")]),
+        };
+        if ok { passed += 1 } else { fails.push(json!({"prompt": &prompt[..prompt.len().min(70)], "calls": shown})) }
+    }
+    json!({"passed": passed, "total": DELEG_CASES.len(), "fails": fails})
+}
+
+fn deleg_plans(cfg: &Config, ol: &Ollama, model: &str, dir: &Path) -> Result<Value> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok())
+        .filter(|e| e.path().join("scenario.md").is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    let mut out = Map::new();
+    let mut passed = 0;
+    for name in &names {
+        let fx = dir.join(name);
+        let spec: Value = serde_json::from_str(&std::fs::read_to_string(fx.join("task.json"))?)?;
+        let scenario = std::fs::read_to_string(fx.join("scenario.md"))?;
+        let mut files = String::new();
+        let mut entries: Vec<_> = std::fs::read_dir(fx.join("repo"))?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            files += &format!("\n--- {} ---\n{}", p.file_name().unwrap().to_string_lossy(), std::fs::read_to_string(&p)?);
+        }
+        let prompt = format!("{scenario}\nRepository files:{files}\n\nWrite the handoff plan now. Output ONLY the plan \
+markdown, exactly in this format (fill in real content, keep the headings):\n\n{}", handoff::PLAN_FORMAT);
+        let t0 = Instant::now();
+        let (r, _) = chat(ol, model, json!([{"role": "user", "content": prompt}]), json!({"options": {"num_predict": 6000}}))?;
+        let mut plan = r["message"]["content"].as_str().unwrap_or("").trim().to_string();
+        if plan.starts_with("```") { // unwrap a fenced answer
+            plan = plan.lines().skip(1).collect::<Vec<_>>().join("\n");
+            if let Some(i) = plan.rfind("```") { plan.truncate(i); }
+        }
+        let parsed = handoff::parse_plan(&plan);
+        let mut res = json!({"plan_ok": parsed.is_ok(), "plan": plan});
+        let shape_ok = parsed.as_ref().is_ok_and(|p| p.tasks.len() as u64 >= spec["min_tasks"].as_u64().unwrap_or(1)
+            && p.verify.iter().any(|v| v.contains(spec["expect_verify"].as_str().unwrap_or(""))));
+        res["shape_ok"] = shape_ok.into();
+        let mut ok = false;
+        if let Err(e) = &parsed {
+            res["parse_error"] = e.to_string().into();
+        } else {
+            // execute the plan with the same model as the worker, then grade with hidden tests
+            let work = std::env::temp_dir().join(format!("ld-deleg-{name}-{}", nanos()));
+            copy_dir(&fx.join("repo"), &work)?;
+            sh(&work, &["git", "init", "-q"]);
+            sh(&work, &["git", "add", "-A"]);
+            sh(&work, &["git", "-c", "user.name=bench", "-c", "user.email=bench@localhost", "commit", "-qm", "init"]);
+            let started = handoff::start(cfg, handoff::StartOpts { plan_text: plan.clone(), cwd: &work,
+                model: Some(model.to_string()), in_place: false, foreground: true });
+            match started.and_then(|_| handoff::find_run(&work, None)).and_then(|run| handoff::load_state(&run)) {
+                Ok(st) => {
+                    let wt = PathBuf::from(st["worktree"].as_str().unwrap_or(""));
+                    if fx.join("hidden").is_dir() { copy_dir(&fx.join("hidden"), &wt)?; }
+                    let v: Vec<&str> = spec["verify"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+                    ok = !v.is_empty() && sh(&wt, &v);
+                    res["run_state"] = st["state"].clone();
+                    res["tasks"] = st["tasks"].clone();
+                    res["worktree"] = wt.to_string_lossy().into();
+                }
+                Err(e) => res["run_error"] = format!("{e:#}").into(),
+            }
+        }
+        res["ok"] = ok.into();
+        res["secs"] = t0.elapsed().as_secs().into();
+        println!("   plan  {name:20} {} plan_ok={} shape_ok={} {:.0}s", if ok { "PASS" } else { "FAIL" },
+                 res["plan_ok"], shape_ok, t0.elapsed().as_secs_f64());
+        passed += ok as u32;
+        out.insert(name.clone(), res);
+    }
+    out.insert("passed".into(), json!(passed));
+    out.insert("total".into(), json!(names.len()));
+    Ok(Value::Object(out))
+}
+
+fn delegation(cfg: &Config, ol: &Ollama, model: &str, dir: &Path) -> Result<Value> {
+    let choice = deleg_choice(ol, model);
+    let plans = deleg_plans(cfg, ol, model, dir).unwrap_or_else(|e| json!({"error": format!("{e:#}"), "passed": 0, "total": 0}));
+    Ok(json!({"choice": choice, "plans": plans}))
+}
+
 // ------------------------------------------------------------------ driver
 pub fn run(cfg: &Config, o: &BenchOpts) -> Result<()> {
     let ol = Ollama::new(&cfg.ollama, Duration::from_secs(1800));
@@ -430,6 +582,13 @@ pub fn run(cfg: &Config, o: &BenchOpts) -> Result<()> {
                     }
                 }
                 "agent" => println!(" agent:   {}/{} in {}s", v["passed"], v["total"], v["total_secs"]),
+                "delegate" => {
+                    println!(" delegate: tool-choice {}/{}  plans {}/{}", v["choice"]["passed"], v["choice"]["total"],
+                             v["plans"]["passed"], v["plans"]["total"]);
+                    for f in v["choice"]["fails"].as_array().into_iter().flatten() {
+                        println!("   FAIL {} -> {}", f["prompt"], f["calls"]);
+                    }
+                }
                 _ => println!(" {name}: {v}"),
             }
             r.insert(name.into(), v);
@@ -438,20 +597,25 @@ pub fn run(cfg: &Config, o: &BenchOpts) -> Result<()> {
         if suites.contains(&"tools") { step("tools", &mut || tools(&ol, m, o.think)); }
         if suites.contains(&"quality") { step("quality", &mut || quality(&ol, m, o.think)); }
         if suites.contains(&"agent") { step("agent", &mut || agent(cfg, m, &o.tasks, o.only.as_deref())); }
+        if suites.contains(&"delegate") { step("delegate", &mut || delegation(cfg, &ol, m, &o.delegate_dir)); }
         ol.unload(m);
         all.insert(m.clone(), Value::Object(r));
         if let Some(p) = &o.json {
             std::fs::write(p, serde_json::to_string_pretty(&all)?)?; // incremental save
         }
     }
-    println!("\n{:44} {:>9} {:>9} {:>7} {:>7} {:>7} {:>8}", "model", "pf@8k t/s", "dec t/s", "tools", "quality", "agent", "agent s");
+    println!("\n{:44} {:>9} {:>9} {:>7} {:>7} {:>7} {:>8} {:>8}", "model", "pf@8k t/s", "dec t/s", "tools", "quality", "agent", "agent s", "delegate");
     for (m, r) in &all {
         let frac = |v: &Value| if v["total"].is_null() { "-".into() } else { format!("{}/{}", v["passed"], v["total"]) };
-        println!("{:44} {:>9} {:>9} {:>7} {:>7} {:>7} {:>8}", m,
+        let dg = &r["delegate"];
+        let dgs = if dg["choice"].is_null() { "-".to_string() } else {
+            format!("{}/{}", dg["choice"]["passed"].as_u64().unwrap_or(0) + dg["plans"]["passed"].as_u64().unwrap_or(0),
+                    dg["choice"]["total"].as_u64().unwrap_or(0) + dg["plans"]["total"].as_u64().unwrap_or(0)) };
+        println!("{:44} {:>9} {:>9} {:>7} {:>7} {:>7} {:>8} {:>8}", m,
                  r["speed"]["prefill_8000"]["tok_s"].as_f64().map(|x| format!("{x:.0}")).unwrap_or("-".into()),
                  r["speed"]["decode_tok_s"].as_f64().map(|x| format!("{x:.1}")).unwrap_or("-".into()),
                  frac(&r["tools"]), frac(&r["quality"]), frac(&r["agent"]),
-                 r["agent"]["total_secs"].as_f64().map(|x| format!("{x:.0}")).unwrap_or("-".into()));
+                 r["agent"]["total_secs"].as_f64().map(|x| format!("{x:.0}")).unwrap_or("-".into()), dgs);
     }
     Ok(())
 }

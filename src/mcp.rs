@@ -1,5 +1,5 @@
 //! MCP server (JSON-RPC 2.0 over stdio, newline-delimited).
-use crate::{config::Config, delegate};
+use crate::{config::Config, delegate, handoff};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -64,8 +64,54 @@ afterwards. Takes from tens of seconds to several minutes. Prefer a clean git tr
             "name": "local_status",
             "description": "Show local models available for delegation, which one is loaded, and the configured aliases.",
             "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "handoff_start",
+            "description": format!("Hand ALL remaining work to the local model so it continues after this session ends \
+(use when the context or usage budget is running out, or the user steps away). Give a plan in the format below. \
+It runs detached, task by task, in an isolated git worktree on branch ldg/<id> starting from a snapshot of the current \
+tree (uncommitted changes included). Each task runs as a sandboxed local_task, is verified, retried once, and committed. \
+Returns immediately with the run id. Write the plan for a reader who has seen nothing of this conversation.\n\nPLAN FORMAT:\n{}",
+                handoff::PLAN_FORMAT),
+            "inputSchema": {"type": "object", "properties": {
+                "plan": {"type": "string", "description": "The plan markdown (or use plan_path)."},
+                "plan_path": {"type": "string", "description": "Path to a plan file instead of `plan`."},
+                "cwd": {"type": "string", "description": "Absolute path inside the git repository."},
+                "model": {"type": "string", "description": "'smart' (default), 'fast', or an Ollama tag."}
+            }, "required": ["cwd"]}
+        },
+        {
+            "name": "handoff_status",
+            "description": "Report on a local handoff run (default: the latest in the repo): state, per-task results, \
+verification, journal of worker reports, diffstat, and the resume checklist. Call this first when resuming after a handoff.",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": {"type": "string", "description": "Absolute path inside the git repository."},
+                "run": {"type": "string", "description": "Run id (default: latest)."}
+            }, "required": ["cwd"]}
+        },
+        {
+            "name": "handoff_done",
+            "description": "After reviewing and integrating a handoff run: mark it reviewed and remove its worktree (keeps the branch).",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": {"type": "string"}, "run": {"type": "string"},
+                "delete_branch": {"type": "boolean", "description": "Also delete branch ldg/<id>. Default false."}
+            }, "required": ["cwd"]}
         }
     ])
+}
+
+fn cwd(a: &Value) -> std::path::PathBuf {
+    a["cwd"].as_str().map(Into::into).unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
+fn handoff_start(cfg: &Config, a: &Value) -> Result<String> {
+    let plan_text = match (a["plan"].as_str(), a["plan_path"].as_str()) {
+        (Some(p), _) => p.to_string(),
+        (None, Some(path)) => std::fs::read_to_string(cwd(a).join(path))?,
+        _ => anyhow::bail!("give `plan` or `plan_path`"),
+    };
+    handoff::start(cfg, handoff::StartOpts { plan_text, cwd: &cwd(a), model: a["model"].as_str().map(String::from),
+                                             in_place: false, foreground: false })
 }
 
 fn handle(cfg: &Arc<Config>, msg: Value) {
@@ -79,7 +125,8 @@ fn handle(cfg: &Arc<Config>, msg: Value) {
             "serverInfo": {"name": "local-delegate", "version": env!("CARGO_PKG_VERSION")},
             "instructions": "Offload work to a local model to save your own context and tokens. Delegate \
 well-specified, verifiable, or bulk-reading work; keep design decisions and subtle debugging yourself. \
-Always review what comes back."
+Always review what comes back. Before your session's context or usage budget runs out, hand the remaining work \
+off with handoff_start; when a session starts with unreviewed handoff runs, call handoff_status first."
         }})),
         "tools/list" => send(&json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools()}})),
         "tools/call" => {
@@ -99,6 +146,10 @@ Always review what comes back."
                     "local_ask" => delegate::ask(&cfg, &args, progress),
                     "local_task" => delegate::task(&cfg, &args, progress),
                     "local_status" => delegate::status(&cfg),
+                    "handoff_start" => handoff_start(&cfg, &args),
+                    "handoff_status" => handoff::status(&cwd(&args), args["run"].as_str()),
+                    "handoff_done" => handoff::done(&cwd(&args), args["run"].as_str(),
+                                                    args["delete_branch"].as_bool().unwrap_or(false)),
                     other => Err(anyhow::anyhow!("unknown tool {other}")),
                 };
                 let result = match r {

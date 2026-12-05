@@ -11,6 +11,7 @@ description: Install, configure, or troubleshoot the local-delegate tooling (ldg
 scripts/setup.sh                          # build+install ~/.cargo/bin/ldg, pull model, create aliases
 scripts/setup.sh --register               # + register MCP server (user scope) and symlink skills
 scripts/setup.sh --server-env             # + OLLAMA_KEEP_ALIVE/MAX_LOADED_MODELS/NUM_PARALLEL via launchctl
+scripts/setup.sh --hooks                  # + token-budget guard hooks and status line (ldg install-hooks)
 LD_SMART=<tag> LD_FAST=<tag> scripts/setup.sh   # different models
 ```
 Inside this repo, `.mcp.json` registers the server for the project automatically (approve it once in Claude Code).
@@ -29,6 +30,9 @@ Run `ldg status` (or the `local_status` MCP tool) first.
 | local_task `error_max_turns` | Task too broad: split it, or raise `max_turns`. |
 | local_task returns nothing / `spawning claude` error | Set `LOCAL_DELEGATE_CLAUDE` to the claude binary path (the MCP server's PATH may lack ~/.local/bin). |
 | Garbled or repetitive code | Base tag has `presence_penalty` > 0. Use the `-coding` tag or the ld-coder alias. |
+| Guard never fires | The status line isn't ldg's: run `ldg install-hooks`. Without it, only a transcript-based context estimate is available (no usage-limit data). Check `~/.local/state/ldg/sessions/<session>.status.json`. |
+| Handoff run `crashed` | Read `.ldg/runs/<id>/run.log`. Restart the remaining tasks: edit plan.md (`[ ]` for undone tasks) and `ldg handoff start` it again. |
+| Handoff task stuck for a long time | Possible repetition loop; per-request and per-task caps will end it. `ldg handoff stop` kills the whole run. |
 | Memory pressure / swap | One ~25 GB model plus 64K context is the budget on 48 GB. Don't run two big models; lower `num_ctx` in modelfiles/ld-coder.Modelfile. |
 
 Call log: `~/.local/state/local-delegate.jsonl` (when `LOCAL_DELEGATE_LOG` is set) records the model, seconds,

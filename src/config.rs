@@ -65,6 +65,10 @@ impl Config {
             ("CLAUDE_CODE_SUBAGENT_MODEL", model.to_string()),
             // Claude Code assumes 1M context for unknown models; compact well before Ollama truncates.
             ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", self.compact.clone()),
+            // Local models occasionally fall into repetition loops (observed: 26k tokens in one 5-minute response).
+            // Cap the output per response and the wall time per request so a loop costs minutes, not the run.
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "16000".into()),
+            ("API_TIMEOUT_MS", "300000".into()),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
             ("DISABLE_TELEMETRY", "1".into()),
         ]

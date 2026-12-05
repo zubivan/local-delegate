@@ -3,16 +3,18 @@
 #   scripts/setup.sh                 build+install ldg, pull models, create aliases
 #   scripts/setup.sh --register      ...and register the MCP server + symlink skills for all your projects
 #   scripts/setup.sh --server-env    ...and set recommended Ollama server env (restarts Ollama.app)
+#   scripts/setup.sh --hooks         ...and install the token-budget handoff guard + status line (user settings)
 # Override models: LD_SMART=<tag> LD_FAST=<tag> scripts/setup.sh
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SMART=${LD_SMART:-qwen3.6:35b-a3b-coding-nvfp4}
 FAST=${LD_FAST:-qwen3.6:35b-a3b-coding-nvfp4}
-REGISTER=0; SERVER_ENV=0
+REGISTER=0; SERVER_ENV=0; HOOKS=0
 for a in "$@"; do
   case $a in
     --register) REGISTER=1 ;;
     --server-env) SERVER_ENV=1 ;;
+    --hooks) HOOKS=1 ;;
     *) echo "unknown flag $a"; exit 2 ;;
   esac
 done
@@ -25,6 +27,7 @@ ver=$(curl -s localhost:11434/api/version | sed -E 's/.*"([0-9.]+)".*/\1/')
 say "ollama $ver (MLX models need >= 0.19)"
 
 say "building ldg"
+mkdir -p "$HOME/.local/state"
 cargo install --path "$ROOT" --locked --quiet
 LD="$HOME/.cargo/bin/ldg"
 
@@ -67,6 +70,11 @@ if [[ $REGISTER == 1 ]]; then
     fi
     ln -sfn "${d%/}" "$HOME/.claude/skills/$n" && echo "   $n"
   done
+fi
+
+if [[ $HOOKS == 1 ]]; then
+  say "installing handoff guard hooks + status line into ~/.claude/settings.json (backup kept)"
+  "$LD" install-hooks
 fi
 
 "$LD" status
