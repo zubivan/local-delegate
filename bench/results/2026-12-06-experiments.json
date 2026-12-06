@@ -1,0 +1,1204 @@
+{
+  "ld-coder @claude+out32k": {
+    "agent": {
+      "explore": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [
+              "Bash({\"command\":\"git ls-tree -r --name-only HEAD\"})"
+            ],
+            "in_tokens": 14495,
+            "ok": true,
+            "out_tokens": 1503,
+            "secs": 18.0,
+            "status": "success",
+            "turns": 12,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796563128536393000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 21136,
+            "ok": true,
+            "out_tokens": 1655,
+            "secs": 21.0,
+            "status": "success",
+            "turns": 10,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796563146954347000"
+          }
+        ],
+        "secs": 20.0
+      },
+      "harness": "claude+out32k",
+      "in_tokens_per_pass": 407854,
+      "passed": 11,
+      "py-bugfix": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 21000,
+            "ok": true,
+            "out_tokens": 2892,
+            "secs": 35.0,
+            "status": "success",
+            "turns": 6,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796563168330027000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 26713,
+            "ok": true,
+            "out_tokens": 4975,
+            "secs": 59.0,
+            "status": "success",
+            "turns": 7,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796563203204479000"
+          }
+        ],
+        "secs": 47.0
+      },
+      "py-debug": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 246082,
+            "ok": true,
+            "out_tokens": 17343,
+            "secs": 213.0,
+            "status": "success",
+            "turns": 17,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796563262717920000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 0,
+            "ok": false,
+            "out_tokens": 0,
+            "secs": 602.0,
+            "status": "timeout",
+            "turns": 0,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796563475368580000"
+          }
+        ],
+        "secs": 408.0
+      },
+      "py-feature": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 0,
+            "ok": false,
+            "out_tokens": 0,
+            "secs": 602.0,
+            "status": "timeout",
+            "turns": 0,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796564077645616000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 153690,
+            "ok": true,
+            "out_tokens": 42799,
+            "secs": 518.0,
+            "status": "success",
+            "turns": 16,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796564679966880000"
+          }
+        ],
+        "secs": 560.0
+      },
+      "py-rename": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 26297,
+            "ok": true,
+            "out_tokens": 3107,
+            "secs": 37.0,
+            "status": "success",
+            "turns": 18,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796565198408249000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 86062,
+            "ok": true,
+            "out_tokens": 4954,
+            "secs": 59.0,
+            "status": "success",
+            "turns": 30,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796565235989843000"
+          }
+        ],
+        "secs": 48.0
+      },
+      "repeat": 2,
+      "rs-feature": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 88184,
+            "ok": true,
+            "out_tokens": 6143,
+            "secs": 77.0,
+            "status": "success",
+            "turns": 13,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796565295536333000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 0,
+            "ok": false,
+            "out_tokens": 0,
+            "secs": 902.0,
+            "status": "timeout",
+            "turns": 0,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796565372851016000"
+          }
+        ],
+        "secs": 490.0
+      },
+      "rs-refactor": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 52232,
+            "ok": true,
+            "out_tokens": 3941,
+            "secs": 50.0,
+            "status": "success",
+            "turns": 16,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796566275916033000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 79818,
+            "ok": true,
+            "out_tokens": 5321,
+            "secs": 66.0,
+            "status": "success",
+            "turns": 18,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796566327106491000"
+          }
+        ],
+        "secs": 58.0
+      },
+      "total": 14,
+      "total_secs": 1631.0
+    }
+  },
+  "ld-coder @claude+proxy": {
+    "agent": {
+      "explore": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 10037,
+            "ok": true,
+            "out_tokens": 1446,
+            "secs": 17.0,
+            "status": "success",
+            "turns": 8,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796554208518091000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 20559,
+            "ok": true,
+            "out_tokens": 1416,
+            "secs": 19.0,
+            "status": "success",
+            "turns": 8,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796554225917257000"
+          }
+        ],
+        "secs": 18.0
+      },
+      "harness": "claude+proxy",
+      "in_tokens_per_pass": 871855,
+      "passed": 12,
+      "py-bugfix": {
+        "ok": false,
+        "passes": 0,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 21186,
+            "ok": false,
+            "out_tokens": 2906,
+            "secs": 36.0,
+            "status": "success",
+            "turns": 6,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796554244732496000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 24339,
+            "ok": false,
+            "out_tokens": 2012,
+            "secs": 26.0,
+            "status": "success",
+            "turns": 9,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796554280663118000"
+          }
+        ],
+        "secs": 31.0
+      },
+      "py-debug": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 330233,
+            "ok": true,
+            "out_tokens": 24099,
+            "secs": 304.0,
+            "status": "success",
+            "turns": 19,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796554306467072000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 273844,
+            "ok": true,
+            "out_tokens": 46016,
+            "secs": 543.0,
+            "status": "success",
+            "turns": 24,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796554610120917000"
+          }
+        ],
+        "secs": 424.0
+      },
+      "py-feature": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 113778,
+            "ok": true,
+            "out_tokens": 9540,
+            "secs": 114.0,
+            "status": "success",
+            "turns": 14,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796555153706094000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 522807,
+            "ok": true,
+            "out_tokens": 20658,
+            "secs": 260.0,
+            "status": "success",
+            "turns": 26,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796555267683705000"
+          }
+        ],
+        "secs": 187.0
+      },
+      "py-rename": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 41537,
+            "ok": true,
+            "out_tokens": 5850,
+            "secs": 68.0,
+            "status": "success",
+            "turns": 22,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796555527985161000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 32066,
+            "ok": true,
+            "out_tokens": 3824,
+            "secs": 44.0,
+            "status": "success",
+            "turns": 20,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796555596588056000"
+          }
+        ],
+        "secs": 56.0
+      },
+      "repeat": 2,
+      "rs-feature": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 90483,
+            "ok": true,
+            "out_tokens": 6917,
+            "secs": 86.0,
+            "status": "success",
+            "turns": 13,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796555641032208000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 98704,
+            "ok": true,
+            "out_tokens": 44077,
+            "secs": 515.0,
+            "status": "success",
+            "turns": 13,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796555727979014000"
+          }
+        ],
+        "secs": 301.0
+      },
+      "rs-refactor": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 98703,
+            "ok": true,
+            "out_tokens": 7134,
+            "secs": 85.0,
+            "status": "success",
+            "turns": 17,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796556243019336000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 65434,
+            "ok": true,
+            "out_tokens": 4432,
+            "secs": 55.0,
+            "status": "success",
+            "turns": 17,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796556329076244000"
+          }
+        ],
+        "secs": 70.0
+      },
+      "total": 14,
+      "total_secs": 1087.0
+    }
+  },
+  "ld-coder @claude+think-off": {
+    "agent": {
+      "explore": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [
+              "Bash({\"command\":\"find /private/var/folders/m0/7g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-17965611825872240)",
+              "Bash({\"command\":\"ls /private/var/folders/m0/7g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796561182587224000)"
+            ],
+            "in_tokens": 13125,
+            "ok": true,
+            "out_tokens": 1475,
+            "secs": 18.0,
+            "status": "success",
+            "turns": 13,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796561182587224000"
+          },
+          {
+            "denials": [
+              "Bash({\"command\":\"find /private/var/folders/m0/7g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-17965612010950060)",
+              "Bash({\"command\":\"ls /private/var/folders/m0/7g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796561201095006000)"
+            ],
+            "in_tokens": 18184,
+            "ok": true,
+            "out_tokens": 1318,
+            "secs": 18.0,
+            "status": "success",
+            "turns": 12,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796561201095006000"
+          }
+        ],
+        "secs": 18.0
+      },
+      "harness": "claude+think-off",
+      "in_tokens_per_pass": 1247778,
+      "passed": 8,
+      "py-bugfix": {
+        "ok": false,
+        "passes": 0,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 68316,
+            "ok": false,
+            "out_tokens": 2907,
+            "secs": 38.0,
+            "status": "success",
+            "turns": 15,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796561219212423000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 35727,
+            "ok": false,
+            "out_tokens": 2062,
+            "secs": 27.0,
+            "status": "success",
+            "turns": 11,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796561257189210000"
+          }
+        ],
+        "secs": 33.0
+      },
+      "py-debug": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 107148,
+            "ok": false,
+            "out_tokens": 7799,
+            "secs": 96.0,
+            "status": "success",
+            "turns": 20,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796561284156558000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 325166,
+            "ok": true,
+            "out_tokens": 10409,
+            "secs": 139.0,
+            "status": "success",
+            "turns": 32,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796561380306230000"
+          }
+        ],
+        "secs": 118.0
+      },
+      "py-feature": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 286659,
+            "ok": false,
+            "out_tokens": 12034,
+            "secs": 151.0,
+            "status": "success",
+            "turns": 22,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796561519074947000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 74739,
+            "ok": true,
+            "out_tokens": 7495,
+            "secs": 89.0,
+            "status": "success",
+            "turns": 12,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796561670628654000"
+          }
+        ],
+        "secs": 120.0
+      },
+      "py-rename": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 76833,
+            "ok": false,
+            "out_tokens": 3071,
+            "secs": 40.0,
+            "status": "success",
+            "turns": 24,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796561759861874000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 35822,
+            "ok": true,
+            "out_tokens": 3034,
+            "secs": 36.0,
+            "status": "success",
+            "turns": 22,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796561799565492000"
+          }
+        ],
+        "secs": 38.0
+      },
+      "repeat": 2,
+      "rs-feature": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 94122,
+            "ok": true,
+            "out_tokens": 12249,
+            "secs": 149.0,
+            "status": "success",
+            "turns": 12,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796561835935397000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 1170060,
+            "ok": false,
+            "out_tokens": 13770,
+            "secs": 202.0,
+            "status": "error_max_turns",
+            "turns": 51,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796561985107571000"
+          }
+        ],
+        "secs": 176.0
+      },
+      "rs-refactor": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 69160,
+            "ok": true,
+            "out_tokens": 5488,
+            "secs": 67.0,
+            "status": "success",
+            "turns": 16,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796562187339312000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 120496,
+            "ok": true,
+            "out_tokens": 4577,
+            "secs": 63.0,
+            "status": "success",
+            "turns": 23,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796562255137760000"
+          }
+        ],
+        "secs": 65.0
+      },
+      "total": 14,
+      "total_secs": 566.0
+    }
+  },
+  "ld-coder @pi+guards+proxy": {
+    "agent": {
+      "explore": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 16077,
+            "ok": true,
+            "out_tokens": 1037,
+            "secs": 14.0,
+            "status": "success",
+            "turns": 7,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796566393871361000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 11891,
+            "ok": true,
+            "out_tokens": 1726,
+            "secs": 21.0,
+            "status": "success",
+            "turns": 5,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796566407579805000"
+          }
+        ],
+        "secs": 18.0
+      },
+      "harness": "pi+guards+proxy",
+      "in_tokens_per_pass": 1040043,
+      "passed": 8,
+      "py-bugfix": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 19421,
+            "ok": true,
+            "out_tokens": 2259,
+            "secs": 27.0,
+            "status": "success",
+            "turns": 5,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796566428643700000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 24675,
+            "ok": false,
+            "out_tokens": 2256,
+            "secs": 27.0,
+            "status": "success",
+            "turns": 7,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796566456041627000"
+          }
+        ],
+        "secs": 27.0
+      },
+      "py-debug": {
+        "ok": false,
+        "passes": 0,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 178653,
+            "ok": false,
+            "out_tokens": 13654,
+            "secs": 200.0,
+            "status": "success",
+            "turns": 16,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796566483636719000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 168845,
+            "ok": false,
+            "out_tokens": 13484,
+            "secs": 162.0,
+            "status": "success",
+            "turns": 15,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796566684167981000"
+          }
+        ],
+        "secs": 181.0
+      },
+      "py-feature": {
+        "ok": false,
+        "passes": 0,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 210838,
+            "ok": false,
+            "out_tokens": 10690,
+            "secs": 183.0,
+            "status": "error: Request was aborted",
+            "turns": 23,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796566846726476000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 307825,
+            "ok": false,
+            "out_tokens": 13328,
+            "secs": 162.0,
+            "status": "success",
+            "turns": 27,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796567029551200000"
+          }
+        ],
+        "secs": 173.0
+      },
+      "py-rename": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 61408,
+            "ok": true,
+            "out_tokens": 4852,
+            "secs": 57.0,
+            "status": "success",
+            "turns": 11,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796567191810813000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 49533,
+            "ok": true,
+            "out_tokens": 4849,
+            "secs": 57.0,
+            "status": "success",
+            "turns": 9,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796567249161084000"
+          }
+        ],
+        "secs": 57.0
+      },
+      "repeat": 2,
+      "rs-feature": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 110116,
+            "ok": true,
+            "out_tokens": 10686,
+            "secs": 132.0,
+            "status": "success",
+            "turns": 10,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796567305871026000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 618931,
+            "ok": false,
+            "out_tokens": 37460,
+            "secs": 902.0,
+            "status": "timeout",
+            "turns": 41,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796567438517015000"
+          }
+        ],
+        "secs": 517.0
+      },
+      "rs-refactor": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 85519,
+            "ok": true,
+            "out_tokens": 6001,
+            "secs": 74.0,
+            "status": "success",
+            "turns": 9,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796568341053202000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 216354,
+            "ok": true,
+            "out_tokens": 11729,
+            "secs": 149.0,
+            "status": "success",
+            "turns": 13,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796568416102227000"
+          }
+        ],
+        "secs": 112.0
+      },
+      "total": 14,
+      "total_secs": 1084.0
+    }
+  },
+  "ld-coder @pi+proxy": {
+    "agent": {
+      "explore": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 17101,
+            "ok": true,
+            "out_tokens": 2071,
+            "secs": 24.0,
+            "status": "success",
+            "turns": 7,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796556385093886000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 58558,
+            "ok": true,
+            "out_tokens": 1236,
+            "secs": 21.0,
+            "status": "success",
+            "turns": 7,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796556409572483000"
+          }
+        ],
+        "secs": 23.0
+      },
+      "harness": "pi+proxy",
+      "in_tokens_per_pass": 383979,
+      "passed": 7,
+      "py-bugfix": {
+        "ok": false,
+        "passes": 0,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 20689,
+            "ok": false,
+            "out_tokens": 2708,
+            "secs": 32.0,
+            "status": "success",
+            "turns": 5,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796556430357582000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 22280,
+            "ok": false,
+            "out_tokens": 3254,
+            "secs": 38.0,
+            "status": "success",
+            "turns": 5,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796556462541358000"
+          }
+        ],
+        "secs": 35.0
+      },
+      "py-debug": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 155007,
+            "ok": true,
+            "out_tokens": 10422,
+            "secs": 125.0,
+            "status": "success",
+            "turns": 16,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796556500524126000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 122712,
+            "ok": true,
+            "out_tokens": 10318,
+            "secs": 120.0,
+            "status": "success",
+            "turns": 13,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796556625424109000"
+          }
+        ],
+        "secs": 123.0
+      },
+      "py-feature": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 119436,
+            "ok": false,
+            "out_tokens": 17246,
+            "secs": 602.0,
+            "status": "timeout",
+            "turns": 16,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796556745631454000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 190029,
+            "ok": true,
+            "out_tokens": 27297,
+            "secs": 332.0,
+            "status": "success",
+            "turns": 13,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796557347967956000"
+          }
+        ],
+        "secs": 467.0
+      },
+      "py-rename": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 23028,
+            "ok": true,
+            "out_tokens": 3025,
+            "secs": 35.0,
+            "status": "success",
+            "turns": 6,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796557680406739000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 4449,
+            "ok": false,
+            "out_tokens": 850,
+            "secs": 602.0,
+            "status": "timeout",
+            "turns": 3,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796557715332728000"
+          }
+        ],
+        "secs": 319.0
+      },
+      "repeat": 2,
+      "rs-feature": {
+        "ok": false,
+        "passes": 0,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 0,
+            "ok": false,
+            "out_tokens": 0,
+            "secs": 902.0,
+            "status": "timeout",
+            "turns": 2,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796558317468326000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 0,
+            "ok": false,
+            "out_tokens": 0,
+            "secs": 902.0,
+            "status": "timeout",
+            "turns": 2,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796559220665753000"
+          }
+        ],
+        "secs": 902.0
+      },
+      "rs-refactor": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 0,
+            "ok": false,
+            "out_tokens": 0,
+            "secs": 902.0,
+            "status": "timeout",
+            "turns": 2,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796560123715246000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 34669,
+            "ok": true,
+            "out_tokens": 2973,
+            "secs": 156.0,
+            "status": "success",
+            "turns": 8,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796561026374250000"
+          }
+        ],
+        "secs": 529.0
+      },
+      "total": 14,
+      "total_secs": 2397.0
+    }
+  },
+  "ld-coder @pi+think-off": {
+    "agent": {
+      "explore": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 27622,
+            "ok": true,
+            "out_tokens": 1591,
+            "secs": 21.0,
+            "status": "success",
+            "turns": 11,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796562318508927000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 11409,
+            "ok": true,
+            "out_tokens": 611,
+            "secs": 9.0,
+            "status": "success",
+            "turns": 6,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796562339464422000"
+          }
+        ],
+        "secs": 15.0
+      },
+      "harness": "pi+think-off",
+      "in_tokens_per_pass": 537767,
+      "passed": 12,
+      "py-bugfix": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 27646,
+            "ok": false,
+            "out_tokens": 1982,
+            "secs": 25.0,
+            "status": "success",
+            "turns": 7,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796562348438387000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 16094,
+            "ok": true,
+            "out_tokens": 1098,
+            "secs": 14.0,
+            "status": "success",
+            "turns": 5,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796562373589812000"
+          }
+        ],
+        "secs": 20.0
+      },
+      "py-debug": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 306450,
+            "ok": true,
+            "out_tokens": 14959,
+            "secs": 192.0,
+            "status": "success",
+            "turns": 24,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796562388214629000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 112717,
+            "ok": true,
+            "out_tokens": 9681,
+            "secs": 117.0,
+            "status": "success",
+            "turns": 16,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796562579944284000"
+          }
+        ],
+        "secs": 155.0
+      },
+      "py-feature": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 93459,
+            "ok": true,
+            "out_tokens": 5997,
+            "secs": 74.0,
+            "status": "success",
+            "turns": 14,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796562696693605000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 135648,
+            "ok": true,
+            "out_tokens": 5927,
+            "secs": 79.0,
+            "status": "success",
+            "turns": 14,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796562770448021000"
+          }
+        ],
+        "secs": 77.0
+      },
+      "py-rename": {
+        "ok": false,
+        "passes": 1,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 36362,
+            "ok": false,
+            "out_tokens": 2520,
+            "secs": 31.0,
+            "status": "success",
+            "turns": 9,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796562849287050000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 32093,
+            "ok": true,
+            "out_tokens": 2691,
+            "secs": 32.0,
+            "status": "success",
+            "turns": 8,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796562880210204000"
+          }
+        ],
+        "secs": 32.0
+      },
+      "repeat": 2,
+      "rs-feature": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 149258,
+            "ok": true,
+            "out_tokens": 7025,
+            "secs": 90.0,
+            "status": "success",
+            "turns": 18,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796562912061238000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 39699,
+            "ok": true,
+            "out_tokens": 4677,
+            "secs": 56.0,
+            "status": "success",
+            "turns": 9,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796563002113884000"
+          }
+        ],
+        "secs": 73.0
+      },
+      "rs-refactor": {
+        "ok": true,
+        "passes": 2,
+        "runs": [
+          {
+            "denials": [],
+            "in_tokens": 52913,
+            "ok": true,
+            "out_tokens": 2490,
+            "secs": 33.0,
+            "status": "success",
+            "turns": 13,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796563058793746000"
+          },
+          {
+            "denials": [],
+            "in_tokens": 34164,
+            "ok": true,
+            "out_tokens": 2909,
+            "secs": 35.0,
+            "status": "success",
+            "turns": 8,
+            "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796563092552046000"
+          }
+        ],
+        "secs": 34.0
+      },
+      "total": 14,
+      "total_secs": 403.0
+    }
+  }
+}

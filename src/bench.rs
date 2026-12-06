@@ -33,6 +33,13 @@ pub struct BenchOpts {
     /// Only run agent tasks whose name contains this
     #[arg(long)]
     only: Option<String>,
+    /// Worker harnesses for the agent suite, comma-separated: claude,pi,opencode,qwen,codex.
+    /// Non-claude harnesses run only the agent suite (the other suites don't involve a harness).
+    #[arg(long, default_value = "claude")]
+    harness: String,
+    /// Run each agent task this many times (single runs vary a lot: same model, 122 s vs 558 s)
+    #[arg(long, default_value_t = 1)]
+    repeat: u32,
     /// Enable model thinking for tools/quality suites
     #[arg(long)]
     think: bool,
@@ -356,11 +363,31 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Run a grading command. Fails after 5 minutes: worker code can hang the hidden tests (seen: an infinite loop
+/// in an rs-feature parser), and grading must not stall the whole benchmark.
 fn sh(cwd: &Path, args: &[&str]) -> bool {
-    Command::new(args[0]).args(&args[1..]).current_dir(cwd).output().map(|o| o.status.success()).unwrap_or(false)
+    use std::os::unix::process::CommandExt;
+    let Ok(mut child) = Command::new(args[0]).args(&args[1..]).current_dir(cwd).process_group(0)
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else { return false };
+    let t0 = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if t0.elapsed() > std::time::Duration::from_secs(300) => {
+                // the whole group: cargo test's test binary is a grandchild
+                let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())])
+                    .stderr(std::process::Stdio::null()).status();
+                let _ = child.wait();
+                eprintln!("   (grading timed out after 300 s: counted as a fail)");
+                return false;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Err(_) => return false,
+        }
+    }
 }
 
-fn agent(cfg: &Config, model: &str, tasks: &Path, only: Option<&str>) -> Result<Value> {
+fn agent(cfg: &Config, model: &str, harness: &str, repeat: u32, tasks: &Path, only: Option<&str>) -> Result<Value> {
     let mut names: Vec<_> = std::fs::read_dir(tasks).with_context(|| format!("tasks dir {}", tasks.display()))?
         .filter_map(|e| e.ok()).filter(|e| e.path().join("task.json").is_file())
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -368,8 +395,10 @@ fn agent(cfg: &Config, model: &str, tasks: &Path, only: Option<&str>) -> Result<
         .collect();
     names.sort();
     let mut out = Map::new();
-    let (mut passed, mut secs) = (0, 0.0);
+    let (mut passed, mut secs, mut toks) = (0, 0.0, 0u64);
     for name in &names {
+      let mut runs = vec![];
+      for rep in 0..repeat.max(1) {
         let dir = tasks.join(name);
         let spec: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("task.json"))?)?;
         let work = std::env::temp_dir().join(format!("ld-agent-{name}-{}", nanos()));
@@ -378,7 +407,7 @@ fn agent(cfg: &Config, model: &str, tasks: &Path, only: Option<&str>) -> Result<
         sh(&work, &["git", "add", "-A"]);
         sh(&work, &["git", "-c", "user.name=bench", "-c", "user.email=bench@localhost", "commit", "-qm", "init"]);
         let args = json!({"task": spec["prompt"], "cwd": work.to_string_lossy(), "mode": spec["mode"],
-                          "allow_commands": spec["allow_commands"], "model": model,
+                          "allow_commands": spec["allow_commands"], "model": model, "harness": harness,
                           "max_turns": spec["max_turns"].as_u64().unwrap_or(50),
                           "timeout_s": spec["timeout_s"].as_u64().unwrap_or(600)});
         let o = delegate::task_run(cfg, &args, None)?;
@@ -395,16 +424,34 @@ fn agent(cfg: &Config, model: &str, tasks: &Path, only: Option<&str>) -> Result<
         };
         passed += ok as u32;
         secs += o.secs;
-        println!("   agent {name:20} {} {:5.0}s turns={:2} status={}{}", if ok { "PASS" } else { "FAIL" },
-                 o.secs, o.turns, o.status,
+        toks += o.in_tokens;
+        println!("   agent {name:20} {} {:5.0}s turns={:2} in={:>7} out={:>6} status={}{}{}", if ok { "PASS" } else { "FAIL" },
+                 o.secs, o.turns, o.in_tokens, o.out_tokens, o.status,
+                 if repeat > 1 { format!(" run={}", rep + 1) } else { String::new() },
                  if o.denials.is_empty() { String::new() } else { format!(" denied={}", o.denials.join(",")) });
-        out.insert(name.clone(), json!({"ok": ok, "secs": o.secs.round(), "turns": o.turns, "status": o.status,
-                                        "in_tokens": o.in_tokens, "out_tokens": o.out_tokens,
-                                        "denials": o.denials, "workdir": work.to_string_lossy()}));
+        if !ok && o.status != "success" {
+            println!("         {}", o.result.chars().take(300).collect::<String>().replace('\n', " "));
+        }
+        runs.push(json!({"ok": ok, "secs": o.secs.round(), "turns": o.turns, "status": o.status,
+                         "in_tokens": o.in_tokens, "out_tokens": o.out_tokens,
+                         "denials": o.denials, "workdir": work.to_string_lossy()}));
+      }
+        let n_ok = runs.iter().filter(|r| r["ok"] == true).count();
+        let mut entry = runs[0].clone();
+        if runs.len() > 1 {
+            entry = json!({"ok": n_ok == runs.len(), "passes": n_ok, "runs": runs,
+                           "secs": (runs.iter().filter_map(|r| r["secs"].as_f64()).sum::<f64>() / runs.len() as f64).round()});
+        }
+        out.insert(name.clone(), entry);
     }
+    let reps = repeat.max(1) as usize;
     out.insert("passed".into(), json!(passed));
-    out.insert("total".into(), json!(names.len()));
-    out.insert("total_secs".into(), json!(secs.round()));
+    out.insert("total".into(), json!(names.len() * reps));
+    out.insert("harness".into(), json!(harness));
+    out.insert("repeat".into(), json!(reps));
+    // per full pass over the task set, so it stays comparable to single runs
+    out.insert("total_secs".into(), json!((secs / reps as f64).round()));
+    out.insert("in_tokens_per_pass".into(), json!(toks / reps as u64));
     Ok(Value::Object(out))
 }
 
@@ -568,9 +615,17 @@ pub fn run(cfg: &Config, o: &BenchOpts) -> Result<()> {
     };
     let suites: Vec<&str> = o.suites.split(',').map(str::trim).collect();
     let sizes: Vec<usize> = o.sizes.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    let harnesses: Vec<&str> = o.harness.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
+    for h in &harnesses {
+        if !crate::harness::valid_spec(h) {
+            anyhow::bail!("unknown harness {h} (one of {})", crate::harness::HARNESSES.join(", "));
+        }
+    }
     let mut all = Map::new();
     for m in &models {
-        println!("\n=== {m}");
+      for h in &harnesses {
+        let label = if harnesses == ["claude"] { m.clone() } else { format!("{m} @{h}") };
+        println!("\n=== {label}");
         let mut r = Map::new();
         let mut step = |name: &str, f: &mut dyn FnMut() -> Result<Value>| {
             let v = f().unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
@@ -593,29 +648,34 @@ pub fn run(cfg: &Config, o: &BenchOpts) -> Result<()> {
             }
             r.insert(name.into(), v);
         };
-        if suites.contains(&"speed") { step("speed", &mut || speed(&ol, m, &sizes)); }
-        if suites.contains(&"tools") { step("tools", &mut || tools(&ol, m, o.think)); }
-        if suites.contains(&"quality") { step("quality", &mut || quality(&ol, m, o.think)); }
-        if suites.contains(&"agent") { step("agent", &mut || agent(cfg, m, &o.tasks, o.only.as_deref())); }
-        if suites.contains(&"delegate") { step("delegate", &mut || delegation(cfg, &ol, m, &o.delegate_dir)); }
-        ol.unload(m);
-        all.insert(m.clone(), Value::Object(r));
+        let claude = *h == "claude"; // only the plain default harness runs the harness-independent suites
+        if claude && suites.contains(&"speed") { step("speed", &mut || speed(&ol, m, &sizes)); }
+        if claude && suites.contains(&"tools") { step("tools", &mut || tools(&ol, m, o.think)); }
+        if claude && suites.contains(&"quality") { step("quality", &mut || quality(&ol, m, o.think)); }
+        if suites.contains(&"agent") {
+            step("agent", &mut || agent(cfg, m, h, o.repeat, &o.tasks, o.only.as_deref()));
+        }
+        if claude && suites.contains(&"delegate") { step("delegate", &mut || delegation(cfg, &ol, m, &o.delegate_dir)); }
+        all.insert(label, Value::Object(r));
         if let Some(p) = &o.json {
             std::fs::write(p, serde_json::to_string_pretty(&all)?)?; // incremental save
         }
+      }
+        ol.unload(m);
     }
-    println!("\n{:44} {:>9} {:>9} {:>7} {:>7} {:>7} {:>8} {:>8}", "model", "pf@8k t/s", "dec t/s", "tools", "quality", "agent", "agent s", "delegate");
+    println!("\n{:44} {:>9} {:>9} {:>7} {:>7} {:>7} {:>8} {:>9} {:>8}", "model", "pf@8k t/s", "dec t/s", "tools", "quality", "agent", "agent s", "in tok", "delegate");
     for (m, r) in &all {
         let frac = |v: &Value| if v["total"].is_null() { "-".into() } else { format!("{}/{}", v["passed"], v["total"]) };
         let dg = &r["delegate"];
         let dgs = if dg["choice"].is_null() { "-".to_string() } else {
             format!("{}/{}", dg["choice"]["passed"].as_u64().unwrap_or(0) + dg["plans"]["passed"].as_u64().unwrap_or(0),
                     dg["choice"]["total"].as_u64().unwrap_or(0) + dg["plans"]["total"].as_u64().unwrap_or(0)) };
-        println!("{:44} {:>9} {:>9} {:>7} {:>7} {:>7} {:>8} {:>8}", m,
+        println!("{:44} {:>9} {:>9} {:>7} {:>7} {:>7} {:>8} {:>9} {:>8}", m,
                  r["speed"]["prefill_8000"]["tok_s"].as_f64().map(|x| format!("{x:.0}")).unwrap_or("-".into()),
                  r["speed"]["decode_tok_s"].as_f64().map(|x| format!("{x:.1}")).unwrap_or("-".into()),
                  frac(&r["tools"]), frac(&r["quality"]), frac(&r["agent"]),
-                 r["agent"]["total_secs"].as_f64().map(|x| format!("{x:.0}")).unwrap_or("-".into()), dgs);
+                 r["agent"]["total_secs"].as_f64().map(|x| format!("{x:.0}")).unwrap_or("-".into()),
+                 r["agent"]["in_tokens_per_pass"].as_u64().map(|x| format!("{}k", x / 1000)).unwrap_or("-".into()), dgs);
     }
     Ok(())
 }

@@ -7,7 +7,8 @@ description: Offload work to the local model on this Mac via the local-delegate 
 
 A local model (default alias `ld-coder`, see `local_status`) runs on this Mac's GPU. It is free,
 private, and fast (~2,400 tok/s prefill, ~100 tok/s decode). On this repo's hidden-test benchmark it
-solves 6 of 7 realistic agentic coding tasks, each in 15 s to 3 min (docs/benchmarks.md). It is **not** as good as you at ambiguous design, subtle debugging,
+solves about 4 in 5 realistic agentic coding tasks, most in 10 s to 2 min (worker harness: pi without thinking, see
+docs/harnesses.md; leave `harness` unset). It is **not** as good as you at ambiguous design, subtle debugging,
 or judgement calls. Treat it as a capable junior engineer: crisp instructions in, verified output out.
 
 ## Choose the tool

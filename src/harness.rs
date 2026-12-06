@@ -1,0 +1,450 @@
+//! Alternative worker harnesses for `local_task`: pi, opencode, qwen-code and Codex, next to the default
+//! Claude Code (`claude --bare -p`, see delegate.rs).
+//!
+//! Every non-Claude harness runs under the same macOS Seatbelt profile (`sandbox-exec`), because pi and
+//! opencode have no sandbox of their own and comparisons need identical confinement:
+//! * writes only to the task directory (edit mode) and to the harness's private home under
+//!   `~/.local/state/ldg/hhome/<harness>` (its config, caches and TMPDIR);
+//! * network only to localhost (Ollama): no DNS either. Careful: `(allow network* (local ip "localhost:*"))`
+//!   together with the mDNSResponder socket lets ordinary outbound connections through (measured), so
+//!   outbound is matched on the *remote* address only;
+//! * reads of credential stores (~/.ssh, ~/.aws, keychains, ...) denied;
+//! * a clean environment: nothing from the parent except PATH/locale/user, so no API keys leak.
+//!
+//! The harness's own sandbox is disabled (Seatbelt profiles cannot nest).
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::config::Config;
+
+pub const HARNESSES: &[&str] = &["claude", "pi", "opencode", "qwen", "codex"];
+
+/// Validate a harness spec `name[+option...]` (options are handled in delegate::task_run).
+pub const OPTIONS: &[&str] = &["think-off", "out32k", "proxy", "guards"];
+
+/// Loaded into every pi run: default bash timeout + turn limit.
+const PI_EXTENSION: &str = include_str!("assets/pi-ldg.ts");
+
+pub fn valid_spec(spec: &str) -> bool {
+    let mut p = spec.split('+');
+    let h = p.next().unwrap_or("");
+    HARNESSES.contains(&h) && p.all(|o| OPTIONS.contains(&o) && (o != "guards" || h == "pi"))
+}
+
+pub struct Spec<'a> {
+    pub model: &'a str,
+    pub prompt: &'a str,
+    pub guidance: &'a str,
+    pub cwd: &'a Path,
+    pub edit: bool,
+    /// read mode: allow a shell anyway (the caller listed allow_commands; the sandbox keeps cwd read-only)
+    pub shell: bool,
+    pub max_turns: u64,
+    /// pi only: load little-coder's guard extensions (see GUARD_EXTENSIONS)
+    pub guards: bool,
+    /// pi only: switch thinking off natively (`--thinking off` → `reasoning_effort: "none"`), no proxy needed
+    pub think_off: bool,
+}
+
+/// Result-oriented guards from the `pi-little-coder` package (scripts/setup-harnesses.sh --guards):
+/// repair malformed tool calls, catch empty/looping output, read-before-edit, no whole-file overwrites,
+/// and a client-side thinking cap (Ollama ignores thinking budgets). Read before adoption: no network
+/// or process spawning.
+pub const GUARD_EXTENSIONS: &[&str] = &["output-parser", "quality-monitor", "read-guard-edit", "write-guard",
+                                       "thinking-budget"];
+
+fn guards_dir() -> PathBuf {
+    state_dir().join("harnesses/pkgs/plc/package/extensions")
+}
+
+#[derive(Debug, Default)]
+pub struct Parsed {
+    pub result: String,
+    pub status: String,
+    pub turns: u64,
+    pub in_tokens: u64,
+    pub out_tokens: u64,
+}
+
+fn state_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/ldg")
+}
+
+/// Where `scripts/setup-harnesses.sh` installs qwen-code and codex (private npm prefix).
+fn private_bin() -> PathBuf {
+    state_dir().join("harnesses/node_modules/.bin")
+}
+
+/// pi is installed and has rg/fd for its grep/find tools (it can't download them offline in the sandbox).
+pub fn pi_ready() -> bool {
+    let bin = state_dir().join("hhome/pi/.pi/agent/bin");
+    find_bin("pi").is_some() && bin.join("rg").is_file() && bin.join("fd").is_file()
+}
+
+pub fn find_bin(name: &str) -> Option<PathBuf> {
+    let p = private_bin().join(name);
+    if p.is_file() {
+        return Some(p);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+fn sbpl_str(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The Seatbelt profile shared by all non-Claude harnesses.
+pub fn profile(cwd: &Path, home: &Path, edit: bool) -> String {
+    let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let secrets = [".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", ".docker", ".kube", "Library/Keychains",
+                   ".claude", ".claude.json", ".codex", ".pi", ".qwen", ".config/opencode", ".local/share/opencode"];
+    let mut deny_read = String::new();
+    for s in secrets {
+        let p = real_home.join(s);
+        deny_read += &format!("  (subpath \"{}\")\n", sbpl_str(&p));
+    }
+    format!(
+        r#"(version 1)
+(allow default)
+(deny file-read*
+{deny_read})
+(deny file-write*)
+(allow file-write*
+  {cwd_rule}
+  (subpath "{home}")
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper")
+  (regex #"^/dev/tty") (regex #"^/dev/fd/"))
+(deny network*)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-bind network-inbound (local ip "localhost:*"))
+"#,
+        cwd_rule = if edit { format!("(subpath \"{}\")", sbpl_str(cwd)) } else { String::new() },
+        home = sbpl_str(home),
+    )
+}
+
+/// Build the sandboxed command for `harness`. Returns the command plus the private home (for parsing
+/// side files such as codex's last-message file).
+pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBuf)> {
+    let home = state_dir().join("hhome").join(harness);
+    let tmp = home.join("tmp");
+    std::fs::create_dir_all(&tmp)?;
+    let home = home.canonicalize()?;
+    let tmp = tmp.canonicalize()?;
+    let v1 = format!("{}/v1", cfg.ollama);
+    // Harnesses without a system-prompt flag get the guidance in front of the task.
+    let with_guidance = format!("{}\n\n{}", s.guidance.trim(), s.prompt);
+
+    let (bin, args): (PathBuf, Vec<String>) = match harness {
+        "pi" => {
+            anyhow::ensure!(pi_ready(), "pi or its rg/fd tools are missing: run scripts/setup-harnesses.sh");
+            let dir = home.join(".pi/agent");
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("models.json"), serde_json::to_string_pretty(&json!({"providers": {"ollama": {
+                "api": "openai-completions", "apiKey": "ollama", "baseUrl": v1,
+                // With guards or think-off, pi must be able to switch thinking off (thinking-budget does that on
+                // overrun), so reasoning effort is sent; otherwise the model's default applies, as in other harnesses.
+                "compat": {"supportsDeveloperRole": false, "supportsReasoningEffort": s.guards || s.think_off,
+                           // Ollama ignores max_completion_tokens (pi's default): without this pi runs uncapped.
+                           "maxTokensField": "max_tokens"},
+                "models": [{"id": s.model, "contextWindow": 131072, "maxTokens": cfg.max_output,
+                            "reasoning": s.guards || s.think_off,
+                            "thinkingLevelMap": {"off": "none"}}]}}}))?)?;
+            std::fs::write(dir.join("settings.json"), r#"{"quietStartup": true}"#)?;
+            let mut a: Vec<String> = ["-p", "--mode", "json", "--no-session", "--no-extensions", "--no-skills",
+                "--no-prompt-templates", "--no-context-files", "--no-themes", "--offline", "--provider", "ollama"]
+                .iter().map(|x| x.to_string()).collect();
+            a.extend(["--model".into(), s.model.into(), "--append-system-prompt".into(), s.guidance.into()]);
+            if !s.edit {
+                a.extend(["--tools".into(), if s.shell { "read,grep,find,ls,bash" } else { "read,grep,find,ls" }.into()]);
+            }
+            if s.guards {
+                let d = guards_dir();
+                anyhow::ensure!(d.is_dir(), "pi guards not installed: scripts/setup-harnesses.sh --guards");
+                for e in GUARD_EXTENSIONS {
+                    a.extend(["-e".into(), d.join(e).join("index.ts").to_string_lossy().into()]);
+                }
+                a.extend(["--thinking".into(), "medium".into()]);
+            } else if s.think_off {
+                a.extend(["--thinking".into(), "off".into()]);
+            }
+            // ldg's own extension: default bash timeout and a turn limit (src/assets/pi-ldg.ts)
+            let ext = dir.join("ldg-ext.ts");
+            std::fs::write(&ext, PI_EXTENSION)?;
+            a.extend(["-e".into(), ext.to_string_lossy().into()]);
+            a.push(s.prompt.into());
+            (find_bin("pi").context("pi not found (npm i -g @earendil-works/pi-coding-agent)")?, a)
+        }
+        "opencode" => {
+            let conf = home.join("opencode.json");
+            std::fs::write(&conf, serde_json::to_string_pretty(&json!({
+                "$schema": "https://opencode.ai/config.json",
+                "autoupdate": false, "share": "disabled",
+                "provider": {"ollama": {"npm": "@ai-sdk/openai-compatible", "name": "Ollama",
+                    "options": {"baseURL": v1},
+                    "models": {s.model: {"name": s.model, "limit": {"context": 131072, "output": cfg.max_output}}}}},
+                "permission": {"edit": if s.edit { "allow" } else { "deny" }, "bash": "allow", "webfetch": "deny"},
+            }))?)?;
+            let mut a: Vec<String> = vec!["run".into(), "--format".into(), "json".into(), "--pure".into(),
+                "--auto".into(), "-m".into(), format!("ollama/{}", s.model), "--dir".into(),
+                s.cwd.to_string_lossy().into()];
+            if !s.edit {
+                a.extend(["--agent".into(), "plan".into()]);
+            }
+            a.push(with_guidance);
+            (find_bin("opencode").or_else(|| {
+                let p = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".opencode/bin/opencode");
+                p.is_file().then_some(p)
+            }).context("opencode not found")?, a)
+        }
+        "qwen" => {
+            let dir = home.join(".qwen");
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("settings.json"), serde_json::to_string_pretty(&json!({
+                "security": {"auth": {"selectedType": "openai"}},
+                "privacy": {"usageStatisticsEnabled": false},
+                "general": {"disableAutoUpdate": true, "disableUpdateNag": true},
+                "telemetry": {"enabled": false},
+            }))?)?;
+            let a = vec!["--approval-mode".into(), if s.edit { "yolo" } else { "plan" }.into(),
+                         "--output-format".into(), "json".into(), "--model".into(), s.model.into(),
+                         "--openai-base-url".into(), v1.clone(), "--openai-api-key".into(), "ollama".into(),
+                         "--max-session-turns".into(), s.max_turns.to_string(), with_guidance];
+            (find_bin("qwen").context("qwen not found (scripts/setup-harnesses.sh)")?, a)
+        }
+        "codex" => {
+            let dir = home.join(".codex");
+            std::fs::create_dir_all(&dir)?;
+            // the built-in `ollama` provider (--oss) cannot be redefined; it reads CODEX_OSS_BASE_URL
+            std::fs::write(dir.join("config.toml"),
+                format!("model_context_window = 131072\nmodel_max_output_tokens = {}\n", cfg.max_output))?;
+            let last = home.join("last-message.txt");
+            let _ = std::fs::remove_file(&last);
+            // codex matches the exact name from /api/tags (aliases are listed as `name:latest`) and
+            // otherwise tries to *pull* the model
+            let m = if s.model.contains(':') { s.model.to_string() } else { format!("{}:latest", s.model) };
+            let a = vec!["exec".into(), "--oss".into(), "--local-provider".into(), "ollama".into(),
+                         "-m".into(), m, "--json".into(), "--skip-git-repo-check".into(),
+                         // our Seatbelt profile is the boundary; Codex's own cannot nest inside it
+                         "-s".into(), "danger-full-access".into(),
+                         "-c".into(), "approval_policy=\"never\"".into(),
+                         "-c".into(), "tools.web_search=false".into(),
+                         "-C".into(), s.cwd.to_string_lossy().into(),
+                         "--output-last-message".into(), last.to_string_lossy().into(), with_guidance];
+            (find_bin("codex").context("codex not found (scripts/setup-harnesses.sh)")?, a)
+        }
+        other => bail!("unknown harness {other} (one of {})", HARNESSES.join(", ")),
+    };
+
+    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    cmd.arg("-p").arg(profile(s.cwd, &home, s.edit)).arg(&bin).args(&args)
+        .current_dir(s.cwd)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .env_clear();
+    for k in ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL"] {
+        if let Ok(v) = std::env::var(k) {
+            cmd.env(k, v);
+        }
+    }
+    let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    if real_home.join(".rustup").is_dir() {
+        // toolchains stay readable; cargo's own caches go to the private home
+        cmd.env("RUSTUP_HOME", real_home.join(".rustup"));
+    }
+    cmd.env("HOME", &home).env("TMPDIR", &tmp).env("TERM", "dumb").env("NO_COLOR", "1")
+        .env("XDG_CONFIG_HOME", home.join(".config")).env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache")).env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("CARGO_HOME", home.join(".cargo"))
+        .env("OPENCODE_CONFIG", home.join("opencode.json"))
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+        .env("CODEX_HOME", home.join(".codex"))
+        .env("CODEX_OSS_BASE_URL", &v1)
+        .env("OLLAMA_HOST", &cfg.ollama)
+        .env("PI_OFFLINE", "1").env("PI_TELEMETRY", "0").env("PI_SKIP_VERSION_CHECK", "1")
+        .env("LDG_MAX_TURNS", s.max_turns.to_string()).env("LDG_BASH_TIMEOUT", "120");
+    // the private bin dir first, so `qwen`/`codex` resolve even when they are not on the user's PATH
+    let path = format!("{}:{}", private_bin().display(), std::env::var("PATH").unwrap_or_default());
+    cmd.env("PATH", path);
+    Ok((cmd, home))
+}
+
+/// `ldg sandbox`: run any command under the harness profile (private home "manual"), inheriting stdio.
+pub fn sandbox_cmd(cwd: &Path, read_only: bool, argv: &[String]) -> Result<i32> {
+    let home = state_dir().join("hhome/manual");
+    std::fs::create_dir_all(home.join("tmp"))?;
+    let home = home.canonicalize()?;
+    let cwd = cwd.canonicalize()?;
+    let (prog, rest) = argv.split_first().context("no command given")?;
+    let st = Command::new("/usr/bin/sandbox-exec")
+        .arg("-p").arg(profile(&cwd, &home, !read_only)).arg(prog).args(rest)
+        .current_dir(&cwd).env("TMPDIR", home.join("tmp"))
+        .status()?;
+    Ok(st.code().unwrap_or(1))
+}
+
+fn u(v: &Value, keys: &[&str]) -> u64 {
+    keys.iter().find_map(|k| v[*k].as_u64()).unwrap_or(0)
+}
+
+fn text_of(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter()
+            .filter(|p| p["type"] == "text")
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn jsonl(stdout: &str) -> impl Iterator<Item = Value> + '_ {
+    stdout.lines().filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+}
+
+/// Turn a harness's stdout into the common outcome fields.
+pub fn parse(harness: &str, stdout: &str, home: &Path) -> Parsed {
+    let mut p = Parsed::default();
+    match harness {
+        "pi" => {
+            for ev in jsonl(stdout) {
+                match ev["type"].as_str() {
+                    Some("turn_end") => p.turns += 1,
+                    Some("message_end") if ev["message"]["role"] == "assistant" => {
+                        let m = &ev["message"];
+                        p.in_tokens += u(&m["usage"], &["input", "input_tokens"]) + u(&m["usage"], &["cacheRead"]);
+                        p.out_tokens += u(&m["usage"], &["output", "output_tokens"]);
+                        let t = text_of(&m["content"]);
+                        if !t.trim().is_empty() {
+                            p.result = t;
+                        }
+                        if let Some(e) = m["errorMessage"].as_str() {
+                            p.status = format!("error: {e}");
+                        }
+                    }
+                    Some("agent_end") if p.status.is_empty() => p.status = "success".into(),
+                    _ => {}
+                }
+            }
+        }
+        "opencode" => {
+            for ev in jsonl(stdout) {
+                let part = &ev["part"];
+                match ev["type"].as_str() {
+                    Some("step_finish") => {
+                        p.turns += 1;
+                        let t = &part["tokens"];
+                        p.in_tokens += u(t, &["input"]) + u(&t["cache"], &["read"]);
+                        p.out_tokens += u(t, &["output"]) + u(t, &["reasoning"]);
+                    }
+                    Some("text") => {
+                        if let Some(t) = part["text"].as_str() {
+                            if !t.trim().is_empty() {
+                                p.result = t.to_string();
+                            }
+                        }
+                    }
+                    Some("error") => p.status = format!("error: {}", ev["error"]),
+                    _ => {}
+                }
+            }
+            if p.status.is_empty() {
+                p.status = "success".into();
+            }
+        }
+        "qwen" => {
+            // --output-format json: one JSON document (array of messages, or an object with `response`)
+            let v: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+            let items: Vec<Value> = match &v {
+                Value::Array(a) => a.clone(),
+                Value::Object(_) => vec![v.clone()],
+                _ => jsonl(stdout).collect(),
+            };
+            for it in &items {
+                if it["type"] == "assistant" {
+                    p.turns += 1;
+                    let t = text_of(&it["message"]["content"]);
+                    if !t.trim().is_empty() {
+                        p.result = t;
+                    }
+                }
+                if it["type"] == "result" || !it["response"].is_null() {
+                    if let Some(r) = it["result"].as_str().or(it["response"].as_str()) {
+                        p.result = r.to_string();
+                    }
+                    let us = if it["usage"].is_null() { &it["stats"] } else { &it["usage"] };
+                    p.in_tokens = u(us, &["input_tokens", "prompt_tokens"]).max(p.in_tokens);
+                    p.out_tokens = u(us, &["output_tokens", "completion_tokens"]).max(p.out_tokens);
+                    if let Some(n) = it["num_turns"].as_u64() {
+                        p.turns = n;
+                    }
+                    p.status = if it["is_error"] == true { "error".into() } else { "success".into() };
+                }
+            }
+        }
+        "codex" => {
+            for ev in jsonl(stdout) {
+                match ev["type"].as_str() {
+                    Some("turn.completed") => {
+                        p.status = "success".into();
+                        let us = &ev["usage"];
+                        p.in_tokens += u(us, &["input_tokens"]) + u(us, &["cached_input_tokens"]);
+                        p.out_tokens += u(us, &["output_tokens"]);
+                    }
+                    Some("item.completed") => {
+                        let it = &ev["item"];
+                        // one model step per tool call/message
+                        if it["type"] != "reasoning" {
+                            p.turns += 1;
+                        }
+                        if it["type"] == "agent_message" {
+                            if let Some(t) = it["text"].as_str() {
+                                p.result = t.to_string();
+                            }
+                        }
+                    }
+                    Some("turn.failed") | Some("error") => p.status = format!("error: {}", ev),
+                    _ => {}
+                }
+            }
+            if let Ok(t) = std::fs::read_to_string(home.join("last-message.txt")) {
+                if !t.trim().is_empty() {
+                    p.result = t;
+                }
+            }
+        }
+        _ => {}
+    }
+    if p.status.is_empty() {
+        p.status = if p.result.is_empty() { "error".into() } else { "success".into() };
+    }
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_confines_writes() {
+        let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), true);
+        assert!(p.contains("(deny file-write*)") && p.contains("(subpath \"/w/repo\")") && p.contains("(subpath \"/h/pi\")"));
+        assert!(p.contains("(deny network*)") && p.contains("localhost:*"));
+        let r = profile(Path::new("/w/repo"), Path::new("/h/pi"), false);
+        assert!(!r.contains("(subpath \"/w/repo\")"));
+    }
+
+    #[test]
+    fn parses_pi_events() {
+        let out = r#"{"type":"session"}
+{"type":"turn_start"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done: fixed x"}],"usage":{"input":100,"output":20,"cacheRead":50}}}
+{"type":"turn_end"}
+{"type":"agent_end","messages":[]}"#;
+        let p = parse("pi", out, Path::new("/nonexistent"));
+        assert_eq!((p.turns, p.in_tokens, p.out_tokens, p.status.as_str()), (1, 150, 20, "success"));
+        assert_eq!(p.result, "done: fixed x");
+    }
+}

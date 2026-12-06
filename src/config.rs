@@ -8,6 +8,8 @@ pub struct Config {
     pub model: String,
     pub fast_model: String,
     pub handoff_model: String,
+    pub harness: String,
+    pub max_output: u32,
     pub claude: String,
     pub compact: String,
     pub log: Option<PathBuf>,
@@ -36,6 +38,12 @@ impl Config {
             model: var("LOCAL_DELEGATE_MODEL").unwrap_or_else(|| "ld-coder".into()),
             fast_model: var("LOCAL_DELEGATE_FAST_MODEL").unwrap_or_else(|| "ld-fast".into()),
             handoff_model: var("LOCAL_DELEGATE_HANDOFF_MODEL").unwrap_or_else(|| "ld-handoff".into()),
+            // Default from bench/results/2026-12-06-{experiments,confirm}: pi without thinking matched Claude
+            // Code's pass rate in about a third of the time. Claude Code when pi isn't installed.
+            harness: var("LOCAL_DELEGATE_HARNESS").unwrap_or_else(|| {
+                if crate::harness::pi_ready() { "pi+think-off".into() } else { "claude".into() }
+            }),
+            max_output: var("LOCAL_DELEGATE_MAX_OUTPUT").and_then(|v| v.parse().ok()).unwrap_or(16000),
             claude: var("LOCAL_DELEGATE_CLAUDE")
                 .or_else(|| which("claude"))
                 .unwrap_or_else(|| format!("{home}/.local/bin/claude")),
@@ -70,7 +78,7 @@ impl Config {
             ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", self.compact.clone()),
             // Local models occasionally fall into repetition loops (observed: 26k tokens in one 5-minute response).
             // Cap the output per response and the wall time per request so a loop costs minutes, not the run.
-            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "16000".into()),
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", self.max_output.to_string()),
             ("API_TIMEOUT_MS", "300000".into()),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
             ("DISABLE_TELEMETRY", "1".into()),

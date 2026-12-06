@@ -1,0 +1,30 @@
+
+=== qwen3.6:35b-a3b-coding-nvfp4
+   agent explore              PASS    16s turns= 8 status=success
+   agent py-bugfix            FAIL    42s turns=14 status=success
+   agent py-debug             PASS   558s turns=23 status=success
+   agent py-feature           FAIL   126s turns=14 status=success
+   agent py-rename            PASS    51s turns=28 status=success
+   agent rs-feature           PASS   117s turns=21 status=success
+   agent rs-refactor          PASS    66s turns=18 status=success
+ agent:   5/7 in 975.0s
+   plan  handoff-ini-booking  PASS plan_ok=true shape_ok=true 340s
+ delegate: tool-choice 4/5  plans 1/1
+   FAIL "Rename the function get_usr to get_user everywhere in the repo and mak" -> ["local_task({\"cwd\":\"/work/repo\",\"task\":\"Find all occurrences of the function name `get_usr` in the codebase (including function definitions, calls, tests, comments if they )"]
+
+=== qwen3.8:27b-dflash2-nvfp4
+   agent explore              PASS    32s turns= 9 status=success
+   agent py-bugfix            PASS    89s turns= 8 status=success
+   agent py-debug             PASS   317s turns=13 status=success
+   agent py-feature           PASS   480s turns=20 status=success
+   agent py-rename            PASS   183s turns=17 status=success
+   agent rs-feature           PASS   524s turns=19 status=success
+   agent rs-refactor          PASS   248s turns=15 status=success
+ agent:   7/7 in 1872.0s
+   plan  handoff-ini-booking  PASS plan_ok=true shape_ok=true 731s
+ delegate: tool-choice 2/5  plans 1/1
+   FAIL "Rename the function get_usr to get_user everywhere in the repo and mak" -> ["local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Find all occurrences of the identifier \\\"get_usr\\\" in the repository. Report:\\n1. The exact file paths and line number)"]
+   FAIL "We need to choose between event sourcing and a CRUD model for the new " -> ["local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Summarize the tech stack, data model, and any existing domain logic relevant to a billing service. Look for: language/)"]
+   FAIL "[ldg handoff guard: context 88% used] Session budget is nearly exhaust" -> ["read_file({\"path\":\"/work/repo/api/handlers.py\"})","read_file({\"path\":\"/work/repo/tests/test_handlers.py\"})","read_file({\"path\":\"/work/repo/docs/api.md\"})"]
+
+=== gemma4:26b-nvfp4

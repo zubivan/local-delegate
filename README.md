@@ -1,4 +1,5 @@
-# local-delegate
+| `docs/benchmarks.md` | Measurements and the model decision |
+| `docs/harnesses.md`, `scripts/setup-harnesses.sh` | Worker harness comparison (Claude Code, pi, opencode, qwen-code, Codex) and the pi setup || `ldg task "…" --cwd repo [--edit] [--harness spec]` | Agentic task: a sandboxed worker agent (pi by default, or headless Claude Code) driven by the local model |# local-delegate
 
 Let Claude (Opus, in Claude Code) **delegate work to a local model** running on this Mac's GPU: free,
 private, and fast. The frontier model keeps planning, judgement and review; the local model does the
@@ -12,9 +13,9 @@ Built and measured on an **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26,
             └──────┬───────────────────────┬─────────────┘
           local_ask│ (MCP)        local_task│ (MCP)
                    ▼                        ▼
-        ldg reads files itself   claude --bare -p  (isolated, sandboxed, no Anthropic creds)
-        → one /api/chat call       ANTHROPIC_BASE_URL=http://localhost:11434
-                   │                        │  Read/Grep/Glob/Edit/Bash
+        ldg reads files itself   worker agent: pi (default) or claude --bare -p
+        → one /api/chat call       OS sandbox, no network, no credentials
+                   │                        │  read/grep/find/edit/bash
                    └──────────┬─────────────┘
                               ▼
                  Ollama (MLX, nvfp4) ── ld-coder ── <model, see below>
@@ -28,6 +29,8 @@ scripts/setup.sh --register --server-env --hooks
 
 This does four things:
 1. Builds `ldg` and installs it to `~/.cargo/bin`.
+   (The default worker harness, pi, is set up separately and privately by `scripts/setup-harnesses.sh`; without
+   it, `local_task` falls back to Claude Code.)
 2. Pulls the recommended model and creates the `ld-coder` and `ld-fast` aliases with tuned context and sampling.
 3. Sets Ollama keep-alive and parallelism.
 4. Registers the MCP server for all your Claude Code projects and symlinks the skills from `.claude/skills/`.
@@ -44,7 +47,8 @@ session, try: *"use local_task to find where we parse config and list every key"
 | `ldg mcp` | MCP server exposing `local_ask`, `local_task`, `local_status` |
 | `ldg ask "…" -f 'src/**/*.rs'` | One-shot prompt with server-side file attachment (also handy in shell scripts) |
 | `ldg task "…" --cwd repo [--edit]` | Agentic task: headless Claude Code driven by the local model |
-| `ldg claude` | Interactive Claude Code fully on the local model (every tier mapped to local aliases) |
+| `ldg claude [--proxy]` | Interactive Claude Code fully on the local model (every tier mapped to local aliases) |
+| `ldg run -- <cmd>` | Run any tool with its model traffic through `ldg proxy` (prefix reuse, first-byte time, tokens) |
 | `ldg status` | Models, aliases, what's loaded |
 | `ldg bench` | Benchmark harness: speed, tool calling, quality, **agentic tasks graded by hidden tests**, and **delegation** (can the model supervise and write executable handoff plans?) |
 | `bench/tasks/` | 7 agentic fixtures (bug fix, feature from spec, Rust refactor, Rust feature, rename, bug-report debugging, codebase Q&A) |
@@ -89,17 +93,39 @@ session, try: *"use local_task to find where we parse config and list every key"
 150k tokens of attachments). Use it to summarise logs, explain modules, do first-pass reviews, draft docs,
 or extract JSON.
 
-**`local_task`** `{task, cwd, mode: read|edit, allow_commands?, sandbox?, max_turns?, timeout_s?}`: spawns
-`claude --bare -p --model ld-coder` against Ollama. The local model drives Claude Code's own tools, so there
-is no home-grown agent loop to maintain.
-- **read** (default): Read/Grep/Glob only, plus shell command prefixes from `allow_commands`.
-- **edit**: Edit/Write, plus *any* shell command inside Claude Code's **OS sandbox** (Seatbelt). Writes are
-  confined to `cwd` and there is no network.
+**`local_task`** `{task, cwd, mode: read|edit, allow_commands?, sandbox?, max_turns?, timeout_s?, harness?}`: runs a
+worker agent on the local model. The default harness is **pi with thinking off** (`pi+think-off`), which matched
+Claude Code's pass rate in a third to half the time ([docs/harnesses.md](docs/harnesses.md)). With
+`harness: "claude"` (or when pi isn't set up) it spawns `claude --bare -p --model ld-coder` against Ollama instead.
+Either way there is no home-grown agent loop to maintain.
+- **read** (default): read and search tools only. Claude Code also gets the shell command prefixes from
+  `allow_commands`; pi gets a shell when `allow_commands` is set, with `cwd` kept read-only by the OS sandbox.
+- **edit**: edit/write, plus *any* shell command inside an **OS sandbox** (Seatbelt): Claude Code's own, or ldg's
+  profile for pi. Writes are confined to `cwd` and there is no network.
 - It returns the worker's final report plus `git status` and diffstat.
-- Safety: `--bare` means hooks, plugins and CLAUDE.md are skipped and the keychain is never read, so no
-  Anthropic credentials are sent to the local server. Web tools and nested subagents are disabled.
+- Safety: pi runs under ldg's Seatbelt profile with a cleared environment, a private home and no access to credential
+  stores. Claude Code runs in `--bare` mode: hooks, plugins and CLAUDE.md are skipped and the keychain is never read, so
+  no Anthropic credentials are sent to the local server. Web tools and nested subagents are disabled.
 
 **`local_status`**: health and model inventory.
+
+**`ldg proxy`** sits between a harness and its model server. It logs, per model request, how much of the
+previous request's prompt was kept unchanged (what lets the server reuse its cache), the time to the first byte, and the reported usage.
+It can force thinking off (`--think-off`). It also works for a *frontier* session, if you opt in:
+
+```bash
+ldg run --upstream https://api.anthropic.com -- claude   # frontier session; your login passes through, headers never logged
+ldg run -- pi                                          # any tool on the local model (Ollama upstream by default)
+ldg claude --proxy [--think-off]                       # interactive Claude Code on the local model, via the proxy
+```
+
+`ldg run` starts the proxy for the lifetime of the command, sets `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`,
+`OLLAMA_HOST` and `CODEX_OSS_BASE_URL`, passes the exit code through, and prints a summary at the end, e.g.
+`2 requests, prefix kept 100% avg, first byte 0.7s avg, ... (81% of input read from cache)`. Logs go to
+`~/.local/state/ldg/proxy/`. The standalone form is `ldg proxy --port 11435 [--upstream URL] [--log FILE]`.
+
+Tested with a subscription login on 2026-12-06: the prefix-kept metric matched Anthropic's cache reads (100% / 100%).
+`LDG_PROXY_DUMP=<dir>` saves full request bodies for debugging (they contain the conversation).
 
 Every call can be logged to JSONL (`LOCAL_DELEGATE_LOG`) with model, seconds, turns and status.
 
@@ -137,9 +163,10 @@ model that got everything right.
 3. **Give workers a real shell, sandboxed.** Prefix allowlists made the worker burn turns on denied
    heredocs and `python3 -c` calls (3/5 tasks passed, 574 s). With Claude Code's OS sandbox in edit mode, the same model
    scored 5/5 in 355 s.
-4. **Reuse Claude Code as the worker harness** (`claude --bare -p`) instead of writing an agent loop:
-   you get its edit tools, permissions, sandbox and compaction for free. Its system prompt in `--bare` is
-   only about 1.2k tokens, so it costs little on a local model.
+4. **Reuse an existing agent harness** instead of writing an agent loop. Claude Code (`claude --bare -p`) was the
+   first choice: you get its tools, sandbox and compaction for free, with only about 1.5k tokens of fixed prompt.
+   In a head-to-head on the same model, pi (1.7k) with thinking off matched it at 2.5× the speed, so pi is now the
+   default ([docs/harnesses.md](docs/harnesses.md)).
 5. **Watch the defaults.** Some Ollama tags ship `presence_penalty 1.5` (bad for code), Claude Code assumes
    a 1M context for unknown models (set `CLAUDE_CODE_AUTO_COMPACT_WINDOW`), changing `num_ctx` per request
    reloads the model, and a binary named `ld` would shadow the system linker.
@@ -152,3 +179,10 @@ model that got everything right.
    fenced or `backticked` lines. Before this fix, one sentence in `## Verify` cost a 2.7 h run.
 9. **Under the OS sandbox, allow Bash outright.** Claude Code's own approval checks (e.g. for `VAR=x cmd`) become
    silent denials in headless mode. The sandbox is the real boundary.
+10. **Ollama ignores thinking budgets and `max_completion_tokens`.** Only "thinking off" works
+    (`thinking: {type: disabled}` or `reasoning_effort: "none"`), and only `max_tokens` caps output. A harness that sends
+    `max_completion_tokens` (pi, by default) runs uncapped. With thinking on, single responses ran to the 16k cap
+    (3 minutes each); raising the cap to 32k made results worse, not better.
+11. **Measure the harness, not only the model.** The same model scored 8/14 to 12/14 depending on harness and
+    thinking settings, and a missing `rg` binary in the sandbox silently broke pi's search tool. Use
+    `ldg bench --harness … --repeat 3` and `ldg proxy` logs before trusting a single run.

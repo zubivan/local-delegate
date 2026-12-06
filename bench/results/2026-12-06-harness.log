@@ -1,0 +1,64 @@
+
+=== ld-coder @claude
+   agent explore              PASS    18s turns= 8 in=  10102 out=  1304 status=success run=1
+   agent explore              PASS    14s turns= 8 in=   9919 out=  1241 status=success run=2
+   agent explore              PASS    14s turns= 9 in=   9911 out=  1344 status=success run=3
+   agent py-bugfix            FAIL    25s turns= 7 in=  20658 out=  2053 status=success run=1
+   agent py-bugfix            PASS    31s turns=11 in=  43829 out=  2618 status=success run=2
+   agent py-bugfix            FAIL    47s turns=15 in=  75716 out=  4036 status=success run=3
+   agent py-debug             PASS   185s turns=17 in= 239338 out= 15922 status=success run=1
+   agent py-debug             PASS   388s turns=13 in= 129818 out= 34031 status=success run=2
+   agent py-debug             PASS   450s turns=20 in= 116826 out= 40045 status=success run=3
+kill: -78897: Operation not permitted
+   agent py-feature           FAIL   602s turns= 0 in=      0 out=     0 status=timeout run=1
+         local_task produced no JSON result (timed out after 600s; partial edits may be on disk). stdout tail:  stderr tail: [claude-code:unrecognized_model] {"model":"ld-coder","query_source":"sdk"} 
+   agent py-feature           PASS   321s turns=21 in= 250733 out= 28676 status=success run=2
+   agent py-feature           PASS   410s turns=23 in= 363882 out= 38140 status=success run=3
+   agent py-rename            PASS    40s turns=20 in=  34999 out=  3467 status=success run=1
+   agent py-rename            PASS    62s turns=26 in=  73773 out=  5261 status=success run=2
+   agent py-rename            PASS    69s turns=24 in=  50149 out=  5886 status=success run=3
+   agent rs-feature           FAIL   212s turns=14 in= 210297 out= 16310 status=success run=1
+kill: -83431: Operation not permitted
+   agent rs-feature           FAIL   902s turns= 0 in=      0 out=     0 status=timeout run=2
+         local_task produced no JSON result (timed out after 900s; partial edits may be on disk). stdout tail:  stderr tail: [claude-code:unrecognized_model] {"model":"ld-coder","query_source":"sdk"} 
+   agent rs-feature           PASS   298s turns=13 in=  97318 out= 27432 status=success run=3
+   agent rs-refactor          PASS   184s turns=28 in= 193477 out= 15654 status=success run=1
+   agent rs-refactor          PASS    54s turns=17 in=  65046 out=  4379 status=success run=2
+   agent rs-refactor          PASS    65s turns=21 in= 164733 out=  4800 status=success run=3
+ agent:   16/21 in 1464.0s
+
+=== ld-coder @pi
+   agent explore              PASS    13s turns= 7 in=  14559 out=   956 status=success run=1
+   agent explore              PASS    26s turns= 9 in=  24892 out=  2191 status=success run=2
+   agent explore              PASS    28s turns= 8 in=  21290 out=  2419 status=success run=3
+   agent py-bugfix            FAIL    25s turns= 5 in=  18842 out=  2046 status=success run=1
+   agent py-bugfix            FAIL    40s turns= 5 in=  22511 out=  3408 status=success run=2
+   agent py-bugfix            FAIL    27s turns= 5 in=  19561 out=  2304 status=success run=3
+   agent py-debug             PASS   190s turns=15 in= 211077 out= 16454 status=success run=1
+   agent py-debug             PASS   208s turns=11 in= 139205 out= 16910 status=success run=2
+   agent py-debug             PASS   157s turns=14 in= 122926 out= 13419 status=success run=3
+   agent py-feature           PASS   165s turns=13 in= 124806 out= 13946 status=success run=1
+   agent py-feature           PASS   207s turns=17 in= 264014 out= 17022 status=success run=2
+   agent py-feature           FAIL    95s turns=15 in= 133080 out=  7866 status=success run=3
+   agent py-rename            PASS    33s turns= 7 in=  34128 out=  2780 status=success run=1
+   agent py-rename            PASS    43s turns= 6 in=  32839 out=  3542 status=success run=2
+   agent py-rename            PASS    38s turns= 8 in=  39165 out=  3212 status=success run=3
+   agent rs-feature           PASS   100s turns=20 in= 201627 out=  7787 status=success run=1
+kill: -92233: Operation not permitted
+   agent rs-feature           FAIL   902s turns= 2 in=   6135 out=   419 status=timeout run=2
+         pi produced no final message (timed out after 900s; partial edits may be on disk). stdout tail: contentIndex":0,"delta":"0"}} {"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"0"}} {"type":"message_update","assistantMessageEvent":{"type":"thinking_de
+kill: -94413: Operation not permitted
+   agent rs-feature           FAIL   902s turns= 2 in=   6133 out=   420 status=timeout run=3
+         pi produced no final message (timed out after 900s; partial edits may be on disk). stdout tail: contentIndex":0,"delta":"9"}} {"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"9"}} {"type":"message_update","assistantMessageEvent":{"type":"thinking_de
+   agent rs-refactor          PASS    38s turns= 8 in=  50863 out=  3060 status=success run=1
+   agent rs-refactor          PASS    41s turns=10 in=  49505 out=  3358 status=success run=2
+   agent rs-refactor          PASS    41s turns= 9 in=  60036 out=  3300 status=success run=3
+ agent:   15/21 in 1106.0s
+
+=== ld-coder @opencode
+   agent explore              PASS    43s turns= 8 in=  72434 out=  1954 status=success run=1
+   agent explore              PASS    60s turns= 4 in=  33521 out=  1494 status=success run=2
+   agent explore              PASS    51s turns= 4 in=  38718 out=  1417 status=success run=3
+   agent py-bugfix            FAIL   222s turns=13 in= 133873 out=  3949 status=success run=1
+   agent py-bugfix            FAIL   187s turns= 8 in=  72348 out=  1492 status=success run=2
+   agent py-bugfix            FAIL    63s turns= 9 in=  88071 out=  3676 status=success run=3

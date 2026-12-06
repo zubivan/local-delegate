@@ -140,6 +140,38 @@ pub fn task(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
 }
 
 pub fn task_run(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutcome> {
+    // Harness spec: `name[+option...]`, e.g. `claude`, `pi+think-off`, `claude+out32k+proxy`.
+    //   think-off  thinking off (Ollama ignores thinking budgets): pi does it natively, other harnesses
+    //              go through ldg's proxy, which rewrites each request
+    //   out32k     32k output tokens per response instead of 16k (thinking counts against it)
+    //   proxy      route through the proxy only to log prefix reuse / time-to-first-byte (also: LDG_PROXY_LOG)
+    let spec = a["harness"].as_str().filter(|h| !h.is_empty()).unwrap_or(&cfg.harness).to_string();
+    let mut parts = spec.split('+');
+    let harness = parts.next().unwrap_or("claude").to_string();
+    let opts: Vec<&str> = parts.collect();
+    if !crate::harness::valid_spec(&spec) {
+        bail!("bad harness spec {spec}: name in {:?}, options in {:?} (guards: pi only)",
+              crate::harness::HARNESSES, crate::harness::OPTIONS);
+    }
+    let mut local = cfg.clone();
+    if opts.contains(&"out32k") {
+        local.max_output = 32000;
+    }
+    let log = std::env::var("LDG_PROXY_LOG").ok().filter(|s| !s.is_empty());
+    let think_off = opts.contains(&"think-off");
+    let native_off = think_off && harness == "pi";
+    let _proxy = if (think_off && !native_off) || opts.contains(&"proxy") || log.is_some() {
+        let p = crate::proxy::start(&cfg.ollama, crate::proxy::ProxyOpts {
+            think_off: think_off && !native_off,
+            log: log.map(PathBuf::from),
+            label: spec.clone(),
+        })?;
+        local.ollama = p.url.clone();
+        Some(p)
+    } else {
+        None
+    };
+    let cfg = &local;
     let model = cfg.resolve(a["model"].as_str());
     let prompt = a["task"].as_str().context("`task` is required")?;
     let cwd = PathBuf::from(a["cwd"].as_str().context("`cwd` is required")?);
@@ -188,6 +220,10 @@ Edit/Write tools over shell redirection for changing files. "
         a["system"].as_str().unwrap_or("")
     );
 
+    if harness != "claude" {
+        return other_harness(cfg, &harness, opts.contains(&"guards"), native_off, &model, prompt, &guidance, &cwd, edit,
+                             !strs(&a["allow_commands"]).is_empty(), max_turns, timeout, progress);
+    }
     let mut cmd = Command::new(&cfg.claude);
     cmd.current_dir(&cwd)
         .args(["--bare", "-p", prompt, "--model", &model])
@@ -273,6 +309,44 @@ Edit/Write tools over shell redirection for changing files. "
     Ok(o)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn other_harness(cfg: &Config, harness: &str, guards: bool, think_off: bool, model: &str, prompt: &str, guidance: &str, cwd: &Path, edit: bool,
+                 shell: bool, max_turns: u64, timeout: u64, progress: Progress) -> Result<TaskOutcome> {
+    let spec = crate::harness::Spec { model, prompt, guidance, cwd, edit, shell, max_turns, guards, think_off };
+    let (cmd, home) = crate::harness::command(cfg, harness, &spec)?;
+    let before = git(cwd, &["status", "--porcelain"]);
+    let t0 = Instant::now();
+    let (stdout, stderr, timed_out) = heartbeat(progress, &format!("local_task[{harness}:{model}]"), || {
+        run_with_timeout(cmd, Duration::from_secs(timeout))
+    })?;
+    let p = crate::harness::parse(harness, &stdout, &home);
+    let mut o = TaskOutcome {
+        model: model.to_string(),
+        mode: format!("{}+seatbelt via {harness}", if edit { "edit" } else { "read" }),
+        secs: t0.elapsed().as_secs_f64(),
+        timed_out,
+        result: p.result,
+        status: if timed_out { "timeout".into() } else { p.status },
+        turns: p.turns,
+        in_tokens: p.in_tokens,
+        out_tokens: p.out_tokens,
+        ..Default::default()
+    };
+    if o.result.trim().is_empty() {
+        o.result = format!("{harness} produced no final message{}.\nstdout tail: {}\nstderr tail: {}",
+            if timed_out { format!(" (timed out after {timeout}s; partial edits may be on disk)") } else { String::new() },
+            tail(&stdout, 1500), tail(&stderr, 1500));
+    }
+    let after = git(cwd, &["status", "--porcelain"]);
+    if after.is_some() && after != before {
+        let stat = git(cwd, &["diff", "--stat"]).unwrap_or_default();
+        o.changes = format!("{}\n{}", after.unwrap_or_default().trim_end(), stat.trim_end());
+    }
+    cfg.log(json!({"tool": "local_task", "harness": harness, "model": o.model, "mode": o.mode, "turns": o.turns,
+                   "secs": o.secs, "status": o.status}));
+    Ok(o)
+}
+
 fn tail(s: &str, n: usize) -> &str {
     let mut i = s.len().saturating_sub(n);
     while !s.is_char_boundary(i) {
@@ -283,7 +357,9 @@ fn tail(s: &str, n: usize) -> &str {
 
 /// Spawn, collect stdout/stderr on threads, kill after `timeout`.
 fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<(String, String, bool)> {
-    let mut child = cmd.spawn().context("spawning claude (set LOCAL_DELEGATE_CLAUDE?)")?;
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0); // so a timeout kills the harness's children too (node, shells, test runs)
+    let mut child = cmd.spawn().with_context(|| format!("spawning {:?}", cmd.get_program()))?;
     let mut so = child.stdout.take().unwrap();
     let mut se = child.stderr.take().unwrap();
     let ho = std::thread::spawn(move || {
@@ -303,6 +379,11 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<(String, Stri
             break;
         }
         if t0.elapsed() > timeout {
+            let pg = format!("-{}", child.id());
+            let _ = Command::new("kill").args(["-TERM", "--", &pg]).status();
+            std::thread::sleep(Duration::from_secs(2));
+            // stderr silenced: once TERM worked, only the unreaped leader is left and macOS answers EPERM
+            let _ = Command::new("kill").args(["-KILL", "--", &pg]).stderr(std::process::Stdio::null()).status();
             let _ = child.kill();
             let _ = child.wait();
             timed_out = true;

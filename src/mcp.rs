@@ -39,8 +39,8 @@ reasoning: verify anything you act on.",
         },
         {
             "name": "local_task",
-            "description": "Delegate a multi-step agentic task to an isolated headless Claude Code session powered by a \
-LOCAL model. It can Read/Grep/Glob inside `cwd`. With mode='edit' it can also edit files there and run any \
+            "description": "Delegate a multi-step agentic task to an isolated, OS-sandboxed worker agent (pi, or headless Claude Code) \
+powered by a LOCAL model. It can Read/Grep/Glob inside `cwd`. With mode='edit' it can also edit files there and run any \
 shell command inside an OS sandbox (writes confined to cwd, no network: pre-fetch dependencies). In read mode \
 it may run only the command prefixes listed in allow_commands. Returns its final \
 report plus git status/diffstat of what changed. Use for well-specified, verifiable work: codebase exploration \
@@ -55,6 +55,7 @@ afterwards. Takes from tens of seconds to several minutes. Prefer a clean git tr
                                    "description": "Shell command prefixes the worker may run."},
                 "model": {"type": "string", "description": "'smart' (default), 'fast', or an Ollama tag."},
                 "sandbox": {"type": "boolean", "description": "Edit mode only. Default true. false = shell limited to allow_commands, unsandboxed."},
+                "harness": {"type": "string", "description": "Worker agent harness spec name[+option...]: claude, pi, opencode, qwen or codex, options think-off, out32k, proxy, guards. Default pi+think-off (claude if pi is missing); non-claude harnesses run under ldg's Seatbelt profile. Leave unset unless comparing."},
                 "max_turns": {"type": "integer", "description": "Default 50 (edit) / 30 (read)."},
                 "timeout_s": {"type": "integer", "description": "Default 900, max 1800."},
                 "system": {"type": "string", "description": "Extra instructions appended to the worker's system prompt."}

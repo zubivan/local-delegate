@@ -1,0 +1,16 @@
+
+=== ld-coder @opencode
+   agent explore              PASS   190s turns= 4 in=  30996 out=   845 status=success
+   agent py-bugfix            FAIL   455s turns=10 in=  96415 out=  2600 status=success
+   agent py-debug             PASS   278s turns=13 in= 137534 out=  8740 status=success
+   agent py-feature           FAIL   232s turns= 4 in=  33321 out= 17660 status=success
+   agent py-rename            PASS   119s turns= 7 in=  76731 out=  5751 status=success
+   agent rs-feature           PASS   148s turns=14 in= 160227 out= 10312 status=success
+   agent rs-refactor          PASS   100s turns=18 in= 210837 out=  6292 status=success
+ agent:   5/7 in 1523.0s
+
+=== ld-coder @qwen
+   agent explore              FAIL    27s turns= 2 in=  21401 out=   951 status=success
+   agent py-bugfix            FAIL    58s turns= 8 in= 134782 out=  2989 status=success
+kill: -9485: Operation not permitted
+   agent py-debug             PASS   602s turns= 0 in=      0 out=     0 status=timeout

@@ -1,0 +1,82 @@
+{
+  "ld-handoff @pi+think-off": {
+    "agent": {
+      "explore": {
+        "denials": [],
+        "in_tokens": 9718,
+        "ok": true,
+        "out_tokens": 923,
+        "secs": 64.0,
+        "status": "success",
+        "turns": 4,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796574398137804000"
+      },
+      "harness": "pi+think-off",
+      "in_tokens_per_pass": 1599493,
+      "passed": 6,
+      "py-bugfix": {
+        "denials": [],
+        "in_tokens": 22840,
+        "ok": true,
+        "out_tokens": 1143,
+        "secs": 29.0,
+        "status": "success",
+        "turns": 7,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-bugfix-1796574462248800000"
+      },
+      "py-debug": {
+        "denials": [],
+        "in_tokens": 101501,
+        "ok": true,
+        "out_tokens": 5444,
+        "secs": 111.0,
+        "status": "success",
+        "turns": 18,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-debug-1796574491880842000"
+      },
+      "py-feature": {
+        "denials": [],
+        "in_tokens": 69863,
+        "ok": true,
+        "out_tokens": 4227,
+        "secs": 111.0,
+        "status": "success",
+        "turns": 13,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1796574602892748000"
+      },
+      "py-rename": {
+        "denials": [],
+        "in_tokens": 20982,
+        "ok": true,
+        "out_tokens": 2027,
+        "secs": 41.0,
+        "status": "success",
+        "turns": 6,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-rename-1796574713857445000"
+      },
+      "repeat": 1,
+      "rs-feature": {
+        "denials": [],
+        "in_tokens": 1256324,
+        "ok": false,
+        "out_tokens": 26409,
+        "secs": 632.0,
+        "status": "success",
+        "turns": 58,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-feature-1796574754904867000"
+      },
+      "rs-refactor": {
+        "denials": [],
+        "in_tokens": 118265,
+        "ok": true,
+        "out_tokens": 7047,
+        "secs": 158.0,
+        "status": "success",
+        "turns": 13,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-rs-refactor-1796575387606191000"
+      },
+      "total": 7,
+      "total_secs": 1146.0
+    }
+  }
+}

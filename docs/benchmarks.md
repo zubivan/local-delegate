@@ -15,6 +15,9 @@ Hardware: **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26, Ollama 0.40.21
 `ldg handoff` / `handoff_start` default to `ld-handoff` when it is installed, and fall back to `ld-coder` otherwise.
 Override the models with `LD_SMART`, `LD_FAST` and `LD_HANDOFF` in `scripts/setup.sh`.
 
+Worker harness for `local_task` and handoff runs: **pi with thinking off** (`pi+think-off`). See
+[harnesses.md](harnesses.md). On it, `ld-handoff` ran the delegated plan in 296 s instead of 731 s.
+
 ## Results (2026-12-05, `bench/results/2026-12-05-full.json`)
 
 | Model | Prefill tok/s @8k | Decode tok/s | Tool calls | Quality | Agentic tasks | Agent time (s) | Delegation: tool choice | Delegation: plan run |
@@ -55,6 +58,21 @@ Per-task wall time in seconds (✗ = hidden tests failed, T = timed out: 600 s f
 * **The misses of the fast model are cheap.** qwen3.6 coding failed only py-bugfix: it missed the nearest-rank percentile at
   `p=0`, in 36 s. A supervisor with a test catches that and a retry fixes it, all well inside the time the
   slower models need for the first attempt.
+
+## Re-run after the harness fixes (2026-12-06, `bench/results/2026-12-06-rerun.json`)
+
+This re-run used the agent and delegate suites only, after the prose-in-Verify fix and with Bash allowed under the sandbox. gemma4 was stopped early to free the
+GPU for the harness comparison.
+
+| Model | Agentic tasks | Agent time (s) | Delegation: tool choice | Delegation: plan run |
+|---|---:|---:|---:|---:|
+| qwen3.6:35b-a3b-coding-nvfp4 | 5/7 (py-bugfix, py-feature failed) | 976 | 4/5 | **1/1** (340 s) |
+| qwen3.8:27b-dflash2-nvfp4 | **7/7** again | 1,873 | 2/5 | **1/1** (731 s) |
+
+* **Run-to-run variance is large.** The same model on the same task: py-feature passed in run 1 and failed in run 2, and py-debug took 122 s in
+  one run and 558 s in the other. Single runs can't separate models that are 1 task apart. `ldg bench --repeat N` exists for that.
+  The qwen3.8 result (14/14 across two runs) is the most robust signal we have.
+* With the harness bugs fixed, both picks now pass the plan run.
 
 ## The suites
 

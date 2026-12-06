@@ -4,11 +4,13 @@ mod config;
 mod delegate;
 mod files;
 mod handoff;
+mod harness;
 mod hooks;
 mod mcp;
 mod ollama;
+mod proxy;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::path::PathBuf;
@@ -41,7 +43,7 @@ enum Cmd {
         #[arg(long, default_value_t = 4096)]
         max_tokens: u64,
     },
-    /// Agentic task: headless Claude Code driven by the local model.
+    /// Agentic task: a sandboxed worker agent (pi or headless Claude Code) driven by the local model.
     Task {
         task: String,
         #[arg(long, default_value = ".")]
@@ -61,13 +63,62 @@ enum Cmd {
         max_turns: Option<u64>,
         #[arg(long, default_value_t = 900)]
         timeout: u64,
+        /// Worker harness spec name[+option..]: pi, claude, opencode, qwen, codex; options think-off, out32k, proxy,
+        /// guards. Default LOCAL_DELEGATE_HARNESS, else pi+think-off (claude if pi isn't set up)
+        #[arg(long)]
+        harness: Option<String>,
+    },
+    /// Run a command under the Seatbelt profile used for non-Claude harnesses: writes only to --cwd
+    /// (and ldg's private dir), network only to localhost, credential stores unreadable.
+    Sandbox {
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Deny writes to --cwd too
+        #[arg(long)]
+        read_only: bool,
+        #[arg(trailing_var_arg = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Logging/rewriting proxy between a harness and Ollama (prefix reuse, time to first byte; --think-off).
+    Proxy {
+        #[arg(long, default_value_t = 11435)]
+        port: u16,
+        #[arg(long)]
+        think_off: bool,
+        /// JSONL log of model requests
+        #[arg(long)]
+        log: Option<PathBuf>,
+        /// Upstream base URL (default: the Ollama URL). https://api.anthropic.com observes a frontier session.
+        #[arg(long)]
+        upstream: Option<String>,
     },
     /// Launch interactive Claude Code on the local model (args after -- go to claude).
     Claude {
         #[arg(short, long)]
         model: Option<String>,
+        /// Route the session through ldg's proxy (logs prefix reuse, first-byte time, tokens)
+        #[arg(long)]
+        proxy: bool,
+        /// With --proxy: force thinking off
+        #[arg(long)]
+        think_off: bool,
         #[arg(last = true)]
         args: Vec<String>,
+    },
+    /// Run any command with its model traffic routed through ldg's proxy (sets ANTHROPIC_BASE_URL,
+    /// OPENAI_BASE_URL, OLLAMA_HOST, CODEX_OSS_BASE_URL); prints a summary when it exits.
+    /// Example: ldg run --upstream https://api.anthropic.com -- claude
+    Run {
+        /// Upstream base URL (default: the Ollama URL)
+        #[arg(long)]
+        upstream: Option<String>,
+        #[arg(long)]
+        think_off: bool,
+        /// JSONL log (default: ~/.local/state/ldg/proxy/<time>.jsonl)
+        #[arg(long)]
+        log: Option<PathBuf>,
+        #[arg(trailing_var_arg = true, required = true)]
+        command: Vec<String>,
     },
     /// Benchmark models: speed, tool calling, quality, agentic tasks.
     Bench(bench::BenchOpts),
@@ -151,21 +202,34 @@ fn main() -> Result<()> {
                            "cwd": std::env::current_dir()?.to_string_lossy()});
             Ok(println!("{}", delegate::ask(&cfg, &a, None)?))
         }
-        Cmd::Task { task, cwd, edit, allow, model, no_sandbox, max_turns, timeout } => {
+        Cmd::Task { task, cwd, edit, allow, model, no_sandbox, max_turns, timeout, harness } => {
             let a = json!({"task": task, "cwd": cwd.canonicalize()?.to_string_lossy(),
                            "mode": if edit { "edit" } else { "read" }, "allow_commands": allow,
                            "model": model, "max_turns": max_turns, "timeout_s": timeout,
-                           "sandbox": !no_sandbox});
+                           "sandbox": !no_sandbox, "harness": harness});
             Ok(println!("{}", delegate::task(&cfg, &a, None)?))
         }
-        Cmd::Claude { model, args } => {
+        Cmd::Claude { model, proxy, think_off, args } => {
             use std::os::unix::process::CommandExt;
             let model = cfg.resolve(model.as_deref());
             let mut c = std::process::Command::new(&cfg.claude);
             c.args(["--model", &model]).args(&args).envs(cfg.claude_env(&model));
+            if proxy || think_off {
+                // the proxy lives in this process, so spawn and wait instead of exec
+                std::process::exit(proxy::run_with(&cfg.ollama, think_off, None, c)?);
+            }
             Err(c.exec().into())
         }
+        Cmd::Run { upstream, think_off, log, command } => {
+            let (prog, rest) = command.split_first().context("no command given")?;
+            let mut c = std::process::Command::new(prog);
+            c.args(rest);
+            std::process::exit(proxy::run_with(upstream.as_deref().unwrap_or(&cfg.ollama), think_off, log, c)?)
+        }
         Cmd::Bench(o) => bench::run(&cfg, &o),
+        Cmd::Proxy { port, think_off, log, upstream } => proxy::serve(port, upstream.as_deref().unwrap_or(&cfg.ollama),
+            proxy::ProxyOpts { think_off, log, label: "manual".into() }),
+        Cmd::Sandbox { cwd, read_only, command } => std::process::exit(harness::sandbox_cmd(&cwd, read_only, &command)?),
         Cmd::Handoff { cmd } => {
             let out = match cmd {
                 HandoffCmd::Start { plan, cwd, model, in_place, foreground } => handoff::start(&cfg, handoff::StartOpts {

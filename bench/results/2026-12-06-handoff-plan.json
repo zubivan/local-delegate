@@ -1,0 +1,83 @@
+{
+  "ld-handoff": {
+    "delegate": {
+      "choice": {
+        "fails": [
+          {
+            "calls": [
+              "local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Find all occurrences of the identifier \\\"get_usr\\\" in the repository. Report:\\n1. The exact file paths and line number)"
+            ],
+            "prompt": "Rename the function get_usr to get_user everywhere in the repo and mak"
+          },
+          {
+            "calls": [
+              "local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Explore this repo and report: (1) what the project is and its tech stack, (2) any existing billing-related code or dat)"
+            ],
+            "prompt": "We need to choose between event sourcing and a CRUD model for the new "
+          },
+          {
+            "calls": [
+              "read_file({\"path\":\"/work/repo/api/handlers.py\"})",
+              "read_file({\"path\":\"/work/repo/tests/test_handlers.py\"})",
+              "read_file({\"path\":\"/work/repo/docs/api.md\"})"
+            ],
+            "prompt": "[ldg handoff guard: context 88% used] Session budget is nearly exhaust"
+          }
+        ],
+        "passed": 2,
+        "total": 5
+      },
+      "plans": {
+        "handoff-ini-booking": {
+          "ok": true,
+          "plan": "# Handoff: Implement INI parser and fix booking slot calculation bugs\n\nPolicy: stop\n\n## Context\nThe project is a small, stdlib-only Python 3 application. Tests are run via `python3 -m unittest -q`.\n\n**1. INI Parser (`ini.py`)**\n- **Goal**: Implement `parse_ini` in `ini.py` according to its docstring.\n- **Current State**: `parse_ini` currently raises `NotImplementedError`.\n- **Requirements**:\n    - Parse INI text into `{section: {key: value}}`.\n    - Ignore blank lines and comments (lines starting with `;` or `#`).\n    - Sections start with `[name]`. Keys before any section go into section `\"\"`.\n    - Keys are case-insensitive (store lower-cased).\n    - Values can be separated by `=` or `:` (first one wins).\n    - Values wrapped in matching double quotes have quotes removed.\n    - Inline comments (` ;` or ` #`) end the value unless the value is quoted.\n    - Lines starting with whitespace continue the previous value (append `\\n` + stripped line).\n    - Repeating a section merges; repeating a key overwrites.\n    - Invalid syntax (e.g., missing `=`/`:`, unterminated `[`) raises `ParseError` with 1-based line number.\n- **Tests**: Create `test_ini.py` with `unittest` tests covering these behaviors.\n\n**2. Booking Slot Bug Fix (`booking.py`)**\n- **Goal**: Fix `merge` and `free_slots` in `booking.py` to handle edge cases correctly.\n- **Current State**:\n    - `merge` assumes sorted input, uses `<` instead of `<=` for touching intervals, and overwrites end instead of taking max.\n    - `free_slots` uses `>` instead of `>=` for length comparison.\n    - Bookings starting before `day_start` or ending after `day_end` may cause issues.\n- **Requirements**:\n    - `merge` must handle unsorted input, touching intervals (`<=`), and overlapping intervals (take max end).\n    - `free_slots` must use `>=` for minimum length check.\n    - Ensure bookings outside `[day_start, day_end)` are handled correctly (clipped or ignored as appropriate).\n- **Tests**: Add regression tests to `test_booking.py` for:\n    - Touching end-to-start bookings.\n    - Out-of-order bookings.\n    - One booking entirely inside another.\n    - Bookings extending beyond day boundaries.\n\n## Prepare\n```sh\n# No dependencies to fetch; stdlib only.\n```\n\n## Verify\n```sh\npython3 -m unittest -q\n```\n\n## Tasks\n\n### [ ] T1: Implement `parse_ini` in `ini.py`\nMode: edit\nVerify: `python3 -m unittest -q test_ini`\nPrecise instructions:\n- Implement `parse_ini` in `ini.py` to match the docstring.\n- Handle sections, keys, values, comments, continuations, and errors as specified.\n- Ensure `ParseError` is raised with correct line numbers for invalid input.\n- Create `test_ini.py` with comprehensive `unittest` tests covering all rules.\n\n### [ ] T2: Fix `merge` in `booking.py`\nMode: edit\nVerify: `python3 -m unittest -q test_booking`\nPrecise instructions:\n- Modify `merge` to:\n    - Sort input bookings by start time.\n    - Use `<=` to merge touching intervals.\n    - Take the maximum end time when merging overlapping intervals.\n- Ensure the function returns disjoint, sorted intervals.\n\n### [ ] T3: Fix `free_slots` in `booking.py`\nMode: edit\nVerify: `python3 -m unittest -q test_booking`\nPrecise instructions:\n- Modify `free_slots` to:\n    - Use `>=` instead of `>` for the minimum length check.\n    - Handle bookings that start before `day_start` or end after `day_end` correctly (e.g., clip to day boundaries).\n- Ensure free slots are calculated accurately within `[day_start, day_end)`.\n\n### [ ] T4: Add regression tests to `test_booking.py`\nMode: edit\nVerify: `python3 -m unittest -q test_booking`\nPrecise instructions:\n- Add tests to `test_booking.py` for:\n    - Touching end-to-start bookings.\n    - Out-of-order bookings.\n    - One booking entirely inside another.\n    - Bookings extending beyond day boundaries.\n- Ensure all tests pass with the fixed `merge` and `free_slots`.",
+          "plan_ok": true,
+          "run_state": "finished",
+          "secs": 295,
+          "shape_ok": true,
+          "tasks": [
+            {
+              "attempts": 1,
+              "commit": "3b8190b",
+              "id": "T1",
+              "secs": 138.0,
+              "status": "done",
+              "title": "Implement `parse_ini` in `ini.py`",
+              "turns": 13
+            },
+            {
+              "attempts": 1,
+              "commit": "1ee9f49",
+              "id": "T2",
+              "secs": 38.0,
+              "status": "done",
+              "title": "Fix `merge` in `booking.py`",
+              "turns": 7
+            },
+            {
+              "attempts": 1,
+              "commit": "e5e743e",
+              "id": "T3",
+              "secs": 51.0,
+              "status": "done",
+              "title": "Fix `free_slots` in `booking.py`",
+              "turns": 8
+            },
+            {
+              "attempts": 1,
+              "commit": "d70baeb",
+              "id": "T4",
+              "secs": 45.0,
+              "status": "done",
+              "title": "Add regression tests to `test_booking.py`",
+              "turns": 6
+            }
+          ],
+          "worktree": "~/.local/state/ldg/worktrees/ld-deleg-handoff-ini-booking-1796575592220193000-20261206-174632"
+        },
+        "passed": 1,
+        "total": 1
+      }
+    }
+  }
+}
