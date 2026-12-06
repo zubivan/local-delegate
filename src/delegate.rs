@@ -1,5 +1,5 @@
 //! The three delegation operations, shared by the CLI and the MCP server.
-use crate::{config::Config, files::read_files, ollama::Ollama};
+use crate::{config::Config, files::read_files, gpu, ollama::Ollama};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -92,6 +92,10 @@ fn strs(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn first_line(s: &str, max: usize) -> String {
+    s.lines().next().unwrap_or("").chars().take(max).collect()
+}
+
 // ------------------------------------------------------------------ ask
 pub fn ask(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
     let model = cfg.resolve(a["model"].as_str());
@@ -122,6 +126,12 @@ pub fn ask(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
     if a["json"].as_bool().unwrap_or(false) {
         body["format"] = "json".into();
     }
+
+    let _gpu = gpu::enter(gpu::Gate::machine(), &format!("local_ask · {}", first_line(prompt, 60)), gpu::Kind::Shared,
+                          Duration::from_secs(a["gpu_wait_s"].as_u64().unwrap_or(3600)),
+                          &mut |w| if let Some(p) = progress { p(format!("local_ask {}", gpu::waiting_message(w))) },
+                          &mut |m| cfg.log(json!({"tool": "local_ask", "gpu": m})))
+        .map_err(|e| anyhow::anyhow!("{e}. The request was not sent."))?;
     let ol = Ollama::new(&cfg.ollama, Duration::from_secs(MAX_TASK_SECS));
     let t0 = Instant::now();
     let r = heartbeat(progress, &format!("local_ask[{model}]"), || ol.chat(body))?;
@@ -255,7 +265,8 @@ pub fn task_run(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutco
         "You are a delegated worker running on a local model. A supervising agent reads ONLY your final \
 message, so make it a complete, self-contained report: what you found or changed (file paths, line \
 numbers), how you verified it, and anything you could not do. Stay strictly within the task; do not \
-ask questions, make reasonable assumptions and state them. {}{}",
+ask questions, make reasonable assumptions and state them. This machine runs macOS: command-line tools are \
+the BSD versions (no GNU-only flags such as `cat -A`, `sed -i` needs `''`, `grep -P` is missing). {}{}",
         if edit {
             "You may edit files under the working directory. Verify your changes (run the tests / build) \
 before finishing. Shell commands run in a sandbox: writes outside the working directory and network \
@@ -264,7 +275,9 @@ Edit/Write tools over shell redirection for changing files. If a command fails b
 rather than the code (no network, a dependency that is not downloaded, a missing tool, permission denied), do \
 not look for workarounds: stop, and report the exact command and its error in your final message. \
 Never make a check pass by editing the check or tests you were given, or by creating files it looks for: fix the \
-code, or report why you cannot. Change only the code the task is about; never delete or rewrite unrelated code. "
+code, or report why you cannot. Change only the code the task is about; never delete or rewrite unrelated code. \
+There is no network: never try to download code or documentation. In your report, describe what your final checks \
+actually showed (quote their output), not what you intended to build. "
         } else {
             "You are read-only: never attempt to modify anything. "
         },
@@ -298,6 +311,20 @@ not build or test this project. No worker was started.\n\n$ {} (in {}, worker sa
             }
         }
     }
+
+    // one GPU queue for all sessions; held until the worker ends, and timing starts after the wait
+    let label = format!("{} · {}", a["_source"].as_str().unwrap_or("cli"), first_line(a["task"].as_str().unwrap_or(""), 60));
+    let _gpu = match gpu::enter(gpu::Gate::machine(), &label, gpu::Kind::Shared,
+                                Duration::from_secs(a["gpu_wait_s"].as_u64().unwrap_or(3600)),
+                                &mut |w| if let Some(p) = progress { p(format!("local_task {}", gpu::waiting_message(w))) },
+                                &mut |m| cfg.log(json!({"tool": "local_task", "gpu": m}))) {
+        Ok(g) => g,
+        Err(msg) => {
+            cfg.log(json!({"tool": "local_task", "harness": harness, "model": model, "status": "gpu_busy"}));
+            return Ok(TaskOutcome { model, mode: "gpu".into(), result: format!("{msg}. No worker was started."),
+                                    status: "gpu_busy".into(), ..Default::default() });
+        }
+    };
 
     if harness != "claude" {
         return other_harness(cfg, &harness, opts.contains(&"guards"), native_off, &model, prompt, &guidance, &cwd, edit,
@@ -549,6 +576,9 @@ pub fn status(cfg: &Config) -> Result<String> {
             l.map(|l| format!("  [loaded ctx={} {:.1}GB]", l["context_length"], l["size"].as_f64().unwrap_or(0.0) / 1e9))
                 .unwrap_or_default()
         );
+    }
+    if let Ok(gate) = gpu::Gate::machine() {
+        out += &format!("{}\n", gpu::describe(&gate, &gate.snapshot()));
     }
     let tasks = crate::progress::list(3600);
     out += "local tasks (running, or finished in the last hour; live step log: tail -f <log>):\n";

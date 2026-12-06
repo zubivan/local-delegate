@@ -25,6 +25,18 @@ or judgement calls. Treat it as a capable junior engineer: crisp instructions in
 | Many independent tasks (tests per module, a fix per package, 5 or more) | `batch_start`, then `batch_status` / `batch_merge` |
 | Session budget running low / user leaving, with work remaining | `handoff_start` (skill `handoff`) |
 
+## The worker can see images
+
+The local models have vision (`ld-coder`, `ld-handoff`). In `local_task`, a worker opens png, jpg, gif, webp or bmp files
+with its read tool and sees the picture. Use it for output that is visual: plots, drawings, rendered pages.
+* The task must say how to get a picture: a command that renders the output to PNG and works offline in the sandbox.
+  SVG must be rasterised first; check that the command works before delegating.
+* Ask for an explicit look-and-compare step: "render to out.png, open it, check that <concrete expectation>; if not, fix
+  and re-render".
+* Vision is coarse: wrong shapes, empty or clipped output, broken layout, wrong colours. It doesn't judge taste or fine
+  detail, so do the final visual review yourself.
+* A text view (an ASCII preview, a few measured numbers) still helps: it gives the worker something exact to check.
+
 ## How to write the delegation
 
 1. **Self-contained.** The worker sees none of your conversation. Include the goal, the relevant
@@ -55,7 +67,7 @@ then `batch_merge` and `batch_done`. Re-delegate or fix failed ones yourself.
 - Results report `[... turns=N secs in=... out=... status=...]`. Use this to calibrate what is worth delegating.
   `status=success` only means the worker stopped on its own. `max_turns` and `timeout` mean the work is unverified.
   `preflight_failed` means no worker started because dependencies aren't available offline: run the fix it names
-  (e.g. `cargo fetch`), then delegate again.
+  (e.g. `cargo fetch`), then delegate again. `gpu_busy` means the GPU queue was full for longer than `gpu_wait_s`.
 - While a task runs, `local_status` (or `ldg status`) shows its current step, and the result names its step log.
   If a delegation went wrong in a way worth preventing, look at its transcript (`ldg transcripts --failed`) and use
   the `analyze-delegations` skill.

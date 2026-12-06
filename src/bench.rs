@@ -616,6 +616,13 @@ pub fn run(cfg: &Config, o: &BenchOpts) -> Result<()> {
     } else {
         o.models.iter().map(|m| cfg.resolve(Some(m))).collect()
     };
+
+    // the whole run holds every GPU slot: timings are only meaningful without other local work
+    let _gpu = crate::gpu::enter(crate::gpu::Gate::machine(), &format!("bench {}", models.join(",")),
+                                 crate::gpu::Kind::Exclusive, Duration::from_secs(6 * 3600),
+                                 &mut |w| eprintln!("bench {}", crate::gpu::waiting_message(w)), &mut |m| eprintln!("warning: {m}"))
+        .map_err(|e| anyhow::anyhow!("{e}: benchmark not started"))?;
+
     let suites: Vec<&str> = o.suites.split(',').map(str::trim).collect();
     let sizes: Vec<usize> = o.sizes.split(',').filter_map(|x| x.trim().parse().ok()).collect();
     let harnesses: Vec<&str> = o.harness.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();

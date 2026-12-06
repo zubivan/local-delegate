@@ -125,6 +125,25 @@ Found while testing it, and why `verify` and `protect` exist:
 * A built-in worker rule now forbids both, `protect` fails such tasks, and a batch-wide `verify` (the whole suite)
   catches collateral damage. `batch_start` warns when it is missing.
 
+## One GPU queue for all sessions
+
+Multiple Claude sessions delegating to the local model at the same time slow every worker turn from 1–3 s to 20–40 s
+([docs/gpu-gate.md](docs/gpu-gate.md)). The GPU gate solves this by making every piece of local GPU work pass through
+a machine-wide FIFO queue first.
+
+**What is gated:** `local_task` (including handoff runs and batch tasks), `local_ask`, and `ldg bench` (exclusive, takes
+all slots). Every caller acquires a shared slot (default 1) or, for `bench`, all slots.
+
+**Waiting:** if all slots are busy, the caller queues and polls. `ldg gpu` shows the queue and holders. The wait limit
+is `gpu_wait_s` (default 3600 s); beyond that `local_task` returns `status=gpu_busy` and `local_ask` returns an error,
+both naming who holds the GPU. While waiting, progress messages say so: `local_task queued for the GPU 40s: 1 in
+line, behind "batch … T3" (running 4m)`.
+
+**Configuration:** `LDG_GPU_SLOTS` sets how many slots the gate has (default 1). `LDG_GPU_GATE=off` disables the gate
+entirely. `gpu_wait_s` controls the timeout.
+
+**Not gated:** sessions that talk to Ollama directly (`ldg claude`, `ldg run`, other apps).
+
 ## The tools
 
 **`local_ask`** `{prompt, files?, cwd?, model?, think?, json?}`: a single generation. Files, globs and
@@ -254,4 +273,4 @@ model that got everything right.
     rather than the task: it creates the file a check looks for, or deletes the code a narrow test doesn't cover. Check
     the whole suite, protect the files the checks depend on, and review diffs before merging.
 15. **One GPU, many sessions.** Two Claude sessions delegating at the same time slowed every worker turn from 1–3 s to
-    20–40 s. Nothing yet coordinates local work across sessions.
+    20–40 s. The GPU gate now queues local work across sessions.

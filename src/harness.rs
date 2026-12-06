@@ -126,6 +126,13 @@ pub fn profile(cwd: &Path, home: &Path, edit: bool) -> String {
     )
 }
 
+/// Whether Ollama reports the "vision" capability for `model`.
+pub fn model_has_vision(cfg: &Config, model: &str) -> bool {
+    crate::ollama::Ollama::new(&cfg.ollama, std::time::Duration::from_secs(10))
+        .post("/api/show", &json!({"model": model})).ok()
+        .is_some_and(|v| v["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == "vision")))
+}
+
 /// Build the sandboxed command for `harness`. Returns the command plus the private home (for parsing
 /// side files such as codex's last-message file).
 pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBuf)> {
@@ -143,6 +150,8 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
             anyhow::ensure!(pi_ready(), "pi or its rg/fd tools are missing: run scripts/setup-harnesses.sh");
             let dir = home.join(".pi/agent");
             std::fs::create_dir_all(&dir)?;
+            // vision models get images: pi's read tool attaches png/jpg/gif/webp/bmp only if the model lists "image"
+            let input = if model_has_vision(cfg, &s.model) { json!(["text", "image"]) } else { json!(["text"]) };
             std::fs::write(dir.join("models.json"), serde_json::to_string_pretty(&json!({"providers": {"ollama": {
                 "api": "openai-completions", "apiKey": "ollama", "baseUrl": v1,
                 // With guards or think-off, pi must be able to switch thinking off (thinking-budget does that on
@@ -150,7 +159,7 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
                 "compat": {"supportsDeveloperRole": false, "supportsReasoningEffort": s.guards || s.think_off,
                            // Ollama ignores max_completion_tokens (pi's default): without this pi runs uncapped.
                            "maxTokensField": "max_tokens"},
-                "models": [{"id": s.model, "contextWindow": 131072, "maxTokens": cfg.max_output,
+                "models": [{"id": s.model, "input": input, "contextWindow": 131072, "maxTokens": cfg.max_output,
                             "reasoning": s.guards || s.think_off,
                             "thinkingLevelMap": {"off": "none"}}]}}}))?)?;
             std::fs::write(dir.join("settings.json"), r#"{"quietStartup": true}"#)?;

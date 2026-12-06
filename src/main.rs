@@ -9,6 +9,7 @@ mod hooks;
 mod mcp;
 mod ollama;
 mod batch;
+mod gpu;
 mod progress;
 mod proxy;
 
@@ -170,6 +171,8 @@ enum Cmd {
         #[arg(long)]
         settings: Option<PathBuf>,
     },
+    /// Show the machine-wide GPU gate: who holds it and who is waiting.
+    Gpu,
 }
 
 #[derive(Subcommand)]
@@ -370,6 +373,10 @@ fn main() -> Result<()> {
                 PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/settings.json")
             });
             Ok(println!("{}", hooks::uninstall(&settings)?))
+        }
+        Cmd::Gpu => {
+            let gate = gpu::Gate::machine()?;
+            Ok(println!("{}", gpu::describe(&gate, &gate.snapshot())))
         }
     }
 }

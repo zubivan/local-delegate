@@ -23,7 +23,8 @@ fn tools() -> Value {
 fast). Pass paths in `files` instead of reading them yourself: the server reads them, so their contents never \
 enter your context. Good for: summarising large files or logs, explaining code, first-pass reviews, drafting \
 docs/commit messages/tests, extraction to JSON, bulk rewriting. The local model is weaker than you at subtle \
-reasoning: verify anything you act on.",
+reasoning: verify anything you act on. If other local work holds the GPU, the request waits in a machine-wide queue \
+(progress messages say so) and fails if it waited longer than gpu_wait_s.",
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string", "description": "The instruction. Be specific about output format and length."},
                 "files": {"type": "array", "items": {"type": "string"},
@@ -34,7 +35,8 @@ reasoning: verify anything you act on.",
                 "think": {"type": "boolean", "description": "Enable reasoning (slower; better for tricky asks)."},
                 "json": {"type": "boolean", "description": "Constrain the output to valid JSON."},
                 "max_tokens": {"type": "integer", "description": "Default 4096."},
-                "temperature": {"type": "number", "description": "Default 0.3."}
+                "temperature": {"type": "number", "description": "Default 0.3."},
+                "gpu_wait_s": {"type": "integer", "description": "Max seconds to wait for the machine-wide GPU queue (default 3600)."}
             }, "required": ["prompt"]}
         },
         {
@@ -46,7 +48,7 @@ it may run only the command prefixes listed in allow_commands. Returns its final
 report plus git status/diffstat of what changed. Use for well-specified, verifiable work: codebase exploration \
 questions, mechanical refactors, writing tests until they pass, fixing lint/type errors, applying a pattern \
 across files. Give a crisp task with acceptance criteria and a verification command; review the diff \
-afterwards. Takes from tens of seconds to several minutes. Prefer a clean git tree so changes are easy to review.",
+afterwards. Takes from tens of seconds to several minutes. Prefer a clean git tree so changes are easy to review. If other local work holds the GPU, the task waits in a machine-wide queue (progress messages say so); status gpu_busy if it waited longer than gpu_wait_s.",
             "inputSchema": {"type": "object", "properties": {
                 "task": {"type": "string", "description": "Complete instructions including acceptance criteria."},
                 "cwd": {"type": "string", "description": "Absolute working directory; edits are confined here."},
@@ -58,7 +60,8 @@ afterwards. Takes from tens of seconds to several minutes. Prefer a clean git tr
                 "harness": {"type": "string", "description": "Worker agent harness spec name[+option...]: claude, pi, opencode, qwen or codex, options think-off, out32k, proxy, guards. Default pi+think-off (claude if pi is missing); non-claude harnesses run under ldg's Seatbelt profile. Leave unset unless comparing."},
                 "max_turns": {"type": "integer", "description": "Default 50 (edit) / 30 (read)."},
                 "timeout_s": {"type": "integer", "description": "Default 900, max 1800."},
-                "system": {"type": "string", "description": "Extra instructions appended to the worker's system prompt."}
+                "system": {"type": "string", "description": "Extra instructions appended to the worker's system prompt."},
+                "gpu_wait_s": {"type": "integer", "description": "Max seconds to wait for the machine-wide GPU queue (default 3600)."}
             }, "required": ["task", "cwd"]}
         },
         {
@@ -189,7 +192,9 @@ fn handle(cfg: &Arc<Config>, msg: Value) {
             "instructions": "Offload work to a local model to save your own context and tokens. Delegate \
 well-specified, verifiable, or bulk-reading work; keep design decisions and subtle debugging yourself. \
 Always review what comes back. For many independent tasks use batch_start (one call, tracked with batch_status) \
-instead of many local_task calls. Before your session's context or usage budget runs out, hand the remaining work \
+instead of many local_task calls. The local model can see images: a local_task worker that opens a png/jpg with \
+its read tool sees the picture, so visual output can be checked by rendering it (coarse checks; review taste yourself). \
+Before your session's context or usage budget runs out, hand the remaining work \
 off with handoff_start; when a session starts with unreviewed handoff runs, call handoff_status first."
         }})),
         "tools/list" => send(&json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools()}})),

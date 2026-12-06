@@ -38,6 +38,15 @@ it gets. Include:
    - leave genuinely hard judgement calls to the frontier model. Add a final task such as
      "write NOTES-handoff.md listing open questions" instead of letting the worker guess.
    - Use `Mode: read` for investigation tasks whose report the next session needs.
+   - **Check behaviour, not just the build.** A `Verify:` of "it builds and the old tests pass" passes code that
+     does the wrong thing. For integration tasks, specify a test of the new behaviour (in the GPU-gate run, a
+     timeout message that lost its details passed build and tests).
+   - **Name shared helpers.** If two places need the same logic, say "one helper `fn x(..)` used by both A and B".
+     Otherwise the worker copies the code into each.
+   - **Give exact text for edits in escaped strings** (Rust/JSON string literals with `\` continuations, generated
+     code): quote the sentence and where it goes. Workers burn turns failing to match the escaping.
+   - Hand the worker the hard core when it is subtle (concurrency, locking, parsing): write it, with its tests,
+     yourself and delegate the wiring around it. A delegated lock-queue implementation never compiled in 40 turns.
 6. `Policy: continue` (under the title) only if tasks are independent; the default stops at the first failure.
 
 ## Launch

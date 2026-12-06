@@ -32,6 +32,8 @@ struct State {
     action: String,
     steps: u64,
     in_tokens: u64,
+    /// part of in_tokens served from the prompt cache (re-sent context, not re-processed)
+    cached: u64,
     out_tokens: u64,
     edited: BTreeSet<String>,
     msg_ids: BTreeSet<String>,
@@ -150,7 +152,12 @@ impl Tracker {
             parts.push(format!("{} failed tool call{}", s.errors, if s.errors == 1 { "" } else { "s" }));
         }
         if s.in_tokens + s.out_tokens > 0 {
-            parts.push(format!("{} tok in / {} out", kilo(s.in_tokens), kilo(s.out_tokens)));
+            parts.push(if s.cached > 0 {
+                format!("{} tok in (+{} cached) / {} out", kilo(s.in_tokens.saturating_sub(s.cached)), kilo(s.cached),
+                        kilo(s.out_tokens))
+            } else {
+                format!("{} tok in / {} out", kilo(s.in_tokens), kilo(s.out_tokens))
+            });
         }
         parts.join(" · ")
     }
@@ -214,6 +221,12 @@ impl Tracker {
             Value::Array(a) => a.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"),
             _ => String::new(),
         };
+        // `grep`, `diff`, `test` and friends exit 1 with no output to say "no": an answer, not a failed call
+        let t = text.trim();
+        if t.starts_with("(no output)") && t.ends_with("exited with code 1") && t.lines().count() <= 3 {
+            self.write_log("    · no output, exit 1 (no match)");
+            return;
+        }
         let line = text.lines().map(str::trim).find(|l| l.to_lowercase().contains("error"))
             .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))
             .unwrap_or("");
@@ -249,6 +262,7 @@ impl Tracker {
                 let u = &ev["message"]["usage"];
                 let mut s = self.st.lock().unwrap();
                 s.in_tokens += u["input"].as_u64().unwrap_or(0) + u["cacheRead"].as_u64().unwrap_or(0);
+                s.cached += u["cacheRead"].as_u64().unwrap_or(0);
                 s.out_tokens += u["output"].as_u64().unwrap_or(0);
                 s.version += 1;
             }
@@ -276,6 +290,7 @@ impl Tracker {
                 let u = &ev["usage"];
                 let mut s = self.st.lock().unwrap();
                 s.in_tokens = u["input_tokens"].as_u64().unwrap_or(0) + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                s.cached = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
                 s.out_tokens = u["output_tokens"].as_u64().unwrap_or(0);
                 s.version += 1;
             }
@@ -440,9 +455,13 @@ mod tests {
         t.on_line(r#"{"type":"tool_execution_start","toolName":"bash","args":{"command":"cargo test -q\nmore"}}"#);
         t.on_line(r#"{"type":"tool_execution_start","toolName":"edit","args":{"path":"/w/src/parser.rs"}}"#);
         t.on_line(r#"{"type":"message_end","message":{"role":"assistant","usage":{"input":1500,"cacheRead":500,"output":300}}}"#);
+        t.on_line(r#"{"type":"tool_execution_end","isError":true,"result":{"content":[{"type":"text","text":"(no output)\n\nCommand exited with code 1"}]}}"#);
+        assert!(!t.summary().contains("failed"), "a grep without matches is not a failed call: {}", t.summary());
+        t.on_line(r#"{"type":"tool_execution_end","isError":true,"result":{"content":[{"type":"text","text":"error[E0308]: mismatched types"}]}}"#);
+        assert!(t.summary().contains("1 failed tool call"), "{}", t.summary());
         let s = t.summary();
         assert!(s.contains("turn 1") && s.contains("edit src/parser.rs") && s.contains("edited parser.rs")
-                && s.contains("2k tok in / 300 out"), "{s}");
+                && s.contains("2k tok in (+500 cached) / 300 out"), "{s}");
         t.finish("success", 0, 0, 0, "r", "");
 
         let c = Tracker::new("claude", "m", Path::new("/w"), "x", json!({}));
