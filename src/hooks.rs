@@ -260,3 +260,84 @@ pub fn install(settings: &Path, exe: &Path, statusline: bool) -> Result<String> 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
+
+fn shell_unquote(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some(inner.replace(r"'\''", "'"))
+}
+
+fn is_ldg_hook(h: &Value) -> bool {
+    h["command"].as_str().is_some_and(|c| c.contains("ldg") && c.contains(" hook "))
+}
+
+/// Inverse of `install`: removes only ldg's hook entries and status line, keeping everything else. A wrapped
+/// status line gets its previous command back. Backup: .ldg-uninstall-backup.
+pub fn uninstall(settings: &Path) -> Result<String> {
+    if !settings.exists() {
+        return Ok(format!("{} does not exist: nothing to remove", settings.display()));
+    }
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(settings)?)
+        .with_context(|| format!("parsing {}", settings.display()))?;
+    std::fs::copy(settings, settings.with_extension("json.ldg-uninstall-backup"))?;
+    let mut removed = vec![];
+    if let Some(hooks) = v["hooks"].as_object_mut() {
+        for (event, list) in hooks.iter_mut() {
+            let Some(groups) = list.as_array_mut() else { continue };
+            let before = groups.len();
+            for g in groups.iter_mut() {
+                if let Some(hs) = g["hooks"].as_array_mut() {
+                    hs.retain(|h| !is_ldg_hook(h));
+                }
+            }
+            groups.retain(|g| g["hooks"].as_array().is_none_or(|hs| !hs.is_empty()));
+            if groups.len() != before {
+                removed.push(event.clone());
+            }
+        }
+        hooks.retain(|_, list| list.as_array().is_none_or(|l| !l.is_empty()));
+    }
+    if v["hooks"].as_object().is_some_and(|h| h.is_empty()) {
+        v.as_object_mut().map(|o| o.remove("hooks"));
+    }
+    let mut msg = format!("hooks removed: {}", if removed.is_empty() { "none".into() } else { removed.join(", ") });
+    if let Some(c) = v["statusLine"]["command"].as_str().map(String::from) {
+        if let Some(rest) = c.strip_prefix("LDG_STATUSLINE_CHAIN=") {
+            // format!("LDG_STATUSLINE_CHAIN={quoted} {exe} statusline"): the quoted part ends at "' "
+            let end = rest.rfind("' ").map(|i| i + 1);
+            match end.and_then(|e| shell_unquote(&rest[..e])) {
+                Some(prev) => {
+                    v["statusLine"]["command"] = prev.into();
+                    msg += "; statusLine restored to your previous command";
+                }
+                None => msg += "; statusLine left as is (could not parse the chained command)",
+            }
+        } else if c.contains("ldg") && c.trim_end().ends_with(" statusline") {
+            v.as_object_mut().map(|o| o.remove("statusLine"));
+            msg += "; statusLine removed";
+        }
+    }
+    std::fs::write(settings, serde_json::to_string_pretty(&v)? + "\n")?;
+    Ok(format!("{msg}\nwritten {} (backup: .ldg-uninstall-backup)", settings.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_reverses_install_and_keeps_user_entries() {
+        let dir = std::env::temp_dir().join(format!("ldg-hooks-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = dir.join("settings.json");
+        let orig = json!({"model": "x", "statusLine": {"type": "command", "command": "echo 'it''s'"},
+            "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "my-stop"}]}]}});
+        std::fs::write(&s, orig.to_string()).unwrap();
+        install(&s, Path::new("/x/ldg"), true).unwrap();
+        let mid: Value = serde_json::from_str(&std::fs::read_to_string(&s).unwrap()).unwrap();
+        assert!(mid["hooks"]["PreCompact"].is_array());
+        uninstall(&s).unwrap();
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&s).unwrap()).unwrap();
+        assert_eq!(after, orig);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -47,6 +47,45 @@ pub fn heartbeat<T>(progress: Progress, label: &str, f: impl FnOnce() -> T) -> T
     })
 }
 
+/// Run `f`, sending the tracker's summary as progress: within ~3 s of each new step, and every 10 s regardless.
+fn heartbeat_tracked<T>(progress: Progress, tracker: &crate::progress::Tracker, f: impl FnOnce() -> T) -> T {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        if let Some(p) = progress {
+            let done = &done;
+            s.spawn(move || {
+                let (mut sent_v, mut sent_at) = (u64::MAX, Instant::now());
+                while !done.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let v = tracker.version();
+                    let since = sent_at.elapsed();
+                    if (v != sent_v && since >= Duration::from_secs(3)) || since >= Duration::from_secs(10) {
+                        p(format!("local_task {}", tracker.summary()));
+                        (sent_v, sent_at) = (v, Instant::now());
+                    }
+                }
+            });
+        }
+        let r = f();
+        done.store(true, Ordering::Relaxed);
+        r
+    })
+}
+
+/// The worker rules file: `LOCAL_DELEGATE_RULES`, default `~/.config/ldg/worker-rules.md`. Appended to every
+/// worker's instructions. Lines starting with `#` or `<!--` are notes for humans and are left out.
+pub fn rules_path() -> PathBuf {
+    std::env::var_os("LOCAL_DELEGATE_RULES").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/ldg/worker-rules.md")
+    })
+}
+
+fn worker_rules() -> String {
+    let text = std::fs::read_to_string(rules_path()).unwrap_or_default();
+    text.lines().filter(|l| !l.trim_start().starts_with('#') && !l.trim_start().starts_with("<!--"))
+        .collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
 fn strs(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
@@ -112,6 +151,10 @@ pub struct TaskOutcome {
     pub changes: String,
     pub denials: Vec<String>,
     pub timed_out: bool,
+    /// the task's live log (progress::tasks_dir)
+    pub log: String,
+    /// the task's full transcript (progress::transcripts_dir)
+    pub transcript: String,
 }
 
 impl TaskOutcome {
@@ -123,10 +166,14 @@ impl TaskOutcome {
         if !self.denials.is_empty() {
             s += &format!("\n\n[denied tool calls]\n{}", self.denials.join("\n"));
         }
-        s + &format!(
+        s += &format!(
             "\n\n[local_task model={} mode={} turns={} {:.0}s in={} out={} status={}]",
             self.model, self.mode, self.turns, self.secs, self.in_tokens, self.out_tokens, self.status
-        )
+        );
+        if !self.log.is_empty() {
+            s += &format!("\n[step log: {}]", self.log);
+        }
+        s
     }
 }
 
@@ -213,21 +260,52 @@ ask questions, make reasonable assumptions and state them. {}{}",
             "You may edit files under the working directory. Verify your changes (run the tests / build) \
 before finishing. Shell commands run in a sandbox: writes outside the working directory and network \
 access fail; put scratch files under the working directory or $TMPDIR, never /tmp. Prefer the \
-Edit/Write tools over shell redirection for changing files. "
+Edit/Write tools over shell redirection for changing files. If a command fails because of the environment \
+rather than the code (no network, a dependency that is not downloaded, a missing tool, permission denied), do \
+not look for workarounds: stop, and report the exact command and its error in your final message. "
         } else {
             "You are read-only: never attempt to modify anything. "
         },
         a["system"].as_str().unwrap_or("")
     );
+    // Rules learned from reviewing earlier runs' transcripts (skill analyze-delegations).
+    let rules = worker_rules();
+    let guidance = if rules.is_empty() { guidance } else {
+        format!("{guidance}\n\nRules from reviews of earlier delegated runs:\n{rules}")
+    };
+    let setup = json!({"guidance": guidance, "mode": if edit { "edit" } else { "read" }, "max_turns": max_turns,
+                       "timeout_s": timeout, "spec": spec,
+                       "source": a["_source"].as_str().unwrap_or("cli")});
+
+    // Preflight: a worker in the sandbox has no network, so dependencies that are not downloaded can't be fixed
+    // from inside. Check them as the worker will see them and fail in seconds with the exact error.
+    if edit && (sandbox || harness != "claude") {
+        for (what, argv) in crate::harness::preflight_checks(&cwd) {
+            let mut c = crate::harness::sandboxed("preflight", &cwd, true, &argv)?;
+            c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let (_, err, _, ok) = run_capture(c, Duration::from_secs(120), None)?;
+            if !ok {
+                let msg = format!(
+                    "Preflight failed: {what} are not available offline, so a sandboxed worker (no network) could \
+not build or test this project. No worker was started.\n\n$ {} (in {}, worker sandbox)\n{}{}\n\nFix: run \
+`cargo fetch` in that directory (it needs the network), then delegate again.",
+                    argv.join(" "), cwd.display(), tail(&err, 1500), "");
+                cfg.log(json!({"tool": "local_task", "harness": harness, "model": model, "status": "preflight_failed"}));
+                return Ok(TaskOutcome { model, mode: "preflight".into(), result: msg, status: "preflight_failed".into(),
+                                        ..Default::default() });
+            }
+        }
+    }
 
     if harness != "claude" {
         return other_harness(cfg, &harness, opts.contains(&"guards"), native_off, &model, prompt, &guidance, &cwd, edit,
-                             !strs(&a["allow_commands"]).is_empty(), max_turns, timeout, progress);
+                             !strs(&a["allow_commands"]).is_empty(), max_turns, timeout, setup, progress);
     }
     let mut cmd = Command::new(&cfg.claude);
     cmd.current_dir(&cwd)
         .args(["--bare", "-p", prompt, "--model", &model])
-        .args(["--output-format", "json", "--max-turns", &max_turns.to_string()])
+        // stream-json: one event per line, for live progress; its last line is the same result object as `json`
+        .args(["--output-format", "stream-json", "--verbose", "--max-turns", &max_turns.to_string()])
         .args(["--permission-mode", if edit { "acceptEdits" } else { "default" }])
         .args(["--no-session-persistence", "--strict-mcp-config"])
         .args(["--append-system-prompt", &guidance])
@@ -252,10 +330,14 @@ Edit/Write tools over shell redirection for changing files. "
 
     let before = git(&cwd, &["status", "--porcelain"]);
     let t0 = Instant::now();
-    let (stdout, stderr, timed_out) = heartbeat(progress, &format!("local_task[{model}]"), || {
-        run_with_timeout(cmd, Duration::from_secs(timeout))
+    let tracker = crate::progress::Tracker::new("claude", &model, &cwd, prompt, setup);
+    let (stdout, stderr, timed_out) = heartbeat_tracked(progress, &tracker, || {
+        run_with_timeout(cmd, Duration::from_secs(timeout), Some(&tracker))
     })?;
     let secs = t0.elapsed().as_secs_f64();
+    let result_line = stdout.lines().rev()
+        .find(|l| serde_json::from_str::<Value>(l).is_ok_and(|v| v["type"] == "result"))
+        .unwrap_or("");
 
     let mut o = TaskOutcome {
         model: model.clone(),
@@ -264,7 +346,7 @@ Edit/Write tools over shell redirection for changing files. "
         timed_out,
         ..Default::default()
     };
-    match serde_json::from_str::<Value>(&stdout) {
+    match serde_json::from_str::<Value>(result_line) {
         Ok(v) => {
             o.result = v["result"].as_str().unwrap_or("").to_string();
             o.status = v["subtype"].as_str().unwrap_or("?").to_string();
@@ -304,20 +386,24 @@ Edit/Write tools over shell redirection for changing files. "
         let stat = git(&cwd, &["diff", "--stat"]).unwrap_or_default();
         o.changes = format!("{}\n{}", after.unwrap_or_default().trim_end(), stat.trim_end());
     }
+    tracker.finish(&o.status, o.turns, o.in_tokens, o.out_tokens, &o.result, &o.changes);
+    o.log = tracker.log_path.to_string_lossy().into();
+    o.transcript = tracker.transcript_path.to_string_lossy().into();
     cfg.log(json!({"tool": "local_task", "model": o.model, "mode": o.mode, "turns": o.turns,
-                   "secs": o.secs, "status": o.status, "denials": o.denials.len()}));
+                   "secs": o.secs, "status": o.status, "denials": o.denials.len(), "task_log": o.log}));
     Ok(o)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn other_harness(cfg: &Config, harness: &str, guards: bool, think_off: bool, model: &str, prompt: &str, guidance: &str, cwd: &Path, edit: bool,
-                 shell: bool, max_turns: u64, timeout: u64, progress: Progress) -> Result<TaskOutcome> {
+                 shell: bool, max_turns: u64, timeout: u64, setup: Value, progress: Progress) -> Result<TaskOutcome> {
     let spec = crate::harness::Spec { model, prompt, guidance, cwd, edit, shell, max_turns, guards, think_off };
     let (cmd, home) = crate::harness::command(cfg, harness, &spec)?;
     let before = git(cwd, &["status", "--porcelain"]);
     let t0 = Instant::now();
-    let (stdout, stderr, timed_out) = heartbeat(progress, &format!("local_task[{harness}:{model}]"), || {
-        run_with_timeout(cmd, Duration::from_secs(timeout))
+    let tracker = crate::progress::Tracker::new(harness, model, cwd, prompt, setup);
+    let (stdout, stderr, timed_out) = heartbeat_tracked(progress, &tracker, || {
+        run_with_timeout(cmd, Duration::from_secs(timeout), Some(&tracker))
     })?;
     let p = crate::harness::parse(harness, &stdout, &home);
     let mut o = TaskOutcome {
@@ -332,6 +418,13 @@ fn other_harness(cfg: &Config, harness: &str, guards: bool, think_off: bool, mod
         out_tokens: p.out_tokens,
         ..Default::default()
     };
+    // ldg's pi extension stops the agent past max_turns, and pi then ends normally: that is not a success
+    // (incident 2026-12-06: a worker that never got its tests to run was reported as status=success).
+    if !timed_out && max_turns > 0 && o.turns > max_turns {
+        o.status = "max_turns".into();
+        o.result = format!("[stopped at the turn limit ({max_turns}) before finishing; the work below is unverified]\n\n{}",
+                           o.result);
+    }
     if o.result.trim().is_empty() {
         o.result = format!("{harness} produced no final message{}.\nstdout tail: {}\nstderr tail: {}",
             if timed_out { format!(" (timed out after {timeout}s; partial edits may be on disk)") } else { String::new() },
@@ -342,8 +435,11 @@ fn other_harness(cfg: &Config, harness: &str, guards: bool, think_off: bool, mod
         let stat = git(cwd, &["diff", "--stat"]).unwrap_or_default();
         o.changes = format!("{}\n{}", after.unwrap_or_default().trim_end(), stat.trim_end());
     }
+    tracker.finish(&o.status, o.turns, o.in_tokens, o.out_tokens, &o.result, &o.changes);
+    o.log = tracker.log_path.to_string_lossy().into();
+    o.transcript = tracker.transcript_path.to_string_lossy().into();
     cfg.log(json!({"tool": "local_task", "harness": harness, "model": o.model, "mode": o.mode, "turns": o.turns,
-                   "secs": o.secs, "status": o.status}));
+                   "secs": o.secs, "status": o.status, "task_log": o.log}));
     Ok(o)
 }
 
@@ -355,43 +451,63 @@ fn tail(s: &str, n: usize) -> &str {
     &s[i..]
 }
 
-/// Spawn, collect stdout/stderr on threads, kill after `timeout`.
-fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<(String, String, bool)> {
+/// Spawn, collect stdout/stderr on threads, kill after `timeout`. Each stdout line also goes to `tracker` as it
+/// arrives (live progress).
+fn run_with_timeout(cmd: Command, timeout: Duration, tracker: Option<&crate::progress::Tracker>)
+    -> Result<(String, String, bool)> {
+    run_capture(cmd, timeout, tracker).map(|(o, e, t, _)| (o, e, t))
+}
+
+/// Like run_with_timeout, plus whether the command exited successfully.
+fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::progress::Tracker>)
+    -> Result<(String, String, bool, bool)> {
+    use std::io::BufRead;
     use std::os::unix::process::CommandExt;
     cmd.process_group(0); // so a timeout kills the harness's children too (node, shells, test runs)
     let mut child = cmd.spawn().with_context(|| format!("spawning {:?}", cmd.get_program()))?;
-    let mut so = child.stdout.take().unwrap();
+    let so = child.stdout.take().unwrap();
     let mut se = child.stderr.take().unwrap();
-    let ho = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = so.read_to_string(&mut s);
-        s
-    });
-    let he = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = se.read_to_string(&mut s);
-        s
-    });
-    let t0 = Instant::now();
-    let mut timed_out = false;
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
+    std::thread::scope(|sc| {
+        let ho = sc.spawn(move || {
+            let mut r = std::io::BufReader::new(so);
+            let (mut all, mut buf) = (String::new(), Vec::new());
+            while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+                let line = String::from_utf8_lossy(&buf);
+                if let Some(t) = tracker {
+                    t.on_line(line.trim_end());
+                }
+                all.push_str(&line);
+                buf.clear();
+            }
+            all
+        });
+        let he = sc.spawn(move || {
+            let mut s = String::new();
+            let _ = se.read_to_string(&mut s);
+            s
+        });
+        let t0 = Instant::now();
+        let (mut timed_out, mut success) = (false, false);
+        loop {
+            if let Some(st) = child.try_wait()? {
+                success = st.success();
+                break;
+            }
+            if t0.elapsed() > timeout {
+                let pg = format!("-{}", child.id());
+                let _ = Command::new("kill").args(["-TERM", "--", &pg]).status();
+                std::thread::sleep(Duration::from_secs(2));
+                // stderr silenced: once TERM worked, only the unreaped leader is left and macOS answers EPERM
+                let _ = Command::new("kill").args(["-KILL", "--", &pg]).stderr(std::process::Stdio::null()).status();
+                let _ = child.kill();
+                let _ = child.wait();
+                timed_out = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
-        if t0.elapsed() > timeout {
-            let pg = format!("-{}", child.id());
-            let _ = Command::new("kill").args(["-TERM", "--", &pg]).status();
-            std::thread::sleep(Duration::from_secs(2));
-            // stderr silenced: once TERM worked, only the unreaped leader is left and macOS answers EPERM
-            let _ = Command::new("kill").args(["-KILL", "--", &pg]).stderr(std::process::Stdio::null()).status();
-            let _ = child.kill();
-            let _ = child.wait();
-            timed_out = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    Ok((ho.join().unwrap_or_default(), he.join().unwrap_or_default(), timed_out))
+        Ok((ho.join().unwrap_or_default(), he.join().unwrap_or_default(), timed_out, success))
+    })
 }
 
 // ------------------------------------------------------------------ status
@@ -431,6 +547,14 @@ pub fn status(cfg: &Config) -> Result<String> {
             l.map(|l| format!("  [loaded ctx={} {:.1}GB]", l["context_length"], l["size"].as_f64().unwrap_or(0.0) / 1e9))
                 .unwrap_or_default()
         );
+    }
+    let tasks = crate::progress::list(3600);
+    out += "local tasks (running, or finished in the last hour; live step log: tail -f <log>):\n";
+    if tasks.is_empty() {
+        out += "  none\n";
+    }
+    for t in tasks {
+        out += &format!("  {t}\n");
     }
     Ok(out)
 }

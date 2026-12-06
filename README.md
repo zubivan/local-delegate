@@ -36,6 +36,11 @@ This does four things:
 4. Registers the MCP server for all your Claude Code projects and symlinks the skills from `.claude/skills/`.
 5. With `--hooks`, installs the token-budget guard and status line into `~/.claude/settings.json`.
 
+Every run first snapshots what it may change (`~/.local/state/ldg/setup-snapshots/<time>`). `scripts/revert-setup.sh`
+(`--dry-run` to preview) undoes it: it removes only ldg's hooks and status line (`ldg uninstall-hooks`; the rest of
+`settings.json` stays), the user-scope MCP entry, the skill symlinks, and the Ollama env, plus the aliases and the
+binary if they didn't exist before.
+
 In this repo, `.mcp.json` registers the server for the project automatically. Then, in any Claude Code
 session, try: *"use local_task to find where we parse config and list every key"*.
 
@@ -55,7 +60,7 @@ session, try: *"use local_task to find where we parse config and list every key"
 | `bench/delegate/` | Delegation fixtures: the model must write a handoff plan, which is then executed and graded |
 | `bench/results/` | Raw JSON results |
 | `ldg handoff …`, `ldg hook …`, `ldg statusline`, `ldg install-hooks` | Handoff runs and the token-budget guard (below) |
-| `.claude/skills/` | `delegate-local`, `handoff`, `resume-handoff`, `evaluate-local-model`, `local-delegate-setup` |
+| `.claude/skills/` | `delegate-local`, `handoff`, `resume-handoff`, `analyze-delegations`, `evaluate-local-model`, `local-delegate-setup` |
 | `modelfiles/`, `scripts/setup.sh` | Alias definitions and installer |
 | `docs/landscape.md` | Survey: delegation patterns, runtimes, candidate models |
 | `docs/benchmarks.md` | Measurements and the model decision |
@@ -107,7 +112,25 @@ Either way there is no home-grown agent loop to maintain.
   stores. Claude Code runs in `--bare` mode: hooks, plugins and CLAUDE.md are skipped and the keychain is never read, so
   no Anthropic credentials are sent to the local server. Web tools and nested subagents are disabled.
 
-**`local_status`**: health and model inventory.
+**Watching and reviewing delegated work.** Every `local_task` (from MCP, the CLI, handoff runs or the benchmark):
+- reports progress while it runs: MCP progress messages such as
+  `local_task 1m12s · turn 7 · bash: cargo test -q · edited parser.rs · 1 failed tool call · 48k tok in / 3k out`;
+- shows up in `ldg status` / `local_status` while running and for an hour after, with a step log
+  (`~/.local/state/ldg/tasks/<id>.log`, one line per step and failed tool calls with their error: `tail -f` it);
+- leaves a full transcript (`~/.local/state/ldg/transcripts/<id>.jsonl`, kept up to 2 GB): the task, the worker's
+  instructions, every message, tool call and result, the outcome, and a grade where one is known (benchmark hidden
+  tests, handoff verify). `ldg transcripts [--failed] [--source mcp|handoff|bench]` lists them, and
+  `ldg transcripts <id> [--full]` renders one as compact markdown for a model to review. The skill
+  `analyze-delegations` turns recurring mistakes into ldg fixes or into rules in `~/.config/ldg/worker-rules.md`,
+  which ldg appends to every worker's instructions.
+
+**Before an edit task starts**, ldg checks that the project's dependencies resolve offline in the worker's sandbox
+(Rust: `cargo metadata --offline` for this machine's target). If they don't, it fails within a second with the exact
+error and the fix (`cargo fetch`), instead of starting a worker that can't build anything. Workers see your real
+toolchain caches read-only (`CARGO_HOME`, `RUSTUP_HOME`, `GOMODCACHE`, with offline mode on; `~/.cargo/credentials*`
+stays unreadable). A run that stops at its turn limit reports `status=max_turns`, never `success`.
+
+**`local_status`**: health, model inventory, and running or recent local tasks.
 
 **`ldg proxy`** sits between a harness and its model server. It logs, per model request, how much of the
 previous request's prompt was kept unchanged (what lets the server reuse its cache), the time to the first byte, and the reported usage.
@@ -186,3 +209,10 @@ model that got everything right.
 11. **Measure the harness, not only the model.** The same model scored 8/14 to 12/14 depending on harness and
     thinking settings, and a missing `rg` binary in the sandbox silently broke pi's search tool. Use
     `ldg bench --harness … --repeat 3` and `ldg proxy` logs before trusting a single run.
+12. **A private HOME hides the toolchain caches.** Sandboxing a worker with its own HOME gave it an empty
+    `CARGO_HOME`. With no network, every `cargo` call failed, and the worker spent 50 turns looking for a way around it.
+    It was then reported as `success`. Workers now get the real caches read-only, the run is preflighted, and
+    hitting the turn limit is reported as such. Found through an incident write-up of a real delegation: keep
+    transcripts (lesson 13).
+13. **Keep every transcript, with a grade.** Bad worker behaviour is only fixable if you can see it.
+    `ldg transcripts --failed` plus the `analyze-delegations` skill turn real failures into tool fixes or worker rules.

@@ -8,6 +8,7 @@ mod harness;
 mod hooks;
 mod mcp;
 mod ollama;
+mod progress;
 mod proxy;
 
 use anyhow::{Context, Result};
@@ -139,6 +140,30 @@ enum Cmd {
         #[arg(long)]
         no_statusline: bool,
     },
+    /// List delegated-task transcripts, or render one as markdown (for review, e.g. by a model: skill
+    /// analyze-delegations). Stored in ~/.local/state/ldg/transcripts.
+    Transcripts {
+        /// Transcript id to render (from the list)
+        id: Option<String>,
+        /// With an id: include thinking, worker instructions and longer tool output
+        #[arg(long)]
+        full: bool,
+        /// Show the newest N
+        #[arg(long, default_value_t = 30)]
+        last: usize,
+        /// Only runs that did not succeed or failed their grade (hidden tests, handoff verify)
+        #[arg(long)]
+        failed: bool,
+        /// Only this source (substring): mcp, cli, handoff, bench
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// Remove ldg's hooks and status line from a Claude Code settings.json (keeps everything else).
+    UninstallHooks {
+        /// Settings file (default: ~/.claude/settings.json)
+        #[arg(long)]
+        settings: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -265,6 +290,16 @@ fn main() -> Result<()> {
             });
             let exe = std::env::current_exe()?;
             Ok(println!("{}", hooks::install(&settings, &exe, !no_statusline)?))
+        }
+        Cmd::Transcripts { id, full, last, failed, source } => match id {
+            Some(id) => Ok(print!("{}", progress::render_transcript(&id, full)?)),
+            None => Ok(print!("{}", progress::list_transcripts(last, failed, source.as_deref()))),
+        },
+        Cmd::UninstallHooks { settings } => {
+            let settings = settings.unwrap_or_else(|| {
+                PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/settings.json")
+            });
+            Ok(println!("{}", hooks::uninstall(&settings)?))
         }
     }
 }

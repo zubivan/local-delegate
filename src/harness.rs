@@ -100,7 +100,7 @@ fn sbpl_str(p: &Path) -> String {
 pub fn profile(cwd: &Path, home: &Path, edit: bool) -> String {
     let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let secrets = [".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", ".docker", ".kube", "Library/Keychains",
-                   ".claude", ".claude.json", ".codex", ".pi", ".qwen", ".config/opencode", ".local/share/opencode"];
+                   ".claude", ".claude.json", ".cargo/credentials", ".cargo/credentials.toml", ".codex", ".pi", ".qwen", ".config/opencode", ".local/share/opencode"];
     let mut deny_read = String::new();
     for s in secrets {
         let p = real_home.join(s);
@@ -242,23 +242,9 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     cmd.arg("-p").arg(profile(s.cwd, &home, s.edit)).arg(&bin).args(&args)
         .current_dir(s.cwd)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .env_clear();
-    for k in ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL"] {
-        if let Ok(v) = std::env::var(k) {
-            cmd.env(k, v);
-        }
-    }
-    let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    if real_home.join(".rustup").is_dir() {
-        // toolchains stay readable; cargo's own caches go to the private home
-        cmd.env("RUSTUP_HOME", real_home.join(".rustup"));
-    }
-    cmd.env("HOME", &home).env("TMPDIR", &tmp).env("TERM", "dumb").env("NO_COLOR", "1")
-        .env("XDG_CONFIG_HOME", home.join(".config")).env("XDG_DATA_HOME", home.join(".local/share"))
-        .env("XDG_CACHE_HOME", home.join(".cache")).env("XDG_STATE_HOME", home.join(".local/state"))
-        .env("CARGO_HOME", home.join(".cargo"))
-        .env("OPENCODE_CONFIG", home.join("opencode.json"))
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    worker_env(&mut cmd, &home, &tmp);
+    cmd.env("OPENCODE_CONFIG", home.join("opencode.json"))
         .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
         .env("CODEX_HOME", home.join(".codex"))
         .env("CODEX_OSS_BASE_URL", &v1)
@@ -271,18 +257,86 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
     Ok((cmd, home))
 }
 
+/// The environment every sandboxed worker (and `ldg sandbox`) gets: nothing inherited except PATH, locale and
+/// user; a private HOME/TMPDIR/XDG dirs; and the user's real toolchain caches, which the profile leaves readable.
+/// Incident 2026-12-06: a private, empty CARGO_HOME meant every `cargo` call tried to download crates, which the
+/// sandbox (no network) blocks, and the worker spent 50 turns looking for a way around it.
+fn worker_env(cmd: &mut Command, home: &Path, tmp: &Path) {
+    cmd.env_clear();
+    for k in ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL"] {
+        if let Ok(v) = std::env::var(k) {
+            cmd.env(k, v);
+        }
+    }
+    cmd.env("HOME", home).env("TMPDIR", tmp).env("TERM", "dumb").env("NO_COLOR", "1")
+        .env("XDG_CONFIG_HOME", home.join(".config")).env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache")).env("XDG_STATE_HOME", home.join(".local/state"));
+    for (k, v) in toolchain_env() {
+        cmd.env(k, v);
+    }
+}
+
+/// Real toolchain locations and offline switches (the sandbox has no network, so fail fast and clearly).
+pub fn toolchain_env() -> Vec<(&'static str, String)> {
+    let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let dir = |var: &str, default: PathBuf| -> Option<String> {
+        let p = std::env::var_os(var).map(PathBuf::from).unwrap_or(default);
+        p.is_dir().then(|| p.to_string_lossy().into_owned())
+    };
+    let mut v = vec![];
+    // Rust: toolchains and the crate cache (registry + git checkouts) read-only; builds go to ./target
+    if let Some(p) = dir("RUSTUP_HOME", real_home.join(".rustup")) {
+        v.push(("RUSTUP_HOME", p));
+    }
+    if let Some(p) = dir("CARGO_HOME", real_home.join(".cargo")) {
+        v.push(("CARGO_HOME", p));
+    }
+    v.push(("CARGO_NET_OFFLINE", "true".into()));
+    // Go: the module cache read-only, no module proxy; the build cache stays in the private home (XDG_CACHE_HOME)
+    let gopath = std::env::var_os("GOPATH").map(PathBuf::from).unwrap_or(real_home.join("go"));
+    if let Some(p) = dir("GOMODCACHE", gopath.join("pkg/mod")) {
+        v.push(("GOMODCACHE", p));
+    }
+    v.push(("GOPROXY", "off".into()));
+    v.push(("GOTOOLCHAIN", "local".into()));
+    v
+}
+
 /// `ldg sandbox`: run any command under the harness profile (private home "manual"), inheriting stdio.
 pub fn sandbox_cmd(cwd: &Path, read_only: bool, argv: &[String]) -> Result<i32> {
-    let home = state_dir().join("hhome/manual");
+    Ok(sandboxed("manual", cwd, !read_only, argv)?.status()?.code().unwrap_or(1))
+}
+
+/// A command under the worker profile and environment, with private home `hhome/<home_name>`.
+pub fn sandboxed(home_name: &str, cwd: &Path, edit: bool, argv: &[String]) -> Result<Command> {
+    let home = state_dir().join("hhome").join(home_name);
     std::fs::create_dir_all(home.join("tmp"))?;
     let home = home.canonicalize()?;
     let cwd = cwd.canonicalize()?;
     let (prog, rest) = argv.split_first().context("no command given")?;
-    let st = Command::new("/usr/bin/sandbox-exec")
-        .arg("-p").arg(profile(&cwd, &home, !read_only)).arg(prog).args(rest)
-        .current_dir(&cwd).env("TMPDIR", home.join("tmp"))
-        .status()?;
-    Ok(st.code().unwrap_or(1))
+    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    cmd.arg("-p").arg(profile(&cwd, &home, edit)).arg(prog).args(rest).current_dir(&cwd);
+    worker_env(&mut cmd, &home, &home.join("tmp")); // exactly what workers get
+    Ok(cmd)
+}
+
+/// Checks to run before a sandboxed edit task: (what, argv) for each toolchain the project uses. They catch
+/// dependencies that are not downloaded, which a worker without network cannot fix (incident 2026-12-06).
+pub fn preflight_checks(cwd: &Path) -> Vec<(&'static str, Vec<String>)> {
+    let mut v = vec![];
+    if cwd.ancestors().any(|d| d.join("Cargo.toml").is_file()) {
+        // Only this machine's target: `cargo fetch` would unpack every platform's crates (e.g. UEFI-only
+        // r-efi) into the read-only CARGO_HOME and fail although the build itself needs none of them.
+        let host = Command::new("rustc").arg("-vV").output().ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).lines()
+                .find_map(|l| l.strip_prefix("host: ").map(String::from)));
+        let mut argv: Vec<String> = ["cargo", "metadata", "--offline", "--format-version", "1"].map(String::from).to_vec();
+        if let Some(h) = host {
+            argv.extend(["--filter-platform".into(), h]);
+        }
+        v.push(("Rust dependencies", argv));
+    }
+    v
 }
 
 fn u(v: &Value, keys: &[&str]) -> u64 {

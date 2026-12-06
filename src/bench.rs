@@ -409,7 +409,8 @@ fn agent(cfg: &Config, model: &str, harness: &str, repeat: u32, tasks: &Path, on
         let args = json!({"task": spec["prompt"], "cwd": work.to_string_lossy(), "mode": spec["mode"],
                           "allow_commands": spec["allow_commands"], "model": model, "harness": harness,
                           "max_turns": spec["max_turns"].as_u64().unwrap_or(50),
-                          "timeout_s": spec["timeout_s"].as_u64().unwrap_or(600)});
+                          "timeout_s": spec["timeout_s"].as_u64().unwrap_or(600),
+                          "_source": format!("bench agent/{name}")});
         let o = delegate::task_run(cfg, &args, None)?;
         let ok = if spec["mode"] == "read" {
             let t = o.result.to_lowercase();
@@ -422,6 +423,8 @@ fn agent(cfg: &Config, model: &str, harness: &str, repeat: u32, tasks: &Path, on
             let v: Vec<&str> = spec["verify"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
             !v.is_empty() && sh(&work, &v)
         };
+        crate::progress::annotate(&o.transcript, json!({"type": "ldg_grade", "source": "bench hidden tests",
+                                                        "task": name, "passed": ok}));
         passed += ok as u32;
         secs += o.secs;
         toks += o.in_tokens;

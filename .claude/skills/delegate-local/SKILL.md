@@ -42,7 +42,13 @@ or judgement calls. Treat it as a capable junior engineer: crisp instructions in
   makes this trivial.
 - If it failed or half-did the job, either fix the remainder yourself or re-delegate with a sharper
   prompt that quotes the specific failure. Do not loop more than twice; take over instead.
-- Results report `[... turns=N secs in=... out=...]`. Use this to calibrate what is worth delegating.
+- Results report `[... turns=N secs in=... out=... status=...]`. Use this to calibrate what is worth delegating.
+  `status=success` only means the worker stopped on its own. `max_turns` and `timeout` mean the work is unverified.
+  `preflight_failed` means no worker started because dependencies aren't available offline: run the fix it names
+  (e.g. `cargo fetch`), then delegate again.
+- While a task runs, `local_status` (or `ldg status`) shows its current step, and the result names its step log.
+  If a delegation went wrong in a way worth preventing, look at its transcript (`ldg transcripts --failed`) and use
+  the `analyze-delegations` skill.
 
 ## Examples
 

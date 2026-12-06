@@ -23,6 +23,20 @@ done
 
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 
+# Snapshot what this run may change, so scripts/revert-setup.sh can put it back exactly.
+SNAP="$HOME/.local/state/ldg/setup-snapshots/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$SNAP"
+for k in OLLAMA_KEEP_ALIVE OLLAMA_MAX_LOADED_MODELS OLLAMA_NUM_PARALLEL; do
+  printf '%s=%s\n' "$k" "$(launchctl getenv "$k" || true)" >> "$SNAP/launchctl.env"
+done
+(cd / && claude mcp get local-delegate >/dev/null 2>&1) && echo yes > "$SNAP/mcp-registered" || echo no > "$SNAP/mcp-registered"
+ls -1 "$HOME/.claude/skills" 2>/dev/null > "$SNAP/skills.txt" || true
+[[ -e "$HOME/.cargo/bin/ldg" ]] && echo yes > "$SNAP/ldg-installed" || echo no > "$SNAP/ldg-installed"
+ollama list 2>/dev/null | awk 'NR>1{print $1}' > "$SNAP/models.txt" || true
+[[ -f "$HOME/.claude/settings.json" ]] && cp "$HOME/.claude/settings.json" "$SNAP/settings.json"
+printf '%s\n' "$@" > "$SNAP/flags"
+say "snapshot of the current state: $SNAP (undo with scripts/revert-setup.sh)"
+
 command -v ollama >/dev/null || { echo "Install Ollama first: brew install --cask ollama"; exit 1; }
 curl -sf localhost:11434/api/version >/dev/null || { say "starting Ollama"; open -a Ollama; sleep 5; }
 ver=$(curl -s localhost:11434/api/version | sed -E 's/.*"([0-9.]+)".*/\1/')

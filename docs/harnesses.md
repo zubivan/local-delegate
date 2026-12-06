@@ -38,6 +38,7 @@ search tools need; `--compare` adds qwen-code and Codex. Nothing goes into globa
 * **network**: outbound to `localhost` only. There is no DNS, so DNS can't be used to exfiltrate data either;
 * **reads** of credential stores denied: `~/.ssh`, `~/.aws`, `~/.claude*`, the harnesses' real configs, and keychains;
 * **environment**: cleared, except PATH, locale and user, so no API keys are inherited.
+* **toolchain caches**: the real `CARGO_HOME`, `RUSTUP_HOME` and `GOMODCACHE`, readable but not writable, with Cargo and Go in offline mode. `~/.cargo/credentials*` is denied. Before an edit task, ldg checks that the dependencies resolve offline in this sandbox (incident 2026-12-06: with an empty private `CARGO_HOME` every `cargo` call failed). `ldg sandbox` uses exactly this environment.
 
 Measured with probes: writes to the task directory work, while writes to the home directory, reads of `~/.ssh` or `~/.claude.json`,
 and requests to example.com all fail, and Ollama, cargo and python work. One pitfall we hit: `(allow network* (local ip "localhost:*"))`

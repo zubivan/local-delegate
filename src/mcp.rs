@@ -63,7 +63,7 @@ afterwards. Takes from tens of seconds to several minutes. Prefer a clean git tr
         },
         {
             "name": "local_status",
-            "description": "Show local models available for delegation, which one is loaded, and the configured aliases.",
+            "description": "Show local models available for delegation, which one is loaded, the configured aliases, and local tasks running now or finished in the last hour (current step, turn, files edited, tokens, and the path of each task's live step log).",
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
@@ -145,7 +145,11 @@ off with handoff_start; when a session starts with unreviewed handoff runs, call
                 let progress: delegate::Progress = if token.is_null() { None } else { Some(&notify) };
                 let r = match name.as_str() {
                     "local_ask" => delegate::ask(&cfg, &args, progress),
-                    "local_task" => delegate::task(&cfg, &args, progress),
+                    "local_task" => {
+                        let mut args = args.clone();
+                        args["_source"] = "mcp".into();
+                        delegate::task(&cfg, &args, progress)
+                    }
                     "local_status" => delegate::status(&cfg),
                     "handoff_start" => handoff_start(&cfg, &args),
                     "handoff_status" => handoff::status(&cwd(&args), args["run"].as_str()),

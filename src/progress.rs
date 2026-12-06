@@ -1,0 +1,605 @@
+//! Live progress of a running `local_task`: the worker's event stream (pi `--mode json`, Claude Code
+//! `--output-format stream-json`) is parsed as it arrives into
+//!   * a one-line summary for MCP progress notifications ("1m12s · turn 7 · bash: cargo test -q · …"),
+//!   * a per-task log `~/.local/state/ldg/tasks/<id>.log` (one line per step: `tail -f` it),
+//!   * a status file `<id>.json`, which `ldg status` / `local_status` read to list running tasks.
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub fn tasks_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/ldg/tasks")
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn fmt_secs(s: u64) -> String {
+    if s >= 60 { format!("{}m{:02}s", s / 60, s % 60) } else { format!("{s}s") }
+}
+
+fn kilo(n: u64) -> String {
+    if n >= 1000 { format!("{}k", (n + 500) / 1000) } else { n.to_string() }
+}
+
+#[derive(Default)]
+struct State {
+    turns: u64,
+    action: String,
+    steps: u64,
+    in_tokens: u64,
+    out_tokens: u64,
+    edited: BTreeSet<String>,
+    msg_ids: BTreeSet<String>,
+    errors: u64,
+    version: u64,
+}
+
+pub struct Tracker {
+    pub log_path: PathBuf,
+    status_path: PathBuf,
+    harness: String,
+    cwd: PathBuf,
+    t0: Instant,
+    meta: Value,
+    st: Mutex<State>,
+    log: Mutex<Option<std::fs::File>>,
+    pub transcript_path: PathBuf,
+    transcript: Mutex<Option<std::fs::File>>,
+}
+
+impl Tracker {
+    /// `setup`: what the worker was given besides the task (guidance, mode, limits, source), for the transcript.
+    pub fn new(harness: &str, model: &str, cwd: &Path, task: &str, setup: Value) -> Tracker {
+        let dir = tasks_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        prune(&dir, 200);
+        let tdir = transcripts_dir();
+        let _ = std::fs::create_dir_all(&tdir);
+        prune_transcripts(&tdir, TRANSCRIPT_BYTES);
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let id = format!("{ts}-{}", std::process::id());
+        let transcript_path = tdir.join(format!("{id}.jsonl"));
+        let mut transcript = std::fs::OpenOptions::new().create(true).append(true).open(&transcript_path).ok();
+        if let Some(f) = transcript.as_mut() {
+            let mut head = json!({"type": "ldg_task", "id": id, "started": now_unix(), "harness": harness,
+                                  "model": model, "cwd": cwd.to_string_lossy(), "task": task});
+            if let Value::Object(m) = setup {
+                for (k, v) in m {
+                    head[k] = v;
+                }
+            }
+            let _ = writeln!(f, "{head}");
+        }
+        let log_path = dir.join(format!("{id}.log"));
+        let first = task.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let task_short: String = first.chars().take(160).collect();
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).ok();
+        let t = Tracker {
+            status_path: dir.join(format!("{id}.json")),
+            log_path,
+            harness: harness.into(),
+            cwd: cwd.into(),
+            t0: Instant::now(),
+            meta: json!({"id": id, "pid": std::process::id(), "harness": harness, "model": model,
+                         "cwd": cwd.to_string_lossy(), "task": task_short, "started": now_unix()}),
+            st: Mutex::new(State::default()),
+            log: Mutex::new(log),
+            transcript_path,
+            transcript: Mutex::new(transcript),
+        };
+        t.write_log(&format!("start {harness}:{model} in {}\n        task: {task_short}", cwd.display()));
+        t.write_status("running", None);
+        t
+    }
+
+    fn el(&self) -> u64 {
+        self.t0.elapsed().as_secs()
+    }
+
+    fn write_log(&self, line: &str) {
+        if let Some(f) = self.log.lock().unwrap().as_mut() {
+            let s = self.el();
+            let _ = writeln!(f, "[{:02}:{:02}] {line}", s / 60, s % 60);
+        }
+    }
+
+    fn write_status(&self, state: &str, extra: Option<Value>) {
+        let mut v = self.meta.clone();
+        v["state"] = state.into();
+        v["updated"] = now_unix().into();
+        v["summary"] = self.summary().into();
+        v["log"] = self.log_path.to_string_lossy().into();
+        if let Some(Value::Object(m)) = extra {
+            for (k, x) in m {
+                v[k] = x;
+            }
+        }
+        let tmp = self.status_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, v.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.status_path);
+        }
+    }
+
+    /// Changes whenever something new happened (to decide whether a progress message is worth sending).
+    pub fn version(&self) -> u64 {
+        self.st.lock().unwrap().version
+    }
+
+    pub fn summary(&self) -> String {
+        let s = self.st.lock().unwrap();
+        let mut parts = vec![fmt_secs(self.el())];
+        if s.turns > 0 {
+            parts.push(format!("turn {}", s.turns));
+        }
+        if !s.action.is_empty() {
+            parts.push(s.action.clone());
+        }
+        if !s.edited.is_empty() {
+            let names: Vec<&str> = s.edited.iter().map(|p| p.rsplit('/').next().unwrap_or(p)).take(3).collect();
+            let more = if s.edited.len() > 3 { format!(" +{}", s.edited.len() - 3) } else { String::new() };
+            parts.push(format!("edited {}{more}", names.join(", ")));
+        }
+        if s.errors > 0 {
+            parts.push(format!("{} failed tool call{}", s.errors, if s.errors == 1 { "" } else { "s" }));
+        }
+        if s.in_tokens + s.out_tokens > 0 {
+            parts.push(format!("{} tok in / {} out", kilo(s.in_tokens), kilo(s.out_tokens)));
+        }
+        parts.join(" · ")
+    }
+
+    fn rel(&self, p: &str) -> String {
+        let cwd = self.cwd.to_string_lossy();
+        p.strip_prefix(&format!("{cwd}/")).unwrap_or(p).to_string()
+    }
+
+    fn describe(&self, name: &str, a: &Value) -> (String, Option<String>) {
+        let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+        let path = |k: &str| self.rel(&s(k));
+        let cut = |x: String, n: usize| {
+            let line = x.lines().next().unwrap_or("").to_string();
+            if line.chars().count() > n { format!("{}…", line.chars().take(n).collect::<String>()) } else { line }
+        };
+        match name.to_lowercase().as_str() {
+            "bash" => {
+                // workers often prefix `cd <task dir> && `; drop it and show paths relative to the task dir
+                let mut c = s("command").lines().next().unwrap_or("").trim().to_string();
+                if c.starts_with("cd ") {
+                    if let Some(i) = c.find("&& ") {
+                        c = c[i + 3..].to_string();
+                    }
+                }
+                let cwd = self.cwd.to_string_lossy();
+                c = c.replace(&format!("{cwd}/"), "").replace(cwd.as_ref(), ".");
+                (format!("bash: {}", cut(c, 90)), None)
+            }
+            "read" => (format!("read {}", path(if a["path"].is_string() { "path" } else { "file_path" })), None),
+            "edit" | "multiedit" | "write" => {
+                let p = path(if a["path"].is_string() { "path" } else { "file_path" });
+                (format!("{} {p}", name.to_lowercase()), Some(p))
+            }
+            "grep" => (format!("grep {}", cut(s("pattern"), 50)), None),
+            "find" | "glob" => (format!("find {}", cut(s("pattern"), 50)), None),
+            "ls" => (format!("ls {}", path("path")), None),
+            other => (other.to_string(), None),
+        }
+    }
+
+    fn step(&self, name: &str, args: &Value) {
+        let (desc, edited) = self.describe(name, args);
+        {
+            let mut s = self.st.lock().unwrap();
+            s.steps += 1;
+            s.action = desc.clone();
+            if let Some(p) = edited {
+                s.edited.insert(p);
+            }
+            s.version += 1;
+        }
+        self.write_log(&format!("  {desc}"));
+    }
+
+    /// Log a failed tool call with the first meaningful line of its output (e.g. "error: unable to update
+    /// registry `crates-io`"), so an environment problem shows in the step log, not only to the worker.
+    fn tool_error(&self, content: &Value) {
+        let text = match content {
+            Value::String(s) => s.clone(),
+            Value::Array(a) => a.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"),
+            _ => String::new(),
+        };
+        let line = text.lines().map(str::trim).find(|l| l.to_lowercase().contains("error"))
+            .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))
+            .unwrap_or("");
+        let line: String = line.chars().take(160).collect();
+        self.write_log(&format!("    ✗ {line}"));
+        let mut s = self.st.lock().unwrap();
+        s.errors += 1;
+        s.version += 1;
+    }
+
+    fn turn(&self) {
+        let n = {
+            let mut s = self.st.lock().unwrap();
+            s.turns += 1;
+            s.version += 1;
+            s.turns
+        };
+        self.write_log(&format!("turn {n}"));
+    }
+
+    /// Feed one stdout line of the worker.
+    pub fn on_line(&self, line: &str) {
+        let Ok(ev) = serde_json::from_str::<Value>(line) else { return };
+        self.record(&ev);
+        let ty = ev["type"].as_str().unwrap_or("");
+        match (self.harness.as_str(), ty) {
+            ("pi", "turn_start") => self.turn(),
+            ("pi", "tool_execution_start") => {
+                self.step(ev["toolName"].as_str().unwrap_or("?"), &ev["args"]);
+            }
+            ("pi", "tool_execution_end") if ev["isError"] == true => self.tool_error(&ev["result"]["content"]),
+            ("pi", "message_end") if ev["message"]["role"] == "assistant" => {
+                let u = &ev["message"]["usage"];
+                let mut s = self.st.lock().unwrap();
+                s.in_tokens += u["input"].as_u64().unwrap_or(0) + u["cacheRead"].as_u64().unwrap_or(0);
+                s.out_tokens += u["output"].as_u64().unwrap_or(0);
+                s.version += 1;
+            }
+            ("claude", "assistant") => {
+                // stream-json sends each content block as its own event; blocks of one response share the id
+                let id = ev["message"]["id"].as_str().unwrap_or("").to_string();
+                let new_turn = !id.is_empty() && self.st.lock().unwrap().msg_ids.insert(id);
+                if new_turn {
+                    self.turn();
+                }
+                for c in ev["message"]["content"].as_array().into_iter().flatten() {
+                    if c["type"] == "tool_use" {
+                        self.step(c["name"].as_str().unwrap_or("?"), &c["input"]);
+                    }
+                }
+            }
+            ("claude", "user") => {
+                for c in ev["message"]["content"].as_array().into_iter().flatten() {
+                    if c["type"] == "tool_result" && c["is_error"] == true {
+                        self.tool_error(&c["content"]);
+                    }
+                }
+            }
+            ("claude", "result") => {
+                let u = &ev["usage"];
+                let mut s = self.st.lock().unwrap();
+                s.in_tokens = u["input_tokens"].as_u64().unwrap_or(0) + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                s.out_tokens = u["output_tokens"].as_u64().unwrap_or(0);
+                s.version += 1;
+            }
+            _ => return,
+        }
+        self.write_status("running", None);
+    }
+
+    /// Keep the events worth analysing (messages, tool calls and results; not streaming deltas), with long
+    /// strings cut in the middle.
+    fn record(&self, ev: &Value) {
+        let ty = ev["type"].as_str().unwrap_or("");
+        let keep = match self.harness.as_str() {
+            "pi" => matches!(ty, "turn_start" | "tool_execution_start" | "tool_execution_end")
+                || (ty == "message_end" && ev["message"]["role"] == "assistant"),
+            "claude" => matches!(ty, "assistant" | "user" | "result"),
+            _ => !matches!(ty, "message_update" | "tool_execution_update" | "system"),
+        };
+        if !keep {
+            return;
+        }
+        let mut v = ev.clone();
+        shorten(&mut v);
+        v["t"] = self.el().into();
+        if let Some(f) = self.transcript.lock().unwrap().as_mut() {
+            let _ = writeln!(f, "{v}");
+        }
+    }
+
+    pub fn finish(&self, status: &str, turns: u64, in_tokens: u64, out_tokens: u64, result: &str, changes: &str) {
+        if let Some(f) = self.transcript.lock().unwrap().as_mut() {
+            let _ = writeln!(f, "{}", json!({"type": "ldg_end", "status": status, "turns": turns, "secs": self.el(),
+                                             "in_tokens": in_tokens, "out_tokens": out_tokens,
+                                             "result": result, "changes": changes}));
+        }
+        {
+            let mut s = self.st.lock().unwrap();
+            if turns > 0 {
+                s.turns = turns;
+            }
+            if in_tokens + out_tokens > 0 {
+                (s.in_tokens, s.out_tokens) = (in_tokens, out_tokens);
+            }
+            s.action.clear();
+        }
+        self.write_log(&format!("end: {status} · {}", self.summary()));
+        self.write_status("done", Some(json!({"status": status, "secs": self.el()})));
+    }
+}
+
+// ------------------------------------------------------------------ transcripts
+/// Full per-task transcripts, kept for analysis of worker behaviour (`ldg transcripts`, skill
+/// `analyze-delegations`). Pruned oldest-first past this total size.
+const TRANSCRIPT_BYTES: u64 = 2_000_000_000;
+
+pub fn transcripts_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/ldg/transcripts")
+}
+
+/// Cut long strings (tool output, file contents) to head + tail.
+fn shorten(v: &mut Value) {
+    match v {
+        Value::String(s) if s.chars().count() > 6000 => {
+            let chars: Vec<char> = s.chars().collect();
+            let n = chars.len();
+            let head: String = chars[..4000].iter().collect();
+            let tail: String = chars[n - 1500..].iter().collect();
+            *s = format!("{head}\n…[{} chars cut]…\n{tail}", n - 5500);
+        }
+        Value::Array(a) => a.iter_mut().for_each(shorten),
+        Value::Object(m) => m.values_mut().for_each(shorten),
+        _ => {}
+    }
+}
+
+/// Append a record to a transcript, e.g. a grade from the benchmark's hidden tests or a handoff's verify step.
+pub fn annotate(transcript: &str, record: Value) {
+    if transcript.is_empty() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(transcript) {
+        let _ = writeln!(f, "{record}");
+    }
+}
+
+fn prune_transcripts(dir: &Path, max_bytes: u64) {
+    let mut files: Vec<(String, u64)> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter_map(|e| Some((e.file_name().to_str()?.to_string(), e.metadata().ok()?.len()))).collect();
+    let total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort();
+    let mut over = total - max_bytes;
+    for (name, len) in files {
+        if over == 0 {
+            break;
+        }
+        let _ = std::fs::remove_file(dir.join(&name));
+        over = over.saturating_sub(len);
+    }
+}
+
+/// Keep the newest `keep` tasks' files.
+fn prune(dir: &Path, keep: usize) {
+    let mut ids: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(String::from)).collect();
+    if ids.len() <= keep {
+        return;
+    }
+    ids.sort();
+    for id in &ids[..ids.len() - keep] {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+        let _ = std::fs::remove_file(dir.join(format!("{id}.log")));
+    }
+}
+
+fn alive(pid: u64) -> bool {
+    std::process::Command::new("kill").args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// Running tasks, plus those that finished in the last `recent_secs`. Each line: state, age, summary, log.
+pub fn list(recent_secs: u64) -> Vec<String> {
+    let dir = tasks_dir();
+    let mut items: Vec<Value> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok())
+        .collect();
+    items.sort_by_key(|v| v["started"].as_u64().unwrap_or(0));
+    let now = now_unix();
+    items.iter().filter_map(|v| {
+        let mut state = v["state"].as_str().unwrap_or("?").to_string();
+        if state == "running" && !alive(v["pid"].as_u64().unwrap_or(0)) {
+            state = "interrupted".into();
+        }
+        let updated = v["updated"].as_u64().unwrap_or(0);
+        if state != "running" && now.saturating_sub(updated) > recent_secs {
+            return None;
+        }
+        let label = match state.as_str() {
+            "done" => format!("done ({}, {} ago)", v["status"].as_str().unwrap_or("?"), fmt_secs(now.saturating_sub(updated))),
+            s => s.to_string(),
+        };
+        Some(format!("{label} · {}:{} · {} · {}\n    task: {}\n    cwd: {}\n    log: {}", v["harness"].as_str().unwrap_or("?"),
+                     v["model"].as_str().unwrap_or("?"), v["id"].as_str().unwrap_or("?"),
+                     v["summary"].as_str().unwrap_or(""), v["task"].as_str().unwrap_or(""),
+                     v["cwd"].as_str().unwrap_or(""), v["log"].as_str().unwrap_or("")))
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracks_pi_and_claude_events() {
+        let t = Tracker::new("pi", "m", Path::new("/w"), "fix the parser", json!({"source": "test"}));
+        t.on_line(r#"{"type":"turn_start"}"#);
+        t.on_line(r#"{"type":"tool_execution_start","toolName":"bash","args":{"command":"cd /w && python3 /w/t.py"}}"#);
+        assert!(t.summary().contains("bash: python3 t.py"), "{}", t.summary());
+        t.on_line(r#"{"type":"tool_execution_start","toolName":"bash","args":{"command":"cargo test -q\nmore"}}"#);
+        t.on_line(r#"{"type":"tool_execution_start","toolName":"edit","args":{"path":"/w/src/parser.rs"}}"#);
+        t.on_line(r#"{"type":"message_end","message":{"role":"assistant","usage":{"input":1500,"cacheRead":500,"output":300}}}"#);
+        let s = t.summary();
+        assert!(s.contains("turn 1") && s.contains("edit src/parser.rs") && s.contains("edited parser.rs")
+                && s.contains("2k tok in / 300 out"), "{s}");
+        t.finish("success", 0, 0, 0, "r", "");
+
+        let c = Tracker::new("claude", "m", Path::new("/w"), "x", json!({}));
+        for l in [r#"{"type":"assistant","message":{"id":"a","content":[{"type":"thinking"}]}}"#,
+                  r#"{"type":"assistant","message":{"id":"a","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}"#,
+                  r#"{"type":"assistant","message":{"id":"b","content":[{"type":"tool_use","name":"Write","input":{"file_path":"/w/a.py"}}]}}"#] {
+            c.on_line(l);
+        }
+        let s = c.summary();
+        assert!(s.contains("turn 2") && s.contains("write a.py") && s.contains("edited a.py"), "{s}");
+        c.finish("success", 2, 10, 5, "r", "");
+        for t in [&t, &c] {
+            let _ = std::fs::remove_file(&t.log_path);
+            let _ = std::fs::remove_file(&t.status_path);
+            let _ = std::fs::remove_file(&t.transcript_path);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ transcript reading (`ldg transcripts`)
+struct Summary {
+    id: String,
+    started: u64,
+    head: Value,
+    end: Value,
+    grades: Vec<Value>,
+}
+
+fn load(path: &Path) -> Option<(Summary, Vec<Value>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let recs: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let head = recs.iter().find(|r| r["type"] == "ldg_task")?.clone();
+    let end = recs.iter().rev().find(|r| r["type"] == "ldg_end").cloned().unwrap_or(json!({"status": "running?"}));
+    let grades = recs.iter().filter(|r| r["type"] == "ldg_grade").cloned().collect();
+    Some((Summary { id: head["id"].as_str().unwrap_or("?").into(), started: head["started"].as_u64().unwrap_or(0),
+                    head, end, grades }, recs))
+}
+
+fn grade_label(g: &[Value]) -> &'static str {
+    match g.last().map(|g| g["passed"] == true) {
+        Some(true) => "PASS",
+        Some(false) => "FAIL",
+        None => "-",
+    }
+}
+
+/// One line per transcript, newest last. `failed`: only runs that did not succeed or failed their grade.
+pub fn list_transcripts(last: usize, failed: bool, source: Option<&str>) -> String {
+    let mut items: Vec<Summary> = std::fs::read_dir(transcripts_dir()).into_iter().flatten().flatten()
+        .filter_map(|e| load(&e.path()).map(|x| x.0)).collect();
+    items.retain(|s| source.is_none_or(|src| s.head["source"].as_str().unwrap_or("").contains(src)));
+    if failed {
+        items.retain(|s| s.end["status"] != "success" || grade_label(&s.grades) == "FAIL");
+    }
+    items.sort_by_key(|s| s.started);
+    let skip = items.len().saturating_sub(last);
+    let mut out = format!("{} transcripts in {} (showing {}){}\n", items.len(), transcripts_dir().display(),
+                          items.len() - skip, if failed { ", failed only" } else { "" });
+    out += "id                       status          grade turns   secs  source                     harness:model         task\n";
+    for s in items.iter().skip(skip) {
+        let task: String = s.head["task"].as_str().unwrap_or("").lines().next().unwrap_or("").chars().take(60).collect();
+        out += &format!("{:24} {:15} {:5} {:>5} {:>6}  {:26} {:21} {}\n", s.id,
+                        s.end["status"].as_str().unwrap_or("?"), grade_label(&s.grades),
+                        s.end["turns"].as_u64().unwrap_or(0), s.end["secs"].as_u64().unwrap_or(0),
+                        s.head["source"].as_str().unwrap_or("?").chars().take(26).collect::<String>(),
+                        format!("{}:{}", s.head["harness"].as_str().unwrap_or("?"), s.head["model"].as_str().unwrap_or("?")),
+                        task);
+    }
+    out
+}
+
+fn clip(s: &str, n: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
+}
+
+fn content_text(c: &Value) -> String {
+    match c {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Markdown rendering of one transcript, compact enough for a model to review many of them.
+/// `full`: include thinking and longer tool output.
+pub fn render_transcript(id: &str, full: bool) -> anyhow::Result<String> {
+    let path = transcripts_dir().join(format!("{id}.jsonl"));
+    let (s, recs) = load(&path).ok_or_else(|| anyhow::anyhow!("no transcript {id} in {}", transcripts_dir().display()))?;
+    let (txt_n, out_n) = if full { (4000, 3000) } else { (800, 400) };
+    let h = &s.head;
+    let mut o = format!("# Delegated task {}\n\n{}:{} · source {} · mode {} · max_turns {} · status **{}** · {} turns · {}s · grade {}\n\ncwd: {}\n\n## Task\n\n{}\n\n",
+        s.id, h["harness"].as_str().unwrap_or("?"), h["model"].as_str().unwrap_or("?"), h["source"].as_str().unwrap_or("?"),
+        h["mode"].as_str().unwrap_or("?"), h["max_turns"], s.end["status"].as_str().unwrap_or("?"),
+        s.end["turns"].as_u64().unwrap_or(0), s.end["secs"].as_u64().unwrap_or(0), grade_label(&s.grades),
+        h["cwd"].as_str().unwrap_or(""), h["task"].as_str().unwrap_or("").trim());
+    if full {
+        o += &format!("## Worker instructions\n\n{}\n\n", h["guidance"].as_str().unwrap_or("").trim());
+    }
+    o += "## Steps\n\n";
+    let mut turn = 0;
+    let mut seen = BTreeSet::new();
+    for r in &recs {
+        let t = r["t"].as_u64().unwrap_or(0);
+        let ty = r["type"].as_str().unwrap_or("");
+        let blocks = |content: &Value, o: &mut String| {
+            for c in content.as_array().into_iter().flatten() {
+                match c["type"].as_str().unwrap_or("") {
+                    "text" if !c["text"].as_str().unwrap_or("").trim().is_empty() =>
+                        *o += &format!("  said: {}\n", clip(c["text"].as_str().unwrap_or(""), txt_n).replace('\n', "\n        ")),
+                    "thinking" if full => {
+                        let th = c["thinking"].as_str().unwrap_or("");
+                        if !th.trim().is_empty() {
+                            *o += &format!("  thought: {}\n", clip(th, txt_n).replace('\n', "\n           "));
+                        }
+                    }
+                    "tool_use" => *o += &format!("  → {} {}\n", c["name"].as_str().unwrap_or("?"), clip(&c["input"].to_string(), 300)),
+                    "tool_result" => *o += &format!("  ← {}{}\n", if c["is_error"] == true { "ERROR " } else { "" },
+                                                     clip(&content_text(&c["content"]), out_n).replace('\n', "\n    ")),
+                    _ => {}
+                }
+            }
+        };
+        match ty {
+            "turn_start" => {
+                turn += 1;
+                o += &format!("\n### turn {turn} (t={t}s)\n");
+            }
+            "message_end" => blocks(&r["message"]["content"], &mut o),
+            "tool_execution_start" => o += &format!("  → {} {}\n", r["toolName"].as_str().unwrap_or("?"), clip(&r["args"].to_string(), 300)),
+            "tool_execution_end" => o += &format!("  ← {}{}\n", if r["isError"] == true { "ERROR " } else { "" },
+                                                  clip(&content_text(&r["result"]["content"]), out_n).replace('\n', "\n    ")),
+            "assistant" => {
+                let id = r["message"]["id"].as_str().unwrap_or("");
+                if !id.is_empty() && seen.insert(id.to_string()) {
+                    turn += 1;
+                    o += &format!("\n### turn {turn} (t={t}s)\n");
+                }
+                blocks(&r["message"]["content"], &mut o);
+            }
+            "user" => blocks(&r["message"]["content"], &mut o),
+            _ => {}
+        }
+    }
+    o += &format!("\n## Outcome\n\nstatus {}\n\nFinal report:\n\n{}\n", s.end["status"].as_str().unwrap_or("?"),
+                  s.end["result"].as_str().unwrap_or("").trim());
+    let ch = s.end["changes"].as_str().unwrap_or("").trim();
+    if !ch.is_empty() {
+        o += &format!("\nChanges:\n```\n{ch}\n```\n");
+    }
+    for g in &s.grades {
+        o += &format!("\nGrade ({}): {}{}\n", g["source"].as_str().unwrap_or("?"), if g["passed"] == true { "passed" } else { "FAILED" },
+                      g["output"].as_str().map(|x| format!("\n```\n{}\n```", clip(x, out_n))).unwrap_or_default());
+    }
+    // paths relative to the task directory (shown once in the header): fewer tokens for a reviewing model
+    let cwd = h["cwd"].as_str().unwrap_or("");
+    if cwd.len() > 1 {
+        let (head, body) = o.split_at(o.find("## Task").unwrap_or(0));
+        o = format!("{head}{}", body.replace(&format!("{cwd}/"), "").replace(cwd, "."));
+    }
+    Ok(o)
+}

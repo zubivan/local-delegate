@@ -487,7 +487,8 @@ find the root cause and fix it.")
             // the retry gets a smaller budget: if one focused fix doesn't do it, the frontier model should look
             let (timeout_s, max_turns) = if attempts == 1 { (1200, 60) } else { (900, 30) };
             let a = json!({"task": prompt, "cwd": wt, "mode": t.mode, "model": model,
-                           "timeout_s": timeout_s, "max_turns": max_turns});
+                           "timeout_s": timeout_s, "max_turns": max_turns,
+                           "_source": format!("handoff {} {} attempt {attempts}", st["id"].as_str().unwrap_or(""), t.id)});
             let o = delegate::task_run(cfg, &a, None)?;
             turns += o.turns;
             secs += o.secs;
@@ -496,6 +497,8 @@ find the root cause and fix it.")
             journal(run, &format!("\n## {} {} — attempt {attempts} ({} turns, {:.0}s, {})\n\n{quoted}",
                                   t.id, t.title, o.turns, o.secs, o.status));
             (ok, vout) = if t.mode == "read" { (o.status == "success", String::new()) } else { verify(&wt, &checks) };
+            crate::progress::annotate(&o.transcript, json!({"type": "ldg_grade", "source": "handoff verify",
+                                                            "passed": ok, "output": vout.chars().take(4000).collect::<String>()}));
             if !vout.is_empty() {
                 journal(run, &format!("\nVerification ({}):\n```\n{}\n```", if ok { "passed" } else { "FAILED" }, vout.trim()));
             }
