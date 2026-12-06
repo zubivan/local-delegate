@@ -262,7 +262,9 @@ before finishing. Shell commands run in a sandbox: writes outside the working di
 access fail; put scratch files under the working directory or $TMPDIR, never /tmp. Prefer the \
 Edit/Write tools over shell redirection for changing files. If a command fails because of the environment \
 rather than the code (no network, a dependency that is not downloaded, a missing tool, permission denied), do \
-not look for workarounds: stop, and report the exact command and its error in your final message. "
+not look for workarounds: stop, and report the exact command and its error in your final message. \
+Never make a check pass by editing the check or tests you were given, or by creating files it looks for: fix the \
+code, or report why you cannot. Change only the code the task is about; never delete or rewrite unrelated code. "
         } else {
             "You are read-only: never attempt to modify anything. "
         },

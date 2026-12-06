@@ -8,6 +8,7 @@ mod harness;
 mod hooks;
 mod mcp;
 mod ollama;
+mod batch;
 mod progress;
 mod proxy;
 
@@ -128,6 +129,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: HandoffCmd,
     },
+    /// Many independent tasks queued at once, each verified and committed on its own branch.
+    Batch {
+        #[command(subcommand)]
+        cmd: BatchCmd,
+    },
     /// Claude Code hook entry points: guard | session-start | pre-compact (JSON on stdin).
     Hook { which: String },
     /// Claude Code status line (records context/usage-limit telemetry for the guard).
@@ -163,6 +169,50 @@ enum Cmd {
         /// Settings file (default: ~/.claude/settings.json)
         #[arg(long)]
         settings: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BatchCmd {
+    /// Start a batch from a JSON file: {"tasks": [{"id", "task", "verify": [..], "mode"}], "context", "verify",
+    /// "prepare", "model", "concurrency", ...} (same fields as the batch_start MCP tool).
+    Start {
+        spec: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// Internal: execute a batch directory.
+    #[command(hide = true)]
+    Run { dir: PathBuf },
+    /// Progress of a batch (default latest), or one task's details.
+    Status {
+        id: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// Cherry-pick passed tasks (or the listed ones) onto the current branch.
+    Merge {
+        id: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        tasks: Vec<String>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// Stop a running batch.
+    Stop {
+        id: Option<String>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// Mark reviewed, clean up worktrees (and with --delete-branches, the task branches).
+    Done {
+        id: Option<String>,
+        #[arg(long)]
+        delete_branches: bool,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
     },
 }
 
@@ -255,6 +305,26 @@ fn main() -> Result<()> {
         Cmd::Proxy { port, think_off, log, upstream } => proxy::serve(port, upstream.as_deref().unwrap_or(&cfg.ollama),
             proxy::ProxyOpts { think_off, log, label: "manual".into() }),
         Cmd::Sandbox { cwd, read_only, command } => std::process::exit(harness::sandbox_cmd(&cwd, read_only, &command)?),
+        Cmd::Batch { cmd } => {
+            let r = match cmd {
+                BatchCmd::Start { spec, cwd } => {
+                    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&spec)?)?;
+                    if v["cwd"].is_null() {
+                        v["cwd"] = std::fs::canonicalize(&cwd)?.to_string_lossy().into_owned().into();
+                    }
+                    batch::start(&cfg, &v)
+                }
+                BatchCmd::Run { dir } => batch::run(&cfg, &dir).map(|_| String::new()),
+                BatchCmd::Status { id, task, cwd } => batch::status(&cwd, id.as_deref(), task.as_deref()),
+                BatchCmd::Merge { id, tasks, cwd } => batch::merge(&cwd, id.as_deref(), &tasks),
+                BatchCmd::Stop { id, cwd } => batch::stop(&cwd, id.as_deref()),
+                BatchCmd::Done { id, delete_branches, cwd } => batch::done(&cwd, id.as_deref(), delete_branches),
+            }?;
+            if !r.is_empty() {
+                println!("{r}");
+            }
+            Ok(())
+        }
         Cmd::Handoff { cmd } => {
             let out = match cmd {
                 HandoffCmd::Start { plan, cwd, model, in_place, foreground } => handoff::start(&cfg, handoff::StartOpts {

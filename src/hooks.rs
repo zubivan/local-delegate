@@ -77,6 +77,9 @@ pub fn statusline() -> Result<()> {
         if !p.is_empty() {
             parts.push(format!("handoff: {}", p.iter().map(|(id, st, _)| format!("{id} {st}")).collect::<Vec<_>>().join(", ")));
         }
+        for (id, st, c) in crate::batch::pending(Path::new(cwd)).iter().filter(|(_, st, _)| st == "running") {
+            parts.push(format!("batch {id} {st}: {c}"));
+        }
     }
     println!("{}", parts.join(" │ "));
     Ok(())
@@ -180,13 +183,23 @@ pub fn session_start() -> Result<()> {
     let input = read_stdin();
     let cwd = input["cwd"].as_str().map(PathBuf::from).unwrap_or(std::env::current_dir()?);
     let p = handoff::pending(&cwd);
-    if p.is_empty() {
+    let b = crate::batch::pending(&cwd);
+    if p.is_empty() && b.is_empty() {
         return Ok(());
     }
-    let list = p.iter().map(|(id, st, g)| format!("{id} ({st}): {g}")).collect::<Vec<_>>().join("; ");
-    let msg = format!("[ldg] Local handoff runs in this repo await frontier review: {list}. Before other work, \
+    let mut msg = String::new();
+    if !p.is_empty() {
+        let list = p.iter().map(|(id, st, g)| format!("{id} ({st}): {g}")).collect::<Vec<_>>().join("; ");
+        msg += &format!("[ldg] Local handoff runs in this repo await frontier review: {list}. Before other work, \
 call the `handoff_status` tool (or run `ldg handoff status`) and follow its resume checklist (skill \
 `resume-handoff`). If a run is still in progress, tell the user and ask whether to wait.");
+    }
+    if !b.is_empty() {
+        let list = b.iter().map(|(id, st, c)| format!("{id} ({st}): {c}")).collect::<Vec<_>>().join("; ");
+        msg += &format!("{}[ldg] Local task batches in this repo await review: {list}. Check them with `batch_status`, \
+review and integrate passed tasks with `batch_merge`, then `batch_done`. Mention them to the user.",
+                        if msg.is_empty() { "" } else { "\n" });
+    }
     println!("{}", json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}}));
     Ok(())
 }
@@ -200,6 +213,11 @@ remains, and the path of any handoff plan file under .ldg/ being written.");
     if !p.is_empty() {
         s += &format!(" Active/unreviewed local handoff runs (keep their ids): {}.",
                       p.iter().map(|(id, st, _)| format!("{id} {st}")).collect::<Vec<_>>().join(", "));
+    }
+    let b = crate::batch::pending(&cwd);
+    if !b.is_empty() {
+        s += &format!(" Unreviewed local task batches (keep their ids): {}.",
+                      b.iter().map(|(id, st, c)| format!("{id} {st} {c}")).collect::<Vec<_>>().join(", "));
     }
     println!("{s}");
     Ok(())

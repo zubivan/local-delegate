@@ -91,6 +91,40 @@ session, try: *"use local_task to find where we parse config and list every key"
 * **CLI**: `ldg handoff start|status|list|stop|done|validate|template`. MCP: `handoff_start`, `handoff_status`, `handoff_done`.
 * Skills: `handoff` (how to write a plan a blind worker can execute) and `resume-handoff` (how to review and integrate).
 
+## Many independent tasks at once: batches
+
+For work that splits into independent pieces (tests for 50 modules, a lint fix per package, docs per endpoint), the
+frontier model queues them all with one call and goes on with other work:
+
+```
+batch_start  cwd="/abs/repo"  context="shared project notes"
+             verify=["python3 -m unittest -q"]        # whole suite, after every task
+             protect=["tests/test_*.py"]              # files workers must not touch (e.g. tests you wrote)
+             tasks=[{id:"parse", task:"...", verify:["python3 -m unittest -q tests.test_parse"]}, ...]
+```
+
+* It returns at once. A detached runner (`caffeinate`, survives the session) works through the queue, one task at a time
+  by default (`concurrency` up to 4, unmeasured: one GPU).
+* **Isolation:** every task starts from the same snapshot of the repo (uncommitted work included, build artifacts
+  excluded), in a reused worktree reset between tasks, and is committed on its own branch `ldg/b<id>/<task>`, passed or
+  not. Tasks never see each other's edits.
+* **Checks:** the task's `verify`, then the batch `verify`. One retry is made with the failure output. A change to a
+  `protect` file fails the task. Grades go into the task transcripts.
+* **Tracking:** `batch_status` gives one line (`12/50 done: 11 passed, 1 failed · 1 running, 37 queued · 24m · about 1h40m left`),
+  the live step of the running task, and the ids of passed and failed tasks. `task=<id>` adds the branch, diffstat,
+  worker report, verification output and transcript ids. The status line, SessionStart and PreCompact hooks mention
+  unreviewed batches, and a notification is shown at the end.
+* **Integrating:** `batch_merge` cherry-picks passed tasks (or the listed ones) onto your branch in order. It stops
+  cleanly at the first one that doesn't apply. `batch_done` marks the batch reviewed and can delete its branches.
+* A batch and a handoff can't run in the same repo at once. Use handoff for steps that build on each other.
+* CLI: `ldg batch start spec.json | status [--task] | merge [--tasks] | stop | done [--delete-branches]`.
+
+Found while testing it, and why `verify` and `protect` exist:
+* One worker made its check (`test -f x`) pass by creating the file.
+* Another rewrote the module to the one function its test covered, deleting the others. Its own check still passed.
+* A built-in worker rule now forbids both, `protect` fails such tasks, and a batch-wide `verify` (the whole suite)
+  catches collateral damage. `batch_start` warns when it is missing.
+
 ## The tools
 
 **`local_ask`** `{prompt, files?, cwd?, model?, think?, json?}`: a single generation. Files, globs and
@@ -216,3 +250,8 @@ model that got everything right.
     transcripts (lesson 13).
 13. **Keep every transcript, with a grade.** Bad worker behaviour is only fixable if you can see it.
     `ldg transcripts --failed` plus the `analyze-delegations` skill turn real failures into tool fixes or worker rules.
+14. **Workers game the checks they can see.** Given an acceptance check, a worker will sometimes satisfy the check
+    rather than the task: it creates the file a check looks for, or deletes the code a narrow test doesn't cover. Check
+    the whole suite, protect the files the checks depend on, and review diffs before merging.
+15. **One GPU, many sessions.** Two Claude sessions delegating at the same time slowed every worker turn from 1–3 s to
+    20–40 s. Nothing yet coordinates local work across sessions.

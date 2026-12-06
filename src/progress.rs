@@ -55,6 +55,7 @@ pub struct Tracker {
 impl Tracker {
     /// `setup`: what the worker was given besides the task (guidance, mode, limits, source), for the transcript.
     pub fn new(harness: &str, model: &str, cwd: &Path, task: &str, setup: Value) -> Tracker {
+        let source = setup["source"].clone();
         let dir = tasks_dir();
         let _ = std::fs::create_dir_all(&dir);
         prune(&dir, 200);
@@ -86,7 +87,8 @@ impl Tracker {
             cwd: cwd.into(),
             t0: Instant::now(),
             meta: json!({"id": id, "pid": std::process::id(), "harness": harness, "model": model,
-                         "cwd": cwd.to_string_lossy(), "task": task_short, "started": now_unix()}),
+                         "cwd": cwd.to_string_lossy(), "task": task_short, "started": now_unix(),
+                         "source": source}),
             st: Mutex::new(State::default()),
             log: Mutex::new(log),
             transcript_path,
@@ -602,4 +604,14 @@ pub fn render_transcript(id: &str, full: bool) -> anyhow::Result<String> {
         o = format!("{head}{}", body.replace(&format!("{cwd}/"), "").replace(cwd, "."));
     }
     Ok(o)
+}
+
+/// Live summary of the running task whose source starts with `prefix` (e.g. "batch <id> <task> "), if any.
+pub fn running_summary_for_source(prefix: &str) -> Option<String> {
+    std::fs::read_dir(tasks_dir()).into_iter().flatten().flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_str::<Value>(&std::fs::read_to_string(e.path()).ok()?).ok())
+        .filter(|v| v["state"] == "running" && v["source"].as_str().is_some_and(|s| s.starts_with(prefix)))
+        .max_by_key(|v| v["started"].as_u64().unwrap_or(0))
+        .map(|v| format!("{} (log: {})", v["summary"].as_str().unwrap_or(""), v["log"].as_str().unwrap_or("")))
 }

@@ -1,5 +1,5 @@
 //! MCP server (JSON-RPC 2.0 over stdio, newline-delimited).
-use crate::{config::Config, delegate, handoff};
+use crate::{batch, config::Config, delegate, handoff};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -91,6 +91,68 @@ verification, journal of worker reports, diffstat, and the resume checklist. Cal
             }, "required": ["cwd"]}
         },
         {
+            "name": "batch_start",
+            "description": "Queue many INDEPENDENT tasks for the local model at once (e.g. 50 test files to write, \
+lint fixes per module, per-endpoint docs). Returns a batch id immediately; a detached runner works through the queue \
+and keeps going after this session ends. Each task starts from the same snapshot of the repo (uncommitted work \
+included) in an isolated worktree, runs as a sandboxed local_task, is checked with its verify commands, retried once \
+with the failure output, and committed on its own branch ldg/b<id>/<task>, so tasks never see each other's edits. \
+Track with batch_status; integrate passed tasks with batch_merge. For tasks that build on each other use handoff_start. \
+Each task text must be self-contained: the worker sees nothing of this conversation.",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": {"type": "string", "description": "Absolute path inside the git repository."},
+                "tasks": {"type": "array", "description": "The tasks, run in this order.", "items": {"type": "object", "properties": {
+                    "id": {"type": "string", "description": "Short unique id (letters, digits, - _). Default T1, T2, ..."},
+                    "task": {"type": "string", "description": "Self-contained instructions and acceptance criteria."},
+                    "verify": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 (run in the task's worktree)."},
+                    "mode": {"type": "string", "enum": ["edit", "read"], "description": "Default edit. read: answer only, no commit."},
+                    "protect": {"type": "array", "items": {"type": "string"}, "description": "Extra protected globs for this task."}
+                }, "required": ["task"]}},
+                "context": {"type": "string", "description": "Shared project context prepended to every task."},
+                "verify": {"type": "array", "items": {"type": "string"}, "description": "Commands run after every edit task, in addition to its own. Give the whole test suite here: per-task checks alone miss a worker that breaks or deletes unrelated code."},
+                "protect": {"type": "array", "items": {"type": "string"}, "description": "Globs of files workers must not change (e.g. tests you wrote: [\"tests/**\", \"test_*.py\"]); a task that changes one fails. Stops workers from making checks pass by editing them."},
+                "prepare": {"type": "array", "items": {"type": "string"}, "description": "Commands run in each fresh worktree before its task (unsandboxed, e.g. npm ci)."},
+                "model": {"type": "string", "description": "'smart' (default), 'fast', 'handoff', or an Ollama tag."},
+                "harness": {"type": "string", "description": "Worker harness; omit for the default."},
+                "concurrency": {"type": "integer", "description": "Tasks run at once. Default 1 (one GPU; more is not yet shown to be faster). Max 4."},
+                "timeout_s": {"type": "integer", "description": "Per task, default 900."},
+                "max_turns": {"type": "integer", "description": "Per task, default 50."}
+            }, "required": ["cwd", "tasks"]}
+        },
+        {
+            "name": "batch_status",
+            "description": "Progress of a batch (default: the latest in the repo): one line with done/passed/failed/queued, \
+elapsed time and an estimate of the time left, the live step of each running task, and the ids of passed and failed \
+tasks. With `task`: that task's branch, commit, diffstat, worker report, verification output and transcript id.",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": {"type": "string"}, "batch": {"type": "string", "description": "Batch id (default: latest)."},
+                "task": {"type": "string", "description": "Task id for details."}
+            }, "required": ["cwd"]}
+        },
+        {
+            "name": "batch_merge",
+            "description": "Cherry-pick task commits of a batch onto the current branch of the checkout at cwd, in task order: \
+all passed tasks by default, or the listed ones. Needs no uncommitted changes to tracked files. Stops cleanly at the \
+first conflict and says which task it was. Review the diffs first (git diff <base>..ldg/b<id>/<task>).",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": {"type": "string"}, "batch": {"type": "string"},
+                "tasks": {"type": "array", "items": {"type": "string"}, "description": "Task ids to merge (default: all passed)."}
+            }, "required": ["cwd"]}
+        },
+        {
+            "name": "batch_stop",
+            "description": "Stop a running batch; unfinished tasks are marked as errors. Finished tasks keep their branches.",
+            "inputSchema": {"type": "object", "properties": {"cwd": {"type": "string"}, "batch": {"type": "string"}}, "required": ["cwd"]}
+        },
+        {
+            "name": "batch_done",
+            "description": "After reviewing a batch: mark it reviewed and clean up worktrees; optionally delete its task branches.",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": {"type": "string"}, "batch": {"type": "string"},
+                "delete_branches": {"type": "boolean", "description": "Delete ldg/b<id>/* branches. Default false."}
+            }, "required": ["cwd"]}
+        },
+        {
             "name": "handoff_done",
             "description": "After reviewing and integrating a handoff run: mark it reviewed and remove its worktree (keeps the branch).",
             "inputSchema": {"type": "object", "properties": {
@@ -126,7 +188,8 @@ fn handle(cfg: &Arc<Config>, msg: Value) {
             "serverInfo": {"name": "local-delegate", "version": env!("CARGO_PKG_VERSION")},
             "instructions": "Offload work to a local model to save your own context and tokens. Delegate \
 well-specified, verifiable, or bulk-reading work; keep design decisions and subtle debugging yourself. \
-Always review what comes back. Before your session's context or usage budget runs out, hand the remaining work \
+Always review what comes back. For many independent tasks use batch_start (one call, tracked with batch_status) \
+instead of many local_task calls. Before your session's context or usage budget runs out, hand the remaining work \
 off with handoff_start; when a session starts with unreviewed handoff runs, call handoff_status first."
         }})),
         "tools/list" => send(&json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools()}})),
@@ -153,6 +216,12 @@ off with handoff_start; when a session starts with unreviewed handoff runs, call
                     "local_status" => delegate::status(&cfg),
                     "handoff_start" => handoff_start(&cfg, &args),
                     "handoff_status" => handoff::status(&cwd(&args), args["run"].as_str()),
+                    "batch_start" => batch::start(&cfg, &args),
+                    "batch_status" => batch::status(&cwd(&args), args["batch"].as_str(), args["task"].as_str()),
+                    "batch_merge" => batch::merge(&cwd(&args), args["batch"].as_str(),
+                        &args["tasks"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect::<Vec<_>>()),
+                    "batch_stop" => batch::stop(&cwd(&args), args["batch"].as_str()),
+                    "batch_done" => batch::done(&cwd(&args), args["batch"].as_str(), args["delete_branches"].as_bool().unwrap_or(false)),
                     "handoff_done" => handoff::done(&cwd(&args), args["run"].as_str(),
                                                     args["delete_branch"].as_bool().unwrap_or(false)),
                     other => Err(anyhow::anyhow!("unknown tool {other}")),

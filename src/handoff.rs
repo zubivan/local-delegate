@@ -46,11 +46,11 @@ Precise instructions and acceptance criteria for this step.
 One coherent, verifiable change per task; order tasks so each builds on the last.
 "#;
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn sh_out(cwd: &Path, prog: &str, args: &[&str]) -> Result<String> {
+pub(crate) fn sh_out(cwd: &Path, prog: &str, args: &[&str]) -> Result<String> {
     let o = Command::new(prog).args(args).current_dir(cwd).output().with_context(|| format!("running {prog}"))?;
     if !o.status.success() {
         bail!("{prog} {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim());
@@ -58,7 +58,7 @@ fn sh_out(cwd: &Path, prog: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(cwd: &Path, args: &[&str]) -> Result<String> {
     sh_out(cwd, "git", args)
 }
 
@@ -212,7 +212,7 @@ fn set_statuses(text: &str, statuses: &[char]) -> String {
 }
 
 // ------------------------------------------------------------------ run state
-fn repo_root(cwd: &Path) -> Result<PathBuf> {
+pub(crate) fn repo_root(cwd: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"]).context("not inside a git repository")?))
 }
 
@@ -220,7 +220,7 @@ fn runs_dir(repo: &Path) -> PathBuf {
     repo.join(".ldg").join("runs")
 }
 
-fn exclude_ldg(repo: &Path) {
+pub(crate) fn exclude_ldg(repo: &Path) {
     let Ok(gd) = git(repo, &["rev-parse", "--git-common-dir"]) else { return };
     let gd = if Path::new(&gd).is_absolute() { PathBuf::from(gd) } else { repo.join(gd) };
     let ex = gd.join("info").join("exclude");
@@ -236,19 +236,19 @@ pub fn load_state(run: &Path) -> Result<Value> {
         .with_context(|| format!("no state.json in {}", run.display()))?)?)
 }
 
-fn save_state(run: &Path, st: &Value) -> Result<()> {
+pub(crate) fn save_state(run: &Path, st: &Value) -> Result<()> {
     let tmp = run.join("state.json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(st)?)?;
     std::fs::rename(tmp, run.join("state.json"))?;
     Ok(())
 }
 
-fn alive(pid: u64) -> bool {
+pub(crate) fn alive(pid: u64) -> bool {
     pid > 0 && Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status()
         .map(|s| s.success()).unwrap_or(false)
 }
 
-fn effective_state(st: &Value) -> String {
+pub(crate) fn effective_state(st: &Value) -> String {
     let s = st["state"].as_str().unwrap_or("?");
     if (s == "running" || s == "starting") && !alive(st["pid"].as_u64().unwrap_or(0)) {
         "crashed".into()
@@ -259,7 +259,7 @@ fn effective_state(st: &Value) -> String {
 
 /// Commit everything in `repo` (incl. untracked, honouring ignores) into a snapshot commit without
 /// touching the user's index or working tree. Returns HEAD itself if the tree is clean.
-fn snapshot(repo: &Path) -> Result<(String, String)> {
+pub(crate) fn snapshot(repo: &Path, excludes: &Path) -> Result<(String, String)> {
     let head = git(repo, &["rev-parse", "HEAD"]).context("repository has no commits yet")?;
     let idx = std::env::temp_dir().join(format!("ldg-index-{}", std::process::id()));
     let _ = std::fs::remove_file(&idx);
@@ -271,7 +271,8 @@ fn snapshot(repo: &Path) -> Result<(String, String)> {
         Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
     run(&["read-tree", "HEAD"])?;
-    run(&["add", "-A"])?; // .ldg/ is in info/exclude, so it is skipped
+    // build artifacts (and .ldg/) stay out, as they do in task commits
+    run(&["-c", &format!("core.excludesFile={}", excludes.display()), "add", "-A"])?;
     let tree = run(&["write-tree"])?;
     let _ = std::fs::remove_file(&idx);
     let head_tree = git(repo, &["rev-parse", "HEAD^{tree}"])?;
@@ -306,6 +307,9 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
             }
         }
     }
+    if let Some((b, _, _)) = crate::batch::pending(&repo).into_iter().find(|(_, st, _)| st == "running") {
+        bail!("task batch {b} is running in this repo (ldg batch stop to cancel): they would share one GPU");
+    }
     let id = sh_out(&repo, "date", &["+%Y%m%d-%H%M%S"])?;
     let run = runs_dir(&repo).join(&id);
     std::fs::create_dir_all(&run)?;
@@ -313,7 +317,7 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
     std::fs::write(run.join("journal.md"), format!("# Journal: {}\n\nRun {id}\n", plan.goal))?;
 
     let branch = format!("ldg/{id}");
-    let (head, snap) = snapshot(&repo)?;
+    let (head, snap) = snapshot(&repo, &artifact_excludes(&run))?;
     let wt = if o.in_place {
         git(&repo, &["switch", "-c", &branch])?; // note: dirty changes stay in the working tree
         repo.clone()
@@ -366,7 +370,7 @@ It keeps running after this session ends. Resume later with `ldg handoff status`
 }
 
 // ------------------------------------------------------------------ runner
-fn run_cmd(cwd: &Path, cmd: &str, timeout: Duration) -> (bool, String) {
+pub(crate) fn run_cmd(cwd: &Path, cmd: &str, timeout: Duration) -> (bool, String) {
     use std::io::Read;
     let child = Command::new("sh").args(["-c", cmd]).current_dir(cwd)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
@@ -385,7 +389,7 @@ fn run_cmd(cwd: &Path, cmd: &str, timeout: Duration) -> (bool, String) {
     (ok, format!("$ {cmd}\n{tail}"))
 }
 
-fn verify(wt: &Path, cmds: &[String]) -> (bool, String) {
+pub(crate) fn verify(wt: &Path, cmds: &[String]) -> (bool, String) {
     let mut all = true;
     let mut out = String::new();
     for c in cmds {
@@ -399,7 +403,7 @@ fn verify(wt: &Path, cmds: &[String]) -> (bool, String) {
 
 /// Build artifacts that must never land in a handoff commit, even in repos without a .gitignore.
 /// Written per run and combined with the user's global excludes file (which core.excludesFile overrides).
-fn artifact_excludes(run: &Path) -> PathBuf {
+pub(crate) fn artifact_excludes(run: &Path) -> PathBuf {
     let p = run.join("commit-excludes");
     if !p.exists() {
         let mut s = String::from("__pycache__/\n*.pyc\n.pytest_cache/\n.mypy_cache/\n.ruff_cache/\nnode_modules/\n\
@@ -420,7 +424,7 @@ fn journal(run: &Path, s: &str) {
     }
 }
 
-fn notify(msg: &str) {
+pub(crate) fn notify(msg: &str) {
     let _ = Command::new("osascript")
         .args(["-e", &format!("display notification {:?} with title \"ldg handoff\"", msg)])
         .stdout(Stdio::null()).stderr(Stdio::null()).status();

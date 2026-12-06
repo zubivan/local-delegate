@@ -22,6 +22,7 @@ or judgement calls. Treat it as a capable junior engineer: crisp instructions in
 | Make failing tests / build / lints pass with a clear target | `local_task` mode `edit` |
 | Implement a function/module from a precise spec + tests | `local_task` mode `edit` |
 | Architecture, API design, security-sensitive code, vague bugs | **do it yourself** |
+| Many independent tasks (tests per module, a fix per package, 5 or more) | `batch_start`, then `batch_status` / `batch_merge` |
 | Session budget running low / user leaving, with work remaining | `handoff_start` (skill `handoff`) |
 
 ## How to write the delegation
@@ -34,6 +35,15 @@ or judgement calls. Treat it as a capable junior engineer: crisp instructions in
 3. **Scope it.** One coherent task per call. Split big jobs into several calls (they can run in parallel
    if Ollama has `OLLAMA_NUM_PARALLEL>=2`).
 4. **Ask for the output shape you want** ("report as a bullet list of path:line — finding").
+
+## Batches
+
+For many independent tasks, `batch_start` instead of many `local_task` calls: it returns at once, and each task is
+isolated on its own branch, verified, retried once and committed. Write each task like a `local_task` (self-contained,
+with its own `verify`). Always add a batch-wide `verify` running the whole test suite, and `protect` the tests you wrote:
+workers do make narrow checks pass by deleting unrelated code or by creating what the check looks for. Poll
+`batch_status` occasionally (not in a tight loop); review the diffs of passed tasks (`batch_status task=<id>`, `git diff`),
+then `batch_merge` and `batch_done`. Re-delegate or fix failed ones yourself.
 
 ## After it returns
 
