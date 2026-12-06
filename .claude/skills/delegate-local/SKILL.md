@@ -6,8 +6,8 @@ description: Offload work to the local model on this Mac via the local-delegate 
 # Delegating to the local model
 
 A local model (default alias `ld-coder`, see `local_status`) runs on this Mac's GPU. It is free,
-private, and fast (~1,300 tok/s prefill, ~90 tok/s decode), and roughly a strong mid-2025 frontier model at
-well-specified coding work. It is **not** as good as you at ambiguous design, subtle debugging,
+private, and fast (~2,400 tok/s prefill, ~100 tok/s decode). On this repo's hidden-test benchmark it
+solves 6 of 7 realistic agentic coding tasks, each in 15 s to 3 min (docs/benchmarks.md). It is **not** as good as you at ambiguous design, subtle debugging,
 or judgement calls. Treat it as a capable junior engineer: crisp instructions in, verified output out.
 
 ## Choose the tool
@@ -27,7 +27,7 @@ or judgement calls. Treat it as a capable junior engineer: crisp instructions in
 
 1. **Self-contained.** The worker sees none of your conversation. Include the goal, the relevant
    paths, constraints ("don't change the public API"), and conventions.
-2. **Acceptance criteria + a verification command** (`cargo test -q`, `npm test`, `pytest -x`). In edit mode
+2. **Acceptance criteria + a verification command that you own** (`cargo test -q`, `npm test`, `pytest -x`). In edit mode
    the worker runs shell commands in an OS sandbox (writes confined to `cwd`, **no network**: make sure
    dependencies are already fetched/built).
 3. **Scope it.** One coherent task per call. Split big jobs into several calls (they can run in parallel

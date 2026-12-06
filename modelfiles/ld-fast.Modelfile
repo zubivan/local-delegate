@@ -1,5 +1,7 @@
 # Alias for the "fast" tier: quick one-shot jobs and Claude Code's background/"haiku" calls.
 FROM {{MODEL}}
-PARAMETER num_ctx 32768
+# Same num_ctx as ld-coder: when both aliases share a base model, Ollama reuses the loaded runner instead of
+# reloading it (a different num_ctx forces a reload, and with OLLAMA_MAX_LOADED_MODELS=1 they would thrash).
+PARAMETER num_ctx 131072
 PARAMETER temperature 0.4
 PARAMETER presence_penalty 0

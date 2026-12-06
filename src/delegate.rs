@@ -161,6 +161,12 @@ pub fn task_run(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutco
         allowed.push(format!("Bash({c})"));
         allowed.push(format!("Bash({c} *)"));
     }
+    if sandbox {
+        // The OS sandbox is the boundary: Claude Code's own command checks would still ask for approval
+        // (= deny, headless) on harmless shapes such as `RUSTFLAGS=.. cargo build` or redirects to
+        // absolute paths, and workers burned turns retrying them.
+        allowed.push("Bash".into());
+    }
     if edit {
         allowed.extend(EDIT_TOOLS.iter().map(|s| s.to_string()));
     } else {
@@ -174,7 +180,8 @@ ask questions, make reasonable assumptions and state them. {}{}",
         if edit {
             "You may edit files under the working directory. Verify your changes (run the tests / build) \
 before finishing. Shell commands run in a sandbox: writes outside the working directory and network \
-access fail. Prefer the Edit/Write tools over shell redirection for changing files. "
+access fail; put scratch files under the working directory or $TMPDIR, never /tmp. Prefer the \
+Edit/Write tools over shell redirection for changing files. "
         } else {
             "You are read-only: never attempt to modify anything. "
         },
@@ -319,7 +326,7 @@ pub fn status(cfg: &Config) -> Result<String> {
     let loaded = ps["models"].as_array().unwrap_or(&empty);
     let have = |n: &str| models.iter().any(|m| m["name"] == n || m["name"] == format!("{n}:latest"));
     let mut out = format!(
-        "ollama {} at {}\nclaude binary: {}\naliases: smart={}{}  fast={}{}\nmodels:\n",
+        "ollama {} at {}\nclaude binary: {}\naliases: smart={}{}  fast={}{}  handoff={}{}\nmodels:\n",
         ver["version"].as_str().unwrap_or("?"),
         cfg.ollama,
         cfg.claude,
@@ -327,6 +334,8 @@ pub fn status(cfg: &Config) -> Result<String> {
         if have(&cfg.model) { "" } else { " (MISSING: run scripts/setup.sh)" },
         cfg.fast_model,
         if have(&cfg.fast_model) { "" } else { " (MISSING)" },
+        cfg.handoff_model,
+        if have(&cfg.handoff_model) { "" } else { " (MISSING: handoffs use smart)" },
     );
     for m in models {
         let name = m["name"].as_str().unwrap_or("?");

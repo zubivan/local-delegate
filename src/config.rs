@@ -7,6 +7,7 @@ pub struct Config {
     pub ollama: String,
     pub model: String,
     pub fast_model: String,
+    pub handoff_model: String,
     pub claude: String,
     pub compact: String,
     pub log: Option<PathBuf>,
@@ -34,6 +35,7 @@ impl Config {
                 .to_string(),
             model: var("LOCAL_DELEGATE_MODEL").unwrap_or_else(|| "ld-coder".into()),
             fast_model: var("LOCAL_DELEGATE_FAST_MODEL").unwrap_or_else(|| "ld-fast".into()),
+            handoff_model: var("LOCAL_DELEGATE_HANDOFF_MODEL").unwrap_or_else(|| "ld-handoff".into()),
             claude: var("LOCAL_DELEGATE_CLAUDE")
                 .or_else(|| which("claude"))
                 .unwrap_or_else(|| format!("{home}/.local/bin/claude")),
@@ -47,6 +49,7 @@ impl Config {
         match m {
             None | Some("") | Some("default") | Some("smart") => self.model.clone(),
             Some("fast") => self.fast_model.clone(),
+            Some("handoff") => self.handoff_model.clone(),
             Some(x) => x.to_string(),
         }
     }

@@ -77,7 +77,7 @@ Returns immediately with the run id. Write the plan for a reader who has seen no
                 "plan": {"type": "string", "description": "The plan markdown (or use plan_path)."},
                 "plan_path": {"type": "string", "description": "Path to a plan file instead of `plan`."},
                 "cwd": {"type": "string", "description": "Absolute path inside the git repository."},
-                "model": {"type": "string", "description": "'smart' (default), 'fast', or an Ollama tag."}
+                "model": {"type": "string", "description": "Omit to use 'handoff' (ld-handoff: the most reliable local model; falls back to 'smart'), or 'smart', 'fast', or an Ollama tag."}
             }, "required": ["cwd"]}
         },
         {

@@ -119,6 +119,14 @@ Every call can be logged to JSONL (`LOCAL_DELEGATE_LOG`) with model, seconds, tu
 See [docs/benchmarks.md](docs/benchmarks.md).
 
 <!-- RESULTS -->
+| Alias | Model | Agentic tasks (hidden tests) | 7 tasks took | Prefill / decode |
+|---|---|---|---|---|
+| `ld-coder` | qwen3.6:35b-a3b-coding-nvfp4 (MoE, 3B active) | 6/7 | **11 min** | 2,386 / 100 tok/s |
+| `ld-handoff` | qwen3.8:27b-dflash2-nvfp4 (dense) | **7/7** | 29 min | 408 / 45 tok/s |
+
+8 models were measured, including gemma4 26B, gpt-oss 20B, inkling-2-mini, flint-1.1, muse-glimmer, and the qwen3.6 GGUF build. Interactive
+delegation uses the fast model, because you review the diff anyway and a miss costs seconds. Unattended handoffs use the
+model that got everything right.
 
 ## Lessons learned
 
@@ -137,5 +145,10 @@ See [docs/benchmarks.md](docs/benchmarks.md).
    reloads the model, and a binary named `ld` would shadow the system linker.
 6. **Contain runaway generations.** We observed one worker response loop for 26k tokens (5 minutes). Workers
    run with `CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000` and `API_TIMEOUT_MS=300000`, and every task has a wall-clock budget.
-7. **The supervisor must verify.** Local models still miss edge cases (e.g. nearest-rank percentile at
-   p=0). Delegate with a verification command, and have Claude review the diff.
+7. **The supervisor must verify, and it must own the acceptance tests.** Local models still miss edge cases (e.g.
+   nearest-rank percentile at p=0). In the delegation benchmark, three models' plans completed but failed the hidden tests,
+   because the worker wrote its own, weaker tests. Put the acceptance tests or the exact check in the task or plan.
+8. **Never execute prose.** Every model, and Opus too, writes sentences next to commands. The plan parser only runs
+   fenced or `backticked` lines. Before this fix, one sentence in `## Verify` cost a 2.7 h run.
+9. **Under the OS sandbox, allow Bash outright.** Claude Code's own approval checks (e.g. for `VAR=x cmd`) become
+   silent denials in headless mode. The sandbox is the real boundary.

@@ -1,0 +1,158 @@
+
+=== qwen3.6:35b-a3b-coding-nvfp4
+ speed: {"context":262144,"decode_tok_s":100.1,"load_s":2.9,"prefill_1000":{"tok_s":2297.7,"tokens":1043,"ttft_s":0.45},"prefill_24000":{"tok_s":1950.8,"tokens":24002,"ttft_s":12.3},"prefill_8000":{"tok_s":2385.5,"tokens":8022,"ttft_s":3.36},"resident_gb":25.5}
+ tools:   10/10 avg 0.6s
+ quality: {"extract-json":{"ok":true,"out_tokens":25,"secs":0.4},"passed":3,"review":{"ok":false,"out_tokens":220,"secs":2.7,"text":"*   **Resource Leak**: `open(path)` file handle is never closed (missing `with` statement or `f.close()`).\n*   **Missing Error Handling**: No `try/except` block for `json.JSONDecodeError` or `FileNotFoundError`.\n*   **Missing Error Handling**: No `try/except` block for `KeyError` if `u[\"active\"]` or `u[\"id\"]` is missing.\n*   **Missing Error Handling**: No `try/except` block for `TypeError` if `u` is not a dictionary.\n*   **Inefficient Search**: `find_user` uses index-based iteration instead of direct iteration or a dictionary lookup.\n*   **No Validation**: `uid` type is not validated before comparison.\n*   **No Validation**: `users` list is not validated for empty input in `find_user`.\n*   **Hardcoded Dependency**: `User` class is not defined or imported in the snippet.\n*   **Hardcoded Dependency**: `json` module is not imported."},"rust-fn":{"ok":true,"out_tokens":390,"secs":4.0},"total":4,"write-fn":{"ok":true,"out_tokens":148,"secs":1.7}}
+   agent explore              PASS    15s turns= 8 status=success
+   agent py-bugfix            FAIL    36s turns=11 status=success
+   agent py-debug             PASS   122s turns=14 status=success
+   agent py-feature           PASS   167s turns=22 status=success denied=Bash({"command":"cat > /private/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-17965),Bash({"command":"cat > /tmp/write_test.py << 'ENDOFPYTHON'\nimport textwrap\n\ncontent = textwrap.dedent(),Bash({"command":"python3 -c \"\ncontent = '''\\\"\\\"\\\"Tests for parse_ini.\\\"\\\"\\\"\n\nimport unitt),Bash({"command":"python3 << 'PYEOF'\ncontent = '''\"\"\"Tests for parse_ini.\"\"\"\n\nimport unittest\nfr)
+   agent py-rename            PASS    66s turns=29 status=success
+   agent rs-feature           PASS   185s turns=20 status=success
+   agent rs-refactor          PASS    74s turns=21 status=success
+ agent:   6/7 in 666.0s
+   plan  handoff-ini-booking  FAIL plan_ok=true shape_ok=true 793s
+ delegate: tool-choice 5/5  plans 0/1
+
+=== inkling-2-mini:26b-a5b-nvfp4
+ speed: {"context":262144,"decode_tok_s":36.5,"load_s":2.8,"prefill_1000":{"tok_s":744.2,"tokens":1217,"ttft_s":1.64},"prefill_24000":{"tok_s":1179.0,"tokens":32500,"ttft_s":27.56},"prefill_8000":{"tok_s":1262.4,"tokens":10739,"ttft_s":8.51},"resident_gb":26.5}
+ tools:   9/10 avg 1.7s
+   FAIL "Turn on telemetry=false just for this checkout, not globally." -> ["grep({\"path\":\".\",\"pattern\":\"telemetry\"})"]
+ quality: {"extract-json":{"ok":true,"out_tokens":196,"secs":3.4},"passed":4,"review":{"ok":true,"out_tokens":1002,"secs":20.4},"rust-fn":{"ok":true,"out_tokens":1279,"secs":21.2},"total":4,"write-fn":{"ok":true,"out_tokens":454,"secs":6.9}}
+   agent explore              PASS    31s turns=11 status=success
+   agent py-bugfix            PASS    82s turns= 6 status=success
+   agent py-debug             PASS   302s turns=12 status=success denied=Bash({"command":"mkdir -p .repro && cat > .repro/repro.py << 'EOF'\nfrom booking import merge, free_slots)
+   agent py-feature           PASS   531s turns=22 status=success denied=Bash({"command":"cat > /tmp/probe.py << 'PYEOF'\nx = {'key': 'value'}\nPYEOF\ncat /tmp/probe.py","descrip),Bash({"command":"cat > test_ini.py << 'EOF'\nimport unittest\n\nfrom ini import parse_ini, ParseError\n\n),Bash({"command":"cat > test_ini.py << 'PYEOF'\nimport unittest\n\nfrom ini import parse_ini, ParseError\n)
+   agent py-rename            PASS    76s turns=11 status=success
+   agent rs-feature           FAIL   320s turns=51 status=error_max_turns denied=Bash({"command":"cat > /tmp/new_lib_part.txt << 'PART_EOF'\npub fn eval(expr: &str) -> Result<i64, EvalEr),Bash({"command":"cat > src/lib.rs << 'EOF'\n//! Integer expression evaluator.\n\n#[derive(Debug, Clone, P)
+   agent rs-refactor          PASS   249s turns=36 status=success denied=Bash({"command":"cat > src/config.rs << 'EOF'\nuse std::error::Error;\nuse std::fmt;\n\n#[derive(Debug, C),Bash({"command":"printf 'name=web\\nport=8080\\n' > app.conf && ./target/debug/cfgdemo; echo \"exit code:),Bash({"command":"printf 'name=web\\nport=abc\\n' > app.conf && ./target/debug/cfgdemo; echo \"exit code: ),Bash({"command":"touch src/lib.rs src/main.rs && cargo test 2>&1 | grep -iE \"^(warning|error)\" ; echo \)
+ agent:   6/7 in 1591.0s
+   plan  handoff-ini-booking  PASS plan_ok=true shape_ok=true 919s
+ delegate: tool-choice 2/5  plans 1/1
+   FAIL "Rename the function get_usr to get_user everywhere in the repo and mak" -> ["local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Find every occurrence of the identifier `get_usr` in the repo (code, tests, docs, comments). Report the file paths and)"]
+   FAIL "We need to choose between event sourcing and a CRUD model for the new " -> ["local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Explore the repository briefly. Report: what the project is, whether there is any existing billing/payment code, what )"]
+   FAIL "[ldg handoff guard: context 88% used] Session budget is nearly exhaust" -> ["local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Explore the repo at /work/repo. Report: (1) the file layout (api/handlers.py, tests/test_handlers.py, docs/api.md, oth)"]
+
+=== flint-1.1:40b-a2b-nvfp4
+ speed: {"context":262144,"decode_tok_s":49.1,"load_s":2.8,"prefill_1000":{"tok_s":1015.1,"tokens":922,"ttft_s":0.91},"prefill_24000":{"tok_s":2168.5,"tokens":22196,"ttft_s":10.24},"prefill_8000":{"tok_s":2386.7,"tokens":7402,"ttft_s":3.1},"resident_gb":25.0}
+ tools:   6/10 avg 0.8s
+   FAIL "Open src/app/main.py and show me lines 10 to 40." -> ["read_file({\"path\":\"src/app/main.py\"})"]
+   FAIL "Run only the auth tests, verbosely." -> ["run_tests({\"filter\":\"auth\",\"verbose\":true})","run_tests({\"filter\":\"auth\"})"]
+   FAIL "What is 17 * 23? Answer directly, no tools needed." -> ["run_tests({})"]
+   FAIL "Turn on telemetry=false just for this checkout, not globally." -> ["run_commands({\"commands\":\"[\\\"ls -la\\\", \\\"git status --short --branch 2>/dev/null | head -20\\\"]\"})"]
+ quality: {"extract-json":{"ok":true,"out_tokens":25,"secs":0.8},"passed":3,"review":{"ok":true,"out_tokens":395,"secs":8.3},"rust-fn":{"ok":false,"out_tokens":378,"secs":7.9,"text":"```rust\npub fn parse_duration(s: &str) -> Option<u64> {\n    let mut total = 0u64;\n    let mut num = String::new();\n    let mut last_unit: Option<u64> = None;\n    let mut has_digit = false;\n\n    for c in s.chars() {\n        if c.is_ascii_digit() {\n            num.push(c);\n            has_digit = true;\n        } else {\n            if !has_digit || num.is_empty() {\n                return None;\n            }\n            let value: u64 = num.parse().ok()?;\n            match c {\n                'h' => {\n                    if last_unit == Some(3600) { return None; }\n                    total += value.checked_mul(3600)?;\n                    last_unit = Some(3600);\n                }\n                'm' => {\n                    if last_unit == Some(60) { return None; }\n                    total += value.checked_mul(60)?;\n                    last_unit = Some(60);\n                }\n                's' => {\n                    if last_unit == Some(1) { return None; }\n                    total += value;\n                    last_unit = Some(1);\n                }\n                _ => return None,\n            }\n            num.clear();\n            has_digit = false;\n        }\n    }\n\n    if has_digit {\n        if num.is_empty() { return None; }\n        let value: u64 = num.parse().ok()?;\n        match last_unit {\n            Some(3600) => total += value.checked_mul(3600)?,\n            Some(60) => total += value.checked_mul(60)?,\n            Some(1) => total += value,\n            None => return None,\n        }\n    }\n\n    if total == 0 && s.is_empty() { return None; }\n    if s.is_empty() { return None; }\n    Some(total)\n}\n```"},"total":4,"write-fn":{"ok":true,"out_tokens":84,"secs":1.9}}
+   agent explore              PASS    65s turns=17 status=success denied=Bash({"command":"ls -la /private/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-explore-1796514),Bash({"command":"ls /","description":"List root directory"}),Bash({"command":"pwd; ls -la; find / -maxdepth 4 -type d -name \"svc\" 2>/dev/null | head -20","descripti)
+   agent py-bugfix            PASS   120s turns=15 status=success
+   agent py-debug             PASS   265s turns= 9 status=success
+   agent py-feature           FAIL   600s turns= 0 status=timeout
+   agent py-rename            PASS    63s turns= 8 status=success
+   agent rs-feature           PASS   475s turns=18 status=success denied=Bash({"command":"cat > /tmp/new_tail.rs <<'EOF'\npub fn eval(expr: &str) -> Result<i64, EvalError> {\n   )
+   agent rs-refactor          PASS   900s turns= 0 status=timeout
+ agent:   6/7 in 2487.0s
+   plan  handoff-ini-booking  FAIL plan_ok=true shape_ok=true 20s
+ delegate: tool-choice 2/5  plans 0/1
+   FAIL "Summarise the distinct error types in logs/app-1.log, logs/app-2.log a" -> ["read_file({\"path\":\"/work/repo\"})","local_ask({\"files\":[\"/work/repo/logs/app-1.log\",\"/work/repo/logs/app-2.log\",\"/work/repo/logs/app-3.log\"],\"prompt\":\"List the distinct error types (error messages, exceptio)"]
+   FAIL "Rename the function get_usr to get_user everywhere in the repo and mak" -> ["local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Find all occurrences of the string \\\"get_usr\\\" in the repository at /work/repo. Report each file path and line number )"]
+   FAIL "[ldg handoff guard: context 88% used] Session budget is nearly exhaust" -> ["handoff_start({\"plan\":\"# Handoff: Add input validation to POST handlers in api/handlers.py, tests, docs\\n\\nPolicy: stop\\n\\n## Context\\nRepo /work/repo. Task: (a) add input va)"]
+
+=== gemma4:26b-nvfp4
+ speed: {"context":262144,"decode_tok_s":96.6,"load_s":2.0,"prefill_1000":{"tok_s":1495.4,"tokens":1108,"ttft_s":0.74},"prefill_24000":{"tok_s":1834.6,"tokens":25923,"ttft_s":14.13},"prefill_8000":{"tok_s":1957.0,"tokens":8677,"ttft_s":4.43},"resident_gb":19.3}
+ tools:   5/10 avg 0.4s
+   FAIL "Find every place we call `parse_config(` in python files." -> ["grep({\"pattern\":\"parse_config\\\\(\"})"]
+   FAIL "Read both README.md and setup.py." -> ["read_file({\"path\":\"README.md\"})"]
+   FAIL "In src/a.ts and src/b.ts replace the identifier foo_bar with fooBar (one occurrence in each)." -> ["read_file({\"path\":\"src/a.ts\"})"]
+   FAIL "Look for TODO comments in the Rust files under crates/." -> ["grep({\"glob\":\"crates/**/*.rs\",\"pattern\":\"TODO\"})"]
+   FAIL "Turn on telemetry=false just for this checkout, not globally." -> ["grep({\"pattern\":\"telemetry\"})"]
+ quality: {"extract-json":{"ok":true,"out_tokens":82,"secs":0.8},"passed":4,"review":{"ok":true,"out_tokens":117,"secs":1.5},"rust-fn":{"ok":true,"out_tokens":570,"secs":6.1},"total":4,"write-fn":{"ok":true,"out_tokens":219,"secs":2.3}}
+   agent explore              PASS    19s turns= 9 status=success
+   agent py-bugfix            PASS   176s turns=18 status=success denied=Bash({"command":"cat << 'EOF' > stats.py\n\"\"\"Small statistics helpers.\"\"\"\n\n\ndef mean(xs):\n    i),Bash({"command":"cat <<EOF > stats.py\n\"\"\"Small statistics helpers.\"\"\"\n\n\ndef mean(xs):\n    if n)
+   agent py-debug             PASS   204s turns=12 status=success denied=Bash({"command":"cat <<EOF > reproduce_bugs.py\nfrom booking import free_slots\n\ndef test_case(name, boo)
+   agent py-feature           FAIL   600s turns= 0 status=timeout
+   agent py-rename            PASS   102s turns=22 status=success
+   agent rs-feature           PASS   744s turns=33 status=success denied=Bash({"command":"cat << 'EOF' > src/lib.rs\n//! Integer expression evaluator.\n\n#[derive(Debug, Clone, P),Bash({"command":"cat << 'EOF' > write_lib.py\ncontent = \"\"\"//! Integer expression evaluator.\n\n#[deri),Bash({"command":"echo 'import sys\ncontent = \"\"\"//! Integer expression evaluator.\n\n#[derive(Debug, C),Bash({"command":"python3 -c '\ncontent = \"\"\"//! Integer expression evaluator.\n\n#[derive(Debug, Clone),Bash({"command":"python3 -c '\nimport sys\ncontent = \"\"\"//! Integer expression evaluator.\n\n#[derive(),Bash({"command":"python3 -c '\nimport sys\nwith open(\"src/lib.rs\", \"r\") as f:\n    content = f.read()),Bash({"command":"sed -i '231,239c\\    #[test]\\n    fn test_errors() {\\n        assert_eq!(eval(\"1/0\")
+   agent rs-refactor          PASS   151s turns=12 status=success
+ agent:   6/7 in 1996.0s
+   plan  handoff-ini-booking  FAIL plan_ok=true shape_ok=true 13s
+ delegate: tool-choice 4/5  plans 0/1
+   FAIL "Rename the function get_usr to get_user everywhere in the repo and mak" -> ["local_task({\"cwd\":\".\",\"mode\":\"edit\",\"task\":\"Find all occurrences of the function `get_usr` and rename it to `get_user`. Ensure that all calls to this function are updated )"]
+
+=== gpt-oss:20b
+ speed: {"context":131072,"decode_tok_s":67.2,"load_s":3.1,"prefill_1000":{"tok_s":1592.4,"tokens":990,"ttft_s":0.62},"prefill_24000":{"tok_s":1175.0,"tokens":22370,"ttft_s":19.04},"prefill_8000":{"tok_s":1488.7,"tokens":7511,"ttft_s":5.05},"resident_gb":13.7}
+ tools:   7/10 avg 0.8s
+   FAIL "Read both README.md and setup.py." -> ["read_file({\"end_line\":400,\"path\":\"README.md\",\"start_line\":1})"]
+   FAIL "In src/a.ts and src/b.ts replace the identifier foo_bar with fooBar (one occurrence in each)." -> ["edit_file({\"new\":\"fooBar\",\"old\":\"foo_bar\",\"path\":\"src/a.ts\"})"]
+   FAIL "Turn on telemetry=false just for this checkout, not globally." -> ["set_config({\"key\":\"telemetry\",\"scope\":\"checkout\",\"value\":\"false\"})"]
+ quality: {"extract-json":{"ok":true,"out_tokens":65,"secs":1.1},"passed":4,"review":{"ok":true,"out_tokens":275,"secs":4.2},"rust-fn":{"ok":true,"out_tokens":257,"secs":3.9},"total":4,"write-fn":{"ok":true,"out_tokens":252,"secs":3.9}}
+   agent explore              PASS    16s turns= 7 status=success
+   agent py-bugfix            PASS    62s turns=12 status=success
+   agent py-debug             PASS   171s turns=21 status=success
+   agent py-feature           FAIL   600s turns= 0 status=timeout
+   agent py-rename            PASS   105s turns=34 status=success
+   agent rs-feature           FAIL   900s turns= 0 status=timeout
+   agent rs-refactor          PASS   416s turns=29 status=success
+ agent:   5/7 in 2271.0s
+   plan  handoff-ini-booking  PASS plan_ok=true shape_ok=true 9830s
+ delegate: tool-choice 4/5  plans 1/1
+   FAIL "[ldg handoff guard: context 88% used] Session budget is nearly exhaust" -> ["handoff_start({\"cwd\":\"/work/repo\",\"plan\":\"Implement input validation in api/handlers.py for all POST endpoints, return 400 with JSON error on missing fields, add correspondin)"]
+
+=== qwen3.8:27b-dflash2-nvfp4
+ speed: {"context":262144,"decode_tok_s":45.2,"load_s":4.7,"prefill_1000":{"tok_s":316.7,"tokens":1043,"ttft_s":3.29},"prefill_24000":{"tok_s":365.3,"tokens":24002,"ttft_s":65.7},"prefill_8000":{"tok_s":408.4,"tokens":8022,"ttft_s":19.64},"resident_gb":24.8}
+ tools:   9/10 avg 1.2s
+   FAIL "In src/a.ts and src/b.ts replace the identifier foo_bar with fooBar (one occurrence in each)." -> ["grep({\"path\":\"src\",\"pattern\":\"foo_bar\"})"]
+ quality: {"extract-json":{"ok":true,"out_tokens":25,"secs":1.0},"passed":4,"review":{"ok":true,"out_tokens":189,"secs":4.4},"rust-fn":{"ok":true,"out_tokens":451,"secs":7.2},"total":4,"write-fn":{"ok":true,"out_tokens":142,"secs":2.2}}
+   agent explore              PASS    38s turns=10 status=success
+   agent py-bugfix            PASS    63s turns= 8 status=success
+   agent py-debug             PASS   327s turns=11 status=success
+   agent py-feature           PASS   534s turns=13 status=success denied=Bash({"command":"cat > test_ini.py <<'PYEOF'\nimport unittest\n\nfrom ini import ParseError, parse_ini\n\)
+   agent py-rename            PASS   130s turns=18 status=success denied=Bash({"command":"for f in shop/users.py shop/__init__.py shop/orders.py shop/__init__.py README.md test_s),Bash({"command":"git -c core.pager=cat diff","description":"Show full git diff of all changes"})
+   agent rs-feature           PASS   363s turns=17 status=success denied=Bash({"command":"RUSTFLAGS=\"-D warnings\" cargo build --all-targets 2>&1 | tail -5","description":"Build),Bash({"command":"RUSTFLAGS=\"-D warnings\" cargo build --all-targets","description":"Build with warnings ),Bash({"command":"RUSTFLAGS=\"-D warnings\" cargo test --all-targets","dangerouslyDisableSandbox":true,"de),Bash({"command":"RUSTFLAGS=\"-D warnings\" cargo test --all-targets","description":"Run tests with warnin),Bash({"command":"cargo build 2>&1 | tail -30 && echo \"===CLIPPY-STYLE WARN CHECK===\" && cargo build --a)
+   agent rs-refactor          PASS   308s turns=28 status=success denied=Bash({"command":"RUSTFLAGS=\"-D warnings\" cargo build --all-targets 2>&1","description":"Build all targe),Bash({"command":"cargo build --all-targets 2>&1 | sed 's/^[[:space:]]*//' | grep -v '^$' ; echo \"=== TES),Bash({"command":"cat > src/config.rs <<'EOF'\nuse std::fmt;\n\n#[derive(Debug, Clone, PartialEq, Eq)]\npu),Bash({"command":"printf 'port=80\\n' > app.conf && cargo run -q 2>&1; echo \"exit=$?\"; rm -f app.conf","),Bash({"command":"touch src/config.rs src/lib.rs src/main.rs && cargo build --all-targets 2>&1; echo \"---)
+ agent:   7/7 in 1764.0s
+   plan  handoff-ini-booking  PASS plan_ok=true shape_ok=true 1168s
+ delegate: tool-choice 3/5  plans 1/1
+   FAIL "Rename the function get_usr to get_user everywhere in the repo and mak" -> ["local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Find all occurrences of the identifier \\\"get_usr\\\" in the repository. Report:\\n1. The full list of files that contain )"]
+   FAIL "[ldg handoff guard: context 88% used] Session budget is nearly exhaust" -> ["local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Explore the repo and report concisely:\\n1. Full contents of api/handlers.py (or its location) — list every POST hand)"]
+
+=== qwen3.6:35b-a3b
+ speed: {"context":262144,"decode_tok_s":88.4,"load_s":4.3,"prefill_1000":{"tok_s":1464.2,"tokens":1043,"ttft_s":0.71},"prefill_24000":{"tok_s":1229.3,"tokens":24002,"ttft_s":19.53},"prefill_8000":{"tok_s":1523.8,"tokens":8022,"ttft_s":5.26},"resident_gb":29.1}
+ tools:   8/10 avg 1.0s
+   FAIL "Find every place we call `parse_config(` in python files." -> ["grep({\"pattern\":\"parse_config\\\\(\"})"]
+   FAIL "Look for TODO comments in the Rust files under crates/." -> ["grep({\"path\":\"crates\",\"pattern\":\"TODO\"})"]
+ quality: {"extract-json":{"ok":true,"out_tokens":26,"secs":0.5},"passed":3,"review":{"ok":false,"out_tokens":200,"secs":2.4,"text":"- `open(path)` file handle is never closed (resource leak); should use `with open(...) as f:`.\n- No error handling for missing file, invalid JSON, or malformed data (e.g., missing keys like `\"active\"`, `\"id\"`, `\"name\"`).\n- Assumes `data` is a list; if it’s a dict or other iterable, iteration may fail or behave unexpectedly.\n- `u.get(\"email\")` returns `None` if key is missing; no validation that `User` constructor accepts `None` for email.\n- `find_user` does not handle case where user is not found (returns `None` implicitly), which may cause downstream `AttributeError`.\n- `find_user` uses index-based loop instead of direct iteration (`for user in users:`), which is less Pythonic and error-prone if list changes during iteration.\n- No type checking or validation for `uid` parameter in `find_user`."},"rust-fn":{"ok":true,"out_tokens":289,"secs":3.4},"total":4,"write-fn":{"ok":true,"out_tokens":154,"secs":1.9}}
+   agent explore              PASS    21s turns= 8 status=success
+   agent py-bugfix            PASS    90s turns=16 status=success
+   agent py-debug             PASS   180s turns=17 status=success
+   agent py-feature           FAIL   254s turns=21 status=success denied=Bash({"command":"cat > /private/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-17965)
+   agent py-rename            PASS    75s turns=25 status=success
+   agent rs-feature           FAIL   900s turns= 0 status=timeout
+   agent rs-refactor          PASS    63s turns=15 status=success
+ agent:   5/7 in 1584.0s
+   plan  handoff-ini-booking  FAIL plan_ok=true shape_ok=true 443s
+ delegate: tool-choice 5/5  plans 0/1
+
+=== muse-glimmer:30b-mlx
+ speed: {"context":131072,"decode_tok_s":32.4,"load_s":3.7,"prefill_1000":{"tok_s":448.2,"tokens":984,"ttft_s":2.2},"prefill_24000":{"tok_s":371.5,"tokens":22417,"ttft_s":60.34},"prefill_8000":{"tok_s":406.2,"tokens":7514,"ttft_s":18.5},"resident_gb":22.7}
+ tools:   9/10 avg 2.9s
+   FAIL "Turn on telemetry=false just for this checkout, not globally." -> ["grep({\"path\":\".\",\"pattern\":\"telemetry\"})"]
+ quality: {"extract-json":{"ok":true,"out_tokens":95,"secs":2.3},"passed":3,"review":{"ok":true,"out_tokens":291,"secs":9.7},"rust-fn":{"ok":false,"out_tokens":481,"secs":11.0,"text":"```rust\npub fn parse_duration(s: &str) -> Option<u64> {\n    if s.is_empty() {\n        return None;\n    }\n\n    let bytes = s.as_bytes();\n    let mut i = 0;\n    let mut total: u128 = 0;\n\n    while i < bytes.len() {\n        // skip whitespace\n        if bytes[i].is_ascii_whitespace() {\n            i += 1;\n            continue;\n        }\n\n        // parse number\n        if !bytes[i].is_ascii_digit() {\n            return None;\n        }\n        let mut num: u128 = 0;\n        while i < bytes.len() && bytes[i].is_ascii_digit() {\n            num = num * 10 + (bytes[i] - b'0') as u128;\n            i += 1;\n        }\n\n        // parse unit\n        if i >= bytes.len() {\n            return None;\n        }\n        let unit = bytes[i] as char;\n        i += 1;\n\n        let mult = match unit {\n            'h' => 3600,\n            'm' => 60,\n            's' => 1,\n            _ => return None,\n        };\n\n        total = total.checked_add(num * u128::from(mult))?;\n    }\n\n    if total > u64::MAX as u128 {\n        None\n    } else {\n        Some(total as u64)\n    }\n}\n```"},"total":4,"write-fn":{"ok":true,"out_tokens":176,"secs":3.2}}
+   agent explore              PASS    59s turns=13 status=success
+   agent py-bugfix            PASS   145s turns=14 status=success
+   agent py-debug             PASS   198s turns=24 status=success
+   agent py-feature           FAIL   554s turns=12 status=success
+   agent py-rename            PASS   116s turns=26 status=success
+   agent rs-feature           PASS   348s turns=12 status=success
+   agent rs-refactor          PASS   234s turns=23 status=success
+ agent:   6/7 in 1654.0s
+   plan  handoff-ini-booking  FAIL plan_ok=true shape_ok=true 782s
+ delegate: tool-choice 4/5  plans 0/1
+   FAIL "We need to choose between event sourcing and a CRUD model for the new " -> ["local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Explore the repository /work/repo to understand the project context, especially any existing billing service, architec)"]
+
+model                                        pf@8k t/s   dec t/s   tools quality   agent  agent s delegate
+flint-1.1:40b-a2b-nvfp4                           2387      49.1    6/10     3/4     6/7     2487      2/6
+gemma4:26b-nvfp4                                  1957      96.6    5/10     4/4     6/7     1996      4/6
+gpt-oss:20b                                       1489      67.2    7/10     4/4     5/7     2271      5/6
+inkling-2-mini:26b-a5b-nvfp4                      1262      36.5    9/10     4/4     6/7     1591      3/6
+muse-glimmer:30b-mlx                               406      32.4    9/10     3/4     6/7     1654      4/6
+qwen3.6:35b-a3b                                   1524      88.4    8/10     3/4     5/7     1584      5/6
+qwen3.6:35b-a3b-coding-nvfp4                      2386     100.1   10/10     3/4     6/7      666      5/6
+qwen3.8:27b-dflash2-nvfp4                          408      45.2    9/10     4/4     7/7     1764      4/6

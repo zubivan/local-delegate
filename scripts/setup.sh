@@ -4,11 +4,13 @@
 #   scripts/setup.sh --register      ...and register the MCP server + symlink skills for all your projects
 #   scripts/setup.sh --server-env    ...and set recommended Ollama server env (restarts Ollama.app)
 #   scripts/setup.sh --hooks         ...and install the token-budget handoff guard + status line (user settings)
-# Override models: LD_SMART=<tag> LD_FAST=<tag> scripts/setup.sh
+# Override models: LD_SMART=<tag> LD_FAST=<tag> LD_HANDOFF=<tag> scripts/setup.sh (choices: docs/benchmarks.md)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SMART=${LD_SMART:-qwen3.6:35b-a3b-coding-nvfp4}
 FAST=${LD_FAST:-qwen3.6:35b-a3b-coding-nvfp4}
+# Unattended handoff runs: slower (dense) but the only model that passed every agentic task.
+HANDOFF=${LD_HANDOFF:-qwen3.8:27b-dflash2-nvfp4}
 REGISTER=0; SERVER_ENV=0; HOOKS=0
 for a in "$@"; do
   case $a in
@@ -42,7 +44,7 @@ if [[ $SERVER_ENV == 1 ]]; then
   osascript -e 'quit app "Ollama"' 2>/dev/null || true; sleep 2; open -a Ollama; sleep 5
 fi
 
-for m in $(printf '%s\n' "$SMART" "$FAST" | sort -u); do
+for m in $(printf '%s\n' "$SMART" "$FAST" "$HANDOFF" | sort -u); do
   say "pulling $m"; ollama pull "$m"
 done
 
@@ -54,6 +56,7 @@ mk() { # alias base modelfile
 }
 mk ld-coder "$SMART" ld-coder.Modelfile
 mk ld-fast "$FAST" ld-fast.Modelfile
+mk ld-handoff "$HANDOFF" ld-handoff.Modelfile
 
 if [[ $REGISTER == 1 ]]; then
   say "registering MCP server (user scope)"

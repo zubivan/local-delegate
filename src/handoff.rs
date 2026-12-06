@@ -89,6 +89,25 @@ fn strip_cmd(s: &str) -> Option<String> {
     (!s.is_empty() && !s.starts_with('#') && !s.starts_with("<-")).then(|| s.to_string())
 }
 
+/// A command written inline in prose: the first `backticked` span if there is one, else the whole line.
+fn inline_cmd(s: &str) -> Option<String> {
+    let mut parts = s.splitn(3, '`');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(_), Some(cmd), Some(_)) => strip_cmd(cmd),
+        _ => strip_cmd(s),
+    }
+}
+
+/// Outside a code fence, Prepare/Verify lines are commands only when written as `code`; anything
+/// else is prose ("No preparation needed", "All tests must pass") and must never be executed.
+fn section_cmd(t: &str, fenced: bool) -> Option<String> {
+    if fenced {
+        return strip_cmd(t);
+    }
+    let l = t.trim().trim_start_matches("- ").trim_start_matches("* ").trim();
+    l.starts_with('`').then(|| inline_cmd(l)).flatten()
+}
+
 pub fn parse_plan(text: &str) -> Result<Plan> {
     let mut p = Plan { goal: String::new(), keep_going: false, context: String::new(), prepare: vec![],
                        verify: vec![], tasks: vec![] };
@@ -128,7 +147,7 @@ pub fn parse_plan(text: &str) -> Result<Plan> {
                 if let Some(m) = t.trim().strip_prefix("Mode:") {
                     task.mode = m.split_whitespace().next().unwrap_or("edit").to_lowercase();
                 } else if let Some(v) = t.trim().strip_prefix("Verify:") {
-                    task.verify.extend(strip_cmd(v));
+                    task.verify.extend(inline_cmd(v));
                 } else {
                     task.body.push_str(t);
                     task.body.push('\n');
@@ -146,8 +165,8 @@ pub fn parse_plan(text: &str) -> Result<Plan> {
                 p.context.push_str(t);
                 p.context.push('\n');
             }
-            "prepare" => p.prepare.extend(strip_cmd(t)),
-            "verify" => p.verify.extend(strip_cmd(t)),
+            "prepare" => p.prepare.extend(section_cmd(t, fence)),
+            "verify" => p.verify.extend(section_cmd(t, fence)),
             _ => {}
         }
     }
@@ -305,7 +324,15 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
         git(&repo, &["worktree", "add", "-q", "-b", &branch, &wt.to_string_lossy(), &snap])?;
         wt
     };
-    let model = cfg.resolve(o.model.as_deref());
+    let model = match o.model.as_deref() {
+        // Unattended runs favour correctness over speed: use the handoff alias when it is installed.
+        None | Some("") => {
+            let ol = crate::ollama::Ollama::new(&cfg.ollama, std::time::Duration::from_secs(10));
+            if ol.post("/api/show", &json!({"model": cfg.handoff_model})).is_ok() { cfg.handoff_model.clone() }
+            else { cfg.model.clone() }
+        }
+        m => cfg.resolve(m),
+    };
     let st = json!({
         "id": id, "goal": plan.goal, "repo": repo, "worktree": wt, "branch": branch, "base": head,
         "snapshot": snap, "model": model, "state": "starting", "started": now(), "pid": 0,
@@ -677,6 +704,19 @@ mod tests {
         let t2 = set_statuses(&text, &['x', '!']);
         assert!(t2.contains("### [x] T1:") && t2.contains("### [!] T2:"));
         assert_eq!(parse_plan(&t2).unwrap().tasks[0].status, 'x');
+    }
+
+    #[test]
+    fn prose_in_prepare_and_verify_is_not_executed() {
+        // Shapes seen in the delegate bench (gemma4, gpt-oss): prose next to or instead of commands.
+        let text = "# Handoff: x\n\n## Prepare\n(No preparation required for this Python project)\n\n\
+                    ## Verify\n```sh\npython3 -m unittest -q\n```\n\nAll tests should exit with status 0.\n\
+                    - `ruff check .`\n\n## Tasks\n### [ ] T1: a\n\
+                    Verify: `python3 -m unittest test_ini` (Note: You must create `test_ini.py` first)\ndo it\n";
+        let p = parse_plan(text).unwrap();
+        assert!(p.prepare.is_empty());
+        assert_eq!(p.verify, vec!["python3 -m unittest -q", "ruff check ."]);
+        assert_eq!(p.tasks[0].verify, vec!["python3 -m unittest test_ini"]);
     }
 
     #[test]

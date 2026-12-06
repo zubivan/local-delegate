@@ -1,0 +1,5 @@
+# Alias for unattended handoff runs (`ldg handoff`, MCP handoff_start): the most reliable model in
+# docs/benchmarks.md, even if slower. scripts/setup.sh substitutes {{MODEL}}.
+FROM {{MODEL}}
+# Keep the tag's own sampling (what the benchmark measured); only size the context to the compaction window.
+PARAMETER num_ctx 131072

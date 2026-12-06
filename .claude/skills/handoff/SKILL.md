@@ -27,10 +27,14 @@ it gets. Include:
    the worker's starting tree).
 3. **`## Prepare`**: commands that need the network (`cargo fetch`, `npm ci`, `uv sync`). Workers run
    sandboxed without network. Leave it out if not needed.
-4. **`## Verify`**: fast commands that must pass after *every* task (tests, typecheck, lint).
+4. **`## Verify`**: fast commands that must pass after *every* task (tests, typecheck, lint). Commands go in
+   the fenced block, or as `` `backticked` `` lines. Any other line is treated as prose and never run.
 5. **`## Tasks`**: `### [ ] T1: Title` sections, in dependency order. Each task should:
    - be one coherent, verifiable change, sized for 5–25 agent turns;
    - name files and functions, give acceptance criteria, and add `Verify:` for a task-specific check;
+   - **own the acceptance tests.** If the tests do not exist yet, make the first task "add these test cases"
+     and spell the cases out (inputs and expected results, including edge cases). In the benchmark, plans that let the worker
+     invent its own tests "passed" while failing the real spec.
    - leave genuinely hard judgement calls to the frontier model. Add a final task such as
      "write NOTES-handoff.md listing open questions" instead of letting the worker guess.
    - Use `Mode: read` for investigation tasks whose report the next session needs.
@@ -45,6 +49,7 @@ it gets. Include:
    (a SessionStart hook surfaces unreviewed runs), or that they can run `ldg handoff status`.
 4. Stop working on the handed-off tasks in this session. Editing the same files would conflict.
 
-The run snapshots the current tree, including uncommitted and untracked files, onto branch `ldg/<id>` in
+The run uses the `ld-handoff` model (the most reliable local model, which is slower) when it is installed, and `ld-coder`
+otherwise. The run snapshots the current tree, including uncommitted and untracked files, onto branch `ldg/<id>` in
 `~/.local/state/ldg/worktrees/`. Your checkout is never modified. It survives this session ending (detached,
 with `caffeinate`) and sends a macOS notification when done.

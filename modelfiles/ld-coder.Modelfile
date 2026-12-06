@@ -1,9 +1,9 @@
 # Alias used by `ldg` for the "smart" tier (local_task / local_ask default).
 # scripts/setup.sh substitutes {{MODEL}} with the chosen base model.
 FROM {{MODEL}}
-# 64K is plenty for delegated tasks and keeps KV memory bounded (48 GB machine).
-# Raise to 131072 if you delegate whole-repo reads; Claude Code compaction is set to match (LOCAL_DELEGATE_COMPACT).
-PARAMETER num_ctx 65536
+# Must be >= LOCAL_DELEGATE_COMPACT (131072 by default): Claude Code compacts the worker's context at that size,
+# and anything beyond num_ctx would be silently truncated by Ollama. MoE KV cache is small; ~26 GB resident.
+PARAMETER num_ctx 131072
 # Coding-friendly sampling. Never keep presence_penalty 1.5 (some generic Qwen tags ship it): it degrades code.
 PARAMETER temperature 0.6
 PARAMETER top_p 0.95
