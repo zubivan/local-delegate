@@ -97,6 +97,19 @@ fn sbpl_str(p: &Path) -> String {
 }
 
 /// The Seatbelt profile shared by all non-Claude harnesses.
+/// ImageIO (`sips`, used to rasterise SVG) writes a scratch file directly in the per-user system temp dir, which
+/// TMPDIR does not redirect. Allow files at its top level only: its subdirectories hold other apps' state.
+fn user_tmp_rule() -> String {
+    let t = Command::new("getconf").arg("DARWIN_USER_TEMP_DIR").output().ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_end_matches('/').to_string()).unwrap_or_default();
+    if t.is_empty() {
+        return String::new();
+    }
+    let real = std::fs::canonicalize(&t).map(|p| p.to_string_lossy().into_owned()).unwrap_or(t);
+    let rx: String = real.chars().map(|c| if c.is_ascii_alphanumeric() || c == '/' { c.to_string() } else { format!("\\{c}") }).collect();
+    format!("\n  (regex #\"^{rx}/[^/]+$\")")
+}
+
 pub fn profile(cwd: &Path, home: &Path, edit: bool) -> String {
     let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let secrets = [".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", ".docker", ".kube", "Library/Keychains",
@@ -116,13 +129,14 @@ pub fn profile(cwd: &Path, home: &Path, edit: bool) -> String {
   {cwd_rule}
   (subpath "{home}")
   (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper")
-  (regex #"^/dev/tty") (regex #"^/dev/fd/"))
+  (regex #"^/dev/tty") (regex #"^/dev/fd/"){user_tmp})
 (deny network*)
 (allow network-outbound (remote ip "localhost:*"))
 (allow network-bind network-inbound (local ip "localhost:*"))
 "#,
         cwd_rule = if edit { format!("(subpath \"{}\")", sbpl_str(cwd)) } else { String::new() },
         home = sbpl_str(home),
+        user_tmp = user_tmp_rule(),
     )
 }
 

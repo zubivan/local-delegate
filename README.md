@@ -104,7 +104,8 @@ batch_start  cwd="/abs/repo"  context="shared project notes"
 ```
 
 * It returns at once. A detached runner (`caffeinate`, survives the session) works through the queue, one task at a time
-  by default (`concurrency` up to 4, unmeasured: one GPU).
+  by default (`concurrency` up to 4, unmeasured: one GPU). Tasks also pass the machine-wide GPU gate, so more than `LDG_GPU_SLOTS`
+  tasks at once only adds waiting workers; `batch_status` shows such tasks as waiting for the GPU.
 * **Isolation:** every task starts from the same snapshot of the repo (uncommitted work included, build artifacts
   excluded), in a reused worktree reset between tasks, and is committed on its own branch `ldg/b<id>/<task>`, passed or
   not. Tasks never see each other's edits.
@@ -176,6 +177,15 @@ Either way there is no home-grown agent loop to maintain.
   `ldg transcripts <id> [--full]` renders one as compact markdown for a model to review. The skill
   `analyze-delegations` turns recurring mistakes into ldg fixes or into rules in `~/.config/ldg/worker-rules.md`,
   which ldg appends to every worker's instructions.
+
+**Verified results.** `local_task verify=[...]` (CLI `--verify`, repeatable): ldg runs the commands itself after the
+worker stops, quotes their output in the result, and on failure starts a fresh worker with the failure (`retries`,
+default 1). `status=success` then means verified; otherwise `verify_failed`.
+
+**Stuck workers are stopped.** If 8 of the last 10 tool calls are near-identical with no file edits (inline-code
+experiments such as `node -e` count as one command), or the same error repeats 4 times in 8 calls with no edit, ldg
+stops the worker: `status=stuck`, with the reason. Replayed over 49 stored runs it fired twice, both real loops (a
+15-minute hilbert run would have stopped at 7 minutes). `LDG_STUCK=off` disables it.
 
 **Before an edit task starts**, ldg checks that the project's dependencies resolve offline in the worker's sandbox
 (Rust: `cargo metadata --offline` for this machine's target). If they don't, it fails within a second with the exact

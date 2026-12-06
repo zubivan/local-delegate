@@ -244,8 +244,7 @@ pub(crate) fn save_state(run: &Path, st: &Value) -> Result<()> {
 }
 
 pub(crate) fn alive(pid: u64) -> bool {
-    pid > 0 && Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status()
-        .map(|s| s.success()).unwrap_or(false)
+    crate::gpu::pid_alive(pid as u32)
 }
 
 pub(crate) fn effective_state(st: &Value) -> String {
@@ -358,15 +357,18 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
         .stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log)
         .process_group(0); // own group: survives the Claude session, killable as a unit
     let child = c.spawn().context("spawning handoff runner")?;
+    let pid = child.id();
+    let mut child = child;
+    std::thread::spawn(move || { let _ = child.wait(); }); // reap it when it ends (the MCP server lives on)
     let mut st = st;
-    st["pid"] = child.id().into();
+    st["pid"] = pid.into();
     st["state"] = "running".into();
     save_state(&run, &st)?;
     Ok(format!(
         "Handoff {id} started in the background (pid {}), {} tasks, model {model}.\n\
 worktree: {}\nbranch:   {branch} (from {})\nplan:     {}\n\
 It keeps running after this session ends. Resume later with `ldg handoff status` (or the handoff_status tool).",
-        child.id(), plan.tasks.len(), wt.display(), &snap[..12.min(snap.len())], run.join("plan.md").display()))
+        pid, plan.tasks.len(), wt.display(), &snap[..12.min(snap.len())], run.join("plan.md").display()))
 }
 
 // ------------------------------------------------------------------ runner
@@ -492,7 +494,7 @@ find the root cause and fix it.")
             let (timeout_s, max_turns) = if attempts == 1 { (1200, 60) } else { (900, 30) };
             let a = json!({"task": prompt, "cwd": wt, "mode": t.mode, "model": model,
                            "timeout_s": timeout_s, "max_turns": max_turns,
-                           "_source": format!("handoff {} {} attempt {attempts}", st["id"].as_str().unwrap_or(""), t.id)});
+                           "gpu_wait_s": 86400, /* unattended: wait out other GPU work */ "_source": format!("handoff {} {} attempt {attempts}", st["id"].as_str().unwrap_or(""), t.id)});
             let o = delegate::task_run(cfg, &a, None)?;
             turns += o.turns;
             secs += o.secs;

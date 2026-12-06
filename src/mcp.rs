@@ -28,7 +28,7 @@ reasoning: verify anything you act on. If other local work holds the GPU, the re
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string", "description": "The instruction. Be specific about output format and length."},
                 "files": {"type": "array", "items": {"type": "string"},
-                          "description": "Paths, globs (src/**/*.rs) or line ranges (path:10-80), relative to cwd."},
+                          "description": "Image files (png, jpg, gif, webp, bmp) are sent as pictures to the vision model. Paths, globs (src/**/*.rs) or line ranges (path:10-80), relative to cwd."},
                 "cwd": {"type": "string", "description": "Base directory for relative paths (absolute)."},
                 "system": {"type": "string", "description": "Override the system prompt."},
                 "model": {"type": "string", "description": "'smart' (default), 'fast', or an Ollama tag."},
@@ -61,7 +61,9 @@ afterwards. Takes from tens of seconds to several minutes. Prefer a clean git tr
                 "max_turns": {"type": "integer", "description": "Default 50 (edit) / 30 (read)."},
                 "timeout_s": {"type": "integer", "description": "Default 900, max 1800."},
                 "system": {"type": "string", "description": "Extra instructions appended to the worker's system prompt."},
-                "gpu_wait_s": {"type": "integer", "description": "Max seconds to wait for the machine-wide GPU queue (default 3600)."}
+                "gpu_wait_s": {"type": "integer", "description": "Max seconds to wait for the machine-wide GPU queue (default 3600)."},
+                "verify": {"type": "array", "items": {"type": "string"}, "description": "Commands ldg runs itself in cwd after the worker stops (not sandboxed). The result says whether they passed and quotes their output; status=success then means verified, verify_failed otherwise. Recommended for every edit task. (Other statuses: max_turns, timeout, stuck = stopped by ldg after near-identical commands or the same error repeating without edits, preflight_failed, gpu_busy.)"},
+                "retries": {"type": "integer", "description": "With verify: fresh attempts after a failed verification, each given the failure output (default 1, max 3)."}
             }, "required": ["task", "cwd"]}
         },
         {

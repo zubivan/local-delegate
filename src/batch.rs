@@ -102,19 +102,26 @@ pub fn start(cfg: &Config, spec: &Value) -> Result<String> {
         .stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log)
         .process_group(0); // survives the Claude session; stoppable as a unit
     let child = c.spawn().context("spawning batch runner")?;
+    let pid = child.id();
+    let mut child = child;
+    std::thread::spawn(move || { let _ = child.wait(); }); // reap it when it ends (the MCP server lives on)
     let mut st = st;
-    st["pid"] = child.id().into();
+    st["pid"] = pid.into();
     st["state"] = "running".into();
     save_state(&dir, &st)?;
+    let slots = crate::gpu::Gate::machine().map(|g| g.slots as u64).unwrap_or(1).max(1);
     Ok(format!(
         "Batch {id} started in the background: {} tasks, model {model}, {concurrency} at a time.\n\
 Each task starts from {} on its own branch ldg/b{id}/<task>.\n\
-Track it with batch_status (ldg batch status {id}); it keeps running after this session ends.{}",
+Track it with batch_status (ldg batch status {id}); it keeps running after this session ends.{}{}",
         norm.len(), &snap[..12.min(snap.len())],
         if strs(&spec["verify"]).is_empty() && norm.iter().any(|t| t["mode"] == "edit") {
             "\nNote: no batch-wide `verify` was given, so each task is checked only by its own commands; a worker that \
 breaks unrelated code would still pass. Review diffs before merging."
-        } else { "" }))
+        } else { "" },
+        if concurrency > slots {
+            format!("\nNote: concurrency {concurrency} is more than the GPU gate's {slots} slot(s) (LDG_GPU_SLOTS): extra workers only wait in the queue.")
+        } else { String::new() }))
 }
 
 fn chrono_id() -> String {
@@ -246,7 +253,7 @@ Its edits are still in place: inspect the files, find the root cause and fix it.
         let mut a = json!({"task": prompt, "cwd": wt, "mode": mode, "model": st["model"],
                            "timeout_s": st["timeout_s"].as_u64().unwrap_or(900) / attempts,
                            "max_turns": st["max_turns"].as_u64().unwrap_or(50) / attempts,
-                           "_source": format!("batch {bid} {tid} attempt {attempts}")});
+                           "gpu_wait_s": 86400, /* unattended: wait out other GPU work */ "_source": format!("batch {bid} {tid} attempt {attempts}")});
         if let Some(h) = st["harness"].as_str() {
             a["harness"] = h.into();
         }
@@ -355,6 +362,30 @@ pub fn find(cwd: &Path, id: Option<&str>) -> Result<PathBuf> {
 }
 
 use progress::fmt_secs;
+/// Look up a batch task's GPU queue entry by matching label prefix.
+/// Returns (position (1-based), since-unix-secs) if found.
+fn find_wait(queue: &[crate::gpu::Holder], bid: &str, tid: &str) -> Option<(usize, u64)> {
+    let prefix = format!("batch {bid} {tid} ");
+    for (i, h) in queue.iter().enumerate() {
+        if h.label.starts_with(&prefix) {
+            return Some((i + 1, h.since));
+        }
+    }
+    None
+}
+
+/// Check the GPU gate queue for a batch task and return a wait-line, or None if not waiting.
+fn gpu_wait_line(bid: &str, tid: &str) -> Option<String> {
+    let gate = crate::gpu::Gate::machine().ok()?;
+    let snap = gate.snapshot();
+    let (pos, since) = find_wait(&snap.queue, bid, tid)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let wait_secs = now.saturating_sub(since);
+    Some(format!("waiting for the GPU {}: {} in line", fmt_secs(wait_secs), pos))
+}
 
 /// Compact status; with `task`, that task's details.
 pub fn status(cwd: &Path, id: Option<&str>, task: Option<&str>) -> Result<String> {
@@ -391,7 +422,8 @@ pub fn status(cwd: &Path, id: Option<&str>, task: Option<&str>) -> Result<String
     let eta = if !finished_secs.is_empty() && state == "running" {
         let avg = finished_secs.iter().sum::<u64>() / finished_secs.len() as u64;
         let n = st["concurrency"].as_u64().unwrap_or(1).max(1);
-        format!(" · about {} left", fmt_secs(avg * (c.queued + c.running) as u64 / n))
+        let slots = crate::gpu::Gate::machine().map(|g| g.slots as u64).unwrap_or(1).max(1);
+        format!(" · about {} left", fmt_secs(avg * (c.queued + c.running) as u64 / n.min(slots)))
     } else { String::new() };
     let mut o = format!("batch {} · {state} · {done}/{} done: {} passed, {} failed{} · {} running, {} queued · {}{eta}\n",
         st["id"].as_str().unwrap_or(""), c.total, c.passed, c.failed,
@@ -401,9 +433,11 @@ pub fn status(cwd: &Path, id: Option<&str>, task: Option<&str>) -> Result<String
         let _ = writeln!(o, "error: {e}");
     }
     for t in tasks.iter().filter(|t| t["status"] == "running") {
-        let live = progress::running_summary_for_source(&format!("batch {} {} ", st["id"].as_str().unwrap_or(""),
-                                                                 t["id"].as_str().unwrap_or("")));
-        let _ = writeln!(o, "running {}: {}", t["id"].as_str().unwrap_or("?"), live.unwrap_or_else(|| "starting".into()));
+        let bid = st["id"].as_str().unwrap_or("");
+        let tid = t["id"].as_str().unwrap_or("");
+        let live = progress::running_summary_for_source(&format!("batch {} {} ", bid, tid));
+        let detail = live.or_else(|| gpu_wait_line(bid, tid));
+        let _ = writeln!(o, "running {}: {}", tid, detail.unwrap_or_else(|| "starting".into()));
     }
     let list = |status: &str| -> String {
         tasks.iter().filter(|t| t["status"] == status).map(|t| t["id"].as_str().unwrap_or("?").to_string())
@@ -519,6 +553,7 @@ pub fn pending(cwd: &Path) -> Vec<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::Holder;
 
     #[test]
     fn protect_globs_catch_changed_and_new_files() {
@@ -540,5 +575,24 @@ mod tests {
         assert_eq!(c, vec!["flag.txt".to_string(), "tests/test_a.py".to_string()]);
         assert_eq!(protected_changes(&d, &["test_*.py".into()]), vec!["tests/test_a.py".to_string()]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn find_wait_matches_gpu_queue_labels() {
+        // Build a hand-crafted queue with two holders: one matching our batch/task, one for another task
+        let queue = vec![
+            Holder { pid: 100, label: "batch abc123 T2 some worker text".into(), since: 1000 },
+            Holder { pid: 200, label: "batch xyz789 T5 other worker text".into(), since: 2000 },
+        ];
+        // The first holder matches "batch abc123 T2 "
+        assert_eq!(find_wait(&queue, "abc123", "T2"), Some((1, 1000)));
+        // The second holder matches "batch xyz789 T5 "
+        assert_eq!(find_wait(&queue, "xyz789", "T5"), Some((2, 2000)));
+        // Non-existent task
+        assert_eq!(find_wait(&queue, "abc123", "T99"), None);
+        // Wrong batch id
+        assert_eq!(find_wait(&queue, "nope", "T2"), None);
+        // T2 should NOT match T5's holder (prefix is "batch xyz789 T5 ", not "batch abc123 T2 ")
+        assert_eq!(find_wait(&queue, "abc123", "T5"), None);
     }
 }

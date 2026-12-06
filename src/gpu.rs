@@ -116,10 +116,18 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Whether `pid` is a running process. A zombie (exited, not yet reaped by its parent) is dead: `kill -0` alone
+/// says alive, and a dead waiter at the head of the queue would block the gate for everyone (seen 2026-12-06).
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    pid > 0 && std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().ok()
+        .is_some_and(|o| { let st = String::from_utf8_lossy(&o.stdout); !st.trim().is_empty() && !st.trim().starts_with('Z') })
+}
+
 fn alive(pid: u32) -> bool {
-    pid == std::process::id()
-        || (pid > 0 && std::process::Command::new("kill").args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()))
+    pid_alive(pid)
 }
 
 fn read_holder(p: &Path) -> Option<Holder> {

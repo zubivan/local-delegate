@@ -35,7 +35,25 @@ with its read tool and sees the picture. Use it for output that is visual: plots
   and re-render".
 * Vision is coarse: wrong shapes, empty or clipped output, broken layout, wrong colours. It doesn't judge taste or fine
   detail, so do the final visual review yourself.
+* `local_ask` takes images too: put png/jpg paths in `files` ("does this plot show X?", "what is wrong with this
+  layout?"). It is the cheapest visual check, one request with no agent loop.
 * A text view (an ASCII preview, a few measured numbers) still helps: it gives the worker something exact to check.
+
+## Is it worth delegating? (measured)
+
+In a long session most of your cost is re-reading your own context: at ~250k tokens of context, 70–80% of the
+cost of a turn is the re-read, and every tool call costs about 25k input-equivalent before it does anything.
+Delegation pays only when it **saves you turns**, not when it saves you writing.
+* **Small edits (under ~5 turns inline): do them yourself.** Delegating costs about as many turns (launch, wait,
+  review, re-test) plus the risk of a failure to investigate.
+* **Delegate big, checkable work:** multi-file features, many similar files, bulk reading. Use one `batch_start`
+  for many tasks, poll rarely, and review in batches (e.g. one contact sheet for 8 results).
+* **Coordinate big delegations from a small context.** With the specs on disk, a fresh session does the same
+  orchestration for a fraction of the cost of a 250k-token one.
+* **Spend your tokens up front on what raises the first-pass rate:** a checker the worker can run, tested helper
+  functions instead of "implement X", the exact algorithm for anything textbook-precise, and a pilot of 1–2 tasks
+  before the rest. Every failure that comes back costs several turns at full context price.
+* Local tokens cost GPU time, never your usage limits. Large "tok in" numbers are mostly cached context.
 
 ## How to write the delegation
 

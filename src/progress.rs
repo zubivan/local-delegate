@@ -39,11 +39,44 @@ struct State {
     msg_ids: BTreeSet<String>,
     errors: u64,
     version: u64,
+    /// last tool calls: (signature, was a file edit), for stuck detection
+    recent: std::collections::VecDeque<(String, bool)>,
+    /// tool errors: (step number, first error line)
+    recent_errors: Vec<(u64, String)>,
+    last_edit_step: u64,
+    stuck: Option<String>,
+}
+
+const STUCK_WINDOW: usize = 10;
+const STUCK_SAME_CALLS: usize = 8;
+const STUCK_ERR_WINDOW: u64 = 8;
+const STUCK_SAME_ERRORS: usize = 4;
+
+/// A command's identity for "the same thing again": the first 24 characters after any `cd X && `, whitespace
+/// collapsed; inline-code runs (`node -e`, `python3 -c`) are one command whatever their code.
+fn signature(name: &str, args: &Value) -> String {
+    match name {
+        "bash" | "Bash" => {
+            let c = args["command"].as_str().unwrap_or("");
+            let c = match c.find(" && ") { Some(i) if c.starts_with("cd ") => &c[i + 4..], _ => c };
+            let words: Vec<&str> = c.split_whitespace().collect();
+            // inline-code experiments (`node -e "..."`, `python3 -c "..."`) count as one command whatever the code
+            if let [prog, flag, ..] = words[..] {
+                if matches!(prog, "node" | "python" | "python3" | "ruby" | "perl" | "deno" | "bun")
+                    && matches!(flag, "-e" | "-c" | "--eval" | "-p") {
+                    return format!("bash {prog} {flag}");
+                }
+            }
+            format!("bash {}", words.join(" ").chars().take(24).collect::<String>())
+        }
+        _ => format!("{name} {}", args["path"].as_str().or(args["file_path"].as_str()).unwrap_or("")),
+    }
 }
 
 pub struct Tracker {
     pub log_path: PathBuf,
     status_path: PathBuf,
+    stuck_logged: std::sync::atomic::AtomicBool,
     harness: String,
     cwd: PathBuf,
     t0: Instant,
@@ -84,6 +117,7 @@ impl Tracker {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).ok();
         let t = Tracker {
             status_path: dir.join(format!("{id}.json")),
+            stuck_logged: Default::default(),
             log_path,
             harness: harness.into(),
             cwd: cwd.into(),
@@ -115,6 +149,7 @@ impl Tracker {
     fn write_status(&self, state: &str, extra: Option<Value>) {
         let mut v = self.meta.clone();
         v["state"] = state.into();
+        v["status"] = "running".into(); // always present; `finish` overwrites it with the outcome
         v["updated"] = now_unix().into();
         v["summary"] = self.summary().into();
         v["log"] = self.log_path.to_string_lossy().into();
@@ -205,12 +240,27 @@ impl Tracker {
             let mut s = self.st.lock().unwrap();
             s.steps += 1;
             s.action = desc.clone();
+            let is_edit = edited.is_some();
             if let Some(p) = edited {
                 s.edited.insert(p);
+                s.last_edit_step = s.steps;
             }
             s.version += 1;
+            s.recent.push_back((signature(name, args), is_edit));
+            if s.recent.len() > STUCK_WINDOW {
+                s.recent.pop_front();
+            }
+            if s.stuck.is_none() && s.recent.len() == STUCK_WINDOW && !s.recent.iter().any(|r| r.1) {
+                let sig = &s.recent.back().unwrap().0;
+                let n = s.recent.iter().filter(|r| &r.0 == sig).count();
+                if n >= STUCK_SAME_CALLS {
+                    s.stuck = Some(format!("{n} of the last {STUCK_WINDOW} tool calls were near-identical (`{}…`) \
+with no file edits", sig.trim_start_matches("bash ")));
+                }
+            }
         }
         self.write_log(&format!("  {desc}"));
+        self.log_stuck();
     }
 
     /// Log a failed tool call with the first meaningful line of its output (e.g. "error: unable to update
@@ -232,9 +282,38 @@ impl Tracker {
             .unwrap_or("");
         let line: String = line.chars().take(160).collect();
         self.write_log(&format!("    ✗ {line}"));
-        let mut s = self.st.lock().unwrap();
-        s.errors += 1;
-        s.version += 1;
+        {
+            let mut s = self.st.lock().unwrap();
+            s.errors += 1;
+            s.version += 1;
+            let step = s.steps;
+            s.recent_errors.push((step, line.clone()));
+            // the same error again and again, with no file edited since it first appeared: no progress possible
+            let since = step.saturating_sub(STUCK_ERR_WINDOW);
+            let same: Vec<u64> = s.recent_errors.iter().filter(|(st, l)| *st > since && *l == line).map(|e| e.0).collect();
+            if s.stuck.is_none() && same.len() >= STUCK_SAME_ERRORS && s.last_edit_step < same[0] {
+                s.stuck = Some(format!("the same error {} times in the last {STUCK_ERR_WINDOW} tool calls with no file \
+edits: {line}", same.len()));
+            }
+        }
+        self.log_stuck();
+    }
+
+    fn log_stuck(&self) {
+        let r = self.st.lock().unwrap().stuck.clone();
+        if let Some(r) = r {
+            if !self.stuck_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                self.write_log(&format!("stuck: {r}; stopping the worker"));
+            }
+        }
+    }
+
+    /// Why the worker looks stuck, once it does (LDG_STUCK=off disables the check).
+    pub fn stuck(&self) -> Option<String> {
+        if std::env::var("LDG_STUCK").is_ok_and(|v| v.trim() == "off") {
+            return None;
+        }
+        self.st.lock().unwrap().stuck.clone()
     }
 
     fn turn(&self) {
@@ -409,8 +488,22 @@ fn prune(dir: &Path, keep: usize) {
 }
 
 fn alive(pid: u64) -> bool {
-    std::process::Command::new("kill").args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+    crate::gpu::pid_alive(pid as u32)
+}
+
+/// A task whose process died (killed, crashed) can't finish its status file: record that, so scripts reading
+/// tasks/*.json see `state: done, status: interrupted` instead of a task that runs forever.
+fn mark_interrupted(v: &Value) {
+    let Some(id) = v["id"].as_str() else { return };
+    let mut v = v.clone();
+    v["state"] = "done".into();
+    v["status"] = "interrupted".into();
+    v["summary"] = format!("{} · process ended without finishing", v["summary"].as_str().unwrap_or("")).into();
+    let p = tasks_dir().join(format!("{id}.json"));
+    let tmp = p.with_extension("json.tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(tmp, p);
+    }
 }
 
 /// Running tasks, plus those that finished in the last `recent_secs`. Each line: state, age, summary, log.
@@ -426,6 +519,7 @@ pub fn list(recent_secs: u64) -> Vec<String> {
         let mut state = v["state"].as_str().unwrap_or("?").to_string();
         if state == "running" && !alive(v["pid"].as_u64().unwrap_or(0)) {
             state = "interrupted".into();
+            mark_interrupted(v);
         }
         let updated = v["updated"].as_u64().unwrap_or(0);
         if state != "running" && now.saturating_sub(updated) > recent_secs {
@@ -462,7 +556,35 @@ mod tests {
         let s = t.summary();
         assert!(s.contains("turn 1") && s.contains("edit src/parser.rs") && s.contains("edited parser.rs")
                 && s.contains("2k tok in (+500 cached) / 300 out"), "{s}");
+        assert!(t.stuck().is_none());
         t.finish("success", 0, 0, 0, "r", "");
+
+        // ten near-identical experiments with no edit: stuck; an edit in the window: not stuck
+        let k = Tracker::new("pi", "m", Path::new("/w"), "x", json!({}));
+        for i in 0..9 {
+            k.on_line(&json!({"type":"tool_execution_start","toolName":"bash","args":{"command":format!("node -e \"const g = require('./lib.js'); try({i})\"")}}).to_string());
+        }
+        k.on_line(r#"{"type":"tool_execution_start","toolName":"edit","args":{"path":"/w/a.js"}}"#);
+        assert!(k.stuck().is_none(), "an edit in the window means progress");
+        for i in 0..10 {
+            k.on_line(&json!({"type":"tool_execution_start","toolName":"bash","args":{"command":format!("cd /w && node -e \"const g = require('./lib.js'); v{i}\"")}}).to_string());
+        }
+        assert!(k.stuck().is_some_and(|r| r.contains("near-identical")), "{:?}", k.stuck());
+        k.finish("stuck", 0, 0, 0, "r", "");
+
+        // the same environment error four times without edits: stuck
+        let e = Tracker::new("pi", "m", Path::new("/w"), "x", json!({}));
+        for c in ["cargo build", "cargo build --offline", "cargo fetch", "cargo build -q"] {
+            e.on_line(&json!({"type":"tool_execution_start","toolName":"bash","args":{"command":c}}).to_string());
+            e.on_line(r#"{"type":"tool_execution_end","isError":true,"result":{"content":[{"type":"text","text":"error: failed to get `ureq` as a dependency"}]}}"#);
+        }
+        assert!(e.stuck().is_some_and(|r| r.contains("same error 4 times")), "{:?}", e.stuck());
+        e.finish("stuck", 0, 0, 0, "r", "");
+        for t in [&k, &e] {
+            let _ = std::fs::remove_file(&t.log_path);
+            let _ = std::fs::remove_file(&t.status_path);
+            let _ = std::fs::remove_file(&t.transcript_path);
+        }
 
         let c = Tracker::new("claude", "m", Path::new("/w"), "x", json!({}));
         for l in [r#"{"type":"assistant","message":{"id":"a","content":[{"type":"thinking"}]}}"#,
@@ -633,4 +755,40 @@ pub fn running_summary_for_source(prefix: &str) -> Option<String> {
         .filter(|v| v["state"] == "running" && v["source"].as_str().is_some_and(|s| s.starts_with(prefix)))
         .max_by_key(|v| v["started"].as_u64().unwrap_or(0))
         .map(|v| format!("{} (log: {})", v["summary"].as_str().unwrap_or(""), v["log"].as_str().unwrap_or("")))
+}
+
+#[cfg(test)]
+mod replay {
+    use super::*;
+
+    /// `cargo test --release replay -- --ignored --nocapture`: which stored runs stuck detection would stop, and when.
+    #[test]
+    #[ignore]
+    fn replay_transcripts_through_stuck_detection() {
+        let mut files: Vec<_> = std::fs::read_dir(transcripts_dir()).unwrap().flatten().map(|e| e.path()).collect();
+        files.sort();
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap_or_default();
+            let mut lines = text.lines();
+            let Some(head) = lines.next().and_then(|l| serde_json::from_str::<Value>(l).ok()) else { continue };
+            let t = Tracker::new(head["harness"].as_str().unwrap_or("pi"), "replay", Path::new("/replay"), "replay", json!({}));
+            let mut at = None;
+            for l in lines {
+                t.on_line(l);
+                if at.is_none() && t.stuck().is_some() {
+                    at = Some((t.st.lock().unwrap().turns, serde_json::from_str::<Value>(l).ok().and_then(|v| v["t"].as_f64())));
+                }
+            }
+            let end = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["type"] == "ldg_end");
+            if let Some((turn, secs)) = at {
+                println!("STUCK {} [{}] at turn {turn} ({:?}s of {:?}s, final status {}): {}",
+                         f.file_stem().unwrap().to_string_lossy(), head["source"].as_str().unwrap_or("-"),
+                         secs.map(|s| s as u64), end.as_ref().and_then(|e| e["secs"].as_f64()).map(|s| s as u64),
+                         end.as_ref().and_then(|e| e["status"].as_str()).unwrap_or("?"), t.stuck().unwrap());
+            }
+            let _ = std::fs::remove_file(&t.log_path);
+            let _ = std::fs::remove_file(&t.status_path);
+            let _ = std::fs::remove_file(&t.transcript_path);
+        }
+    }
 }

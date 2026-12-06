@@ -104,7 +104,37 @@ pub fn ask(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
         Some(c) => PathBuf::from(c),
         None => std::env::current_dir()?,
     };
-    let (blob, notes) = read_files(&strs(&a["files"]), &base, MAX_FILE_CHARS);
+    // image files go to the (vision) model as pictures; everything else is inlined as text
+    let vision = crate::harness::model_has_vision(cfg, &model);
+    let (imgs, texts): (Vec<String>, Vec<String>) = strs(&a["files"]).into_iter()
+        .partition(|f| crate::files::is_image(f) || (vision && f.to_ascii_lowercase().ends_with(".svg")));
+    let (blob, mut notes) = read_files(&texts, &base, MAX_FILE_CHARS);
+    let mut images = vec![];
+    for f in &imgs {
+        let p = if Path::new(f).is_absolute() { PathBuf::from(f) } else { base.join(f) };
+        let rendered = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+        let p = if rendered {
+            let png = std::env::temp_dir().join(format!("ldg-ask-{}-{}.png", std::process::id(), images.len()));
+            if let Err(e) = crate::files::render_svg(&p, &png, 1600) {
+                notes.push(format!("{e:#}"));
+                continue;
+            }
+            png
+        } else {
+            p
+        };
+        let data = std::fs::read(&p);
+        if rendered {
+            let _ = std::fs::remove_file(&p);
+        }
+        match data {
+            Ok(b) => images.push(crate::files::base64(&b)),
+            Err(e) => notes.push(format!("unreadable {}: {e}", p.display())),
+        }
+    }
+    if !images.is_empty() && !vision {
+        bail!("{model} cannot see images (no vision capability); pass only text files");
+    }
     let user = if blob.is_empty() { prompt.to_string() } else { format!("{blob}\n\n{prompt}") };
     let mut body = json!({
         "model": model,
@@ -113,7 +143,7 @@ pub fn ask(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
         "keep_alive": "30m",
         "messages": [
             {"role": "system", "content": a["system"].as_str().unwrap_or(ASK_SYSTEM)},
-            {"role": "user", "content": user},
+            {"role": "user", "content": user, "images": images},
         ],
         "options": {
             "num_predict": a["max_tokens"].as_u64().unwrap_or(4096),
@@ -192,8 +222,50 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
+/// `local_task` / `ldg task`. With `verify` commands, ldg runs them itself after the worker stops, and on failure
+/// starts a fresh worker (up to `retries`, default 1) with the failure quoted: `success` then means verified.
 pub fn task(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
-    Ok(task_run(cfg, a, progress)?.render())
+    let checks = strs(&a["verify"]);
+    if checks.is_empty() {
+        return Ok(task_run(cfg, a, progress)?.render());
+    }
+    let cwd = PathBuf::from(a["cwd"].as_str().context("`cwd` is required")?);
+    let retries = a["retries"].as_u64().unwrap_or(1).min(3);
+    let base = format!("{}\n\nACCEPTANCE: these commands must pass when you are done (run them):\n{}",
+                       a["task"].as_str().context("`task` is required")?.trim(),
+                       checks.iter().map(|c| format!("  {c}")).collect::<Vec<_>>().join("\n"));
+    let mut a = a.clone();
+    a["task"] = base.clone().into();
+    let (mut turns, mut secs, mut tin, mut tout) = (0, 0.0, 0, 0);
+    for attempt in 1..=retries + 1 {
+        if attempt > 1 {
+            a["_source"] = format!("{} retry {}", a["_source"].as_str().unwrap_or("cli"), attempt - 1).into();
+        }
+        let mut o = task_run(cfg, &a, progress)?;
+        (turns, secs, tin, tout) = (turns + o.turns, secs + o.secs, tin + o.in_tokens, tout + o.out_tokens);
+        if o.status == "preflight_failed" || o.status == "gpu_busy" {
+            return Ok(o.render()); // no worker ran: nothing to verify
+        }
+        if let Some(p) = progress {
+            p(format!("local_task attempt {attempt} finished ({}); running verification", o.status));
+        }
+        let (ok, out) = crate::handoff::verify(&cwd, &checks);
+        crate::progress::annotate(&o.transcript, json!({"type": "ldg_grade", "source": "local_task verify",
+                                                        "passed": ok, "output": out.chars().take(4000).collect::<String>()}));
+        if ok || attempt > retries {
+            (o.turns, o.secs, o.in_tokens, o.out_tokens) = (turns, secs, tin, tout);
+            o.status = if ok { "success".into() } else { "verify_failed".into() };
+            o.result = format!("{}\n\n[verification by ldg: {} after {attempt} attempt{}]\n{}", o.result.trim(),
+                               if ok { "passed" } else { "FAILED" }, if attempt == 1 { "" } else { "s" }, out.trim());
+            return Ok(o.render());
+        }
+        if let Some(p) = progress {
+            p(format!("local_task verification failed: retrying with a fresh worker (attempt {})", attempt + 1));
+        }
+        a["task"] = format!("{base}\n\nA PREVIOUS ATTEMPT DID NOT PASS. Its report:\n{}\n\nVerification output:\n{}\n\n\
+Its edits are still in place: inspect the files, find the root cause and fix it.", o.result.trim(), out.trim()).into();
+    }
+    unreachable!()
 }
 
 pub fn task_run(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutcome> {
@@ -266,7 +338,7 @@ pub fn task_run(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutco
 message, so make it a complete, self-contained report: what you found or changed (file paths, line \
 numbers), how you verified it, and anything you could not do. Stay strictly within the task; do not \
 ask questions, make reasonable assumptions and state them. This machine runs macOS: command-line tools are \
-the BSD versions (no GNU-only flags such as `cat -A`, `sed -i` needs `''`, `grep -P` is missing). {}{}",
+the BSD versions (no GNU-only flags such as `cat -A`, `sed -i` needs `''`, `grep -P` is missing). {}{}{}",
         if edit {
             "You may edit files under the working directory. Verify your changes (run the tests / build) \
 before finishing. Shell commands run in a sandbox: writes outside the working directory and network \
@@ -281,6 +353,11 @@ actually showed (quote their output), not what you intended to build. "
         } else {
             "You are read-only: never attempt to modify anything. "
         },
+        if crate::harness::model_has_vision(cfg, &model) {
+            "You can see images: open png, jpg, gif or webp files with the read tool to look at them. To look at an \
+SVG, render it first with `ldg render <file.svg> $TMPDIR/<name>.png` (white background), then read the PNG. \
+Judge visual output by looking at it, not only from the code. "
+        } else { "" },
         a["system"].as_str().unwrap_or("")
     );
     // Rules learned from reviewing earlier runs' transcripts (skill analyze-delegations).
@@ -410,6 +487,7 @@ not build or test this project. No worker was started.\n\n$ {} (in {}, worker sa
     if o.timed_out {
         o.status = "timeout".into();
     }
+    mark_stuck(&mut o, &tracker);
     let after = git(&cwd, &["status", "--porcelain"]);
     if after.is_some() && after != before {
         let stat = git(&cwd, &["diff", "--stat"]).unwrap_or_default();
@@ -421,6 +499,20 @@ not build or test this project. No worker was started.\n\n$ {} (in {}, worker sa
     cfg.log(json!({"tool": "local_task", "model": o.model, "mode": o.mode, "turns": o.turns,
                    "secs": o.secs, "status": o.status, "denials": o.denials.len(), "task_log": o.log}));
     Ok(o)
+}
+
+/// A worker stopped by stuck detection: say so, with the reason, instead of a generic error or missing report.
+fn mark_stuck(o: &mut TaskOutcome, tracker: &crate::progress::Tracker) {
+    if let Some(r) = tracker.stuck() {
+        o.status = "stuck".into();
+        let partial = if o.result.trim().is_empty() || o.result.starts_with("local_task produced no JSON") {
+            String::new()
+        } else {
+            format!("\n\n{}", o.result.trim())
+        };
+        o.result = format!("[stopped by ldg: the worker looked stuck: {r}. Its edits so far are on disk and unverified. \
+Re-delegate with the missing information (e.g. the exact algorithm or command), or do it yourself.]{partial}");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -454,6 +546,7 @@ fn other_harness(cfg: &Config, harness: &str, guards: bool, think_off: bool, mod
         o.result = format!("[stopped at the turn limit ({max_turns}) before finishing; the work below is unverified]\n\n{}",
                            o.result);
     }
+    mark_stuck(&mut o, &tracker);
     if o.result.trim().is_empty() {
         o.result = format!("{harness} produced no final message{}.\nstdout tail: {}\nstderr tail: {}",
             if timed_out { format!(" (timed out after {timeout}s; partial edits may be on disk)") } else { String::new() },
@@ -522,7 +615,8 @@ fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::prog
                 success = st.success();
                 break;
             }
-            if t0.elapsed() > timeout {
+            let stuck = tracker.is_some_and(|t| t.stuck().is_some());
+            if t0.elapsed() > timeout || stuck {
                 let pg = format!("-{}", child.id());
                 let _ = Command::new("kill").args(["-TERM", "--", &pg]).status();
                 std::thread::sleep(Duration::from_secs(2));
@@ -530,7 +624,7 @@ fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::prog
                 let _ = Command::new("kill").args(["-KILL", "--", &pg]).stderr(std::process::Stdio::null()).status();
                 let _ = child.kill();
                 let _ = child.wait();
-                timed_out = true;
+                timed_out = !stuck;
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));

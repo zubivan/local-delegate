@@ -167,3 +167,19 @@ fn enter_reports_the_holder_on_timeout_and_never_blocks_on_a_broken_gate() {
     let guard = enter(broken, "x", Kind::Shared, LONG, &mut none, &mut |m| warned.push(m));
     assert!(guard.is_ok() && warned.len() == 1 && warned[0].contains("disk full"), "{warned:?}");
 }
+
+#[test]
+fn a_zombie_waiter_does_not_block_the_queue() {
+    let g = gate("zombie", 1);
+    let child = std::process::Command::new("true").spawn().unwrap(); // exits at once; not reaped: a zombie
+    let z = child.id();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!pid_alive(z), "a zombie must count as dead");
+    std::fs::create_dir_all(g.dir.join("queue")).unwrap();
+    std::fs::write(g.dir.join("queue").join(format!("{:013}-{z}-000000.json", 1u64)),
+                   format!(r#"{{"pid":{z},"label":"zombie","since":1}}"#)).unwrap();
+    let t0 = Instant::now();
+    let _a = g.acquire("A", Kind::Shared, Duration::from_millis(500), &mut none).expect("not blocked by the zombie");
+    assert!(t0.elapsed() < Duration::from_millis(300));
+    drop(child);
+}

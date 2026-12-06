@@ -70,6 +70,15 @@ enum Cmd {
         /// guards. Default LOCAL_DELEGATE_HARNESS, else pi+think-off (claude if pi isn't set up)
         #[arg(long)]
         harness: Option<String>,
+        /// Command that must pass afterwards; ldg runs it itself (repeatable). The result says whether it passed.
+        #[arg(long)]
+        verify: Vec<String>,
+        /// With --verify: fresh attempts after a failed verification, given the failure output (default 1)
+        #[arg(long)]
+        retries: Option<u64>,
+        /// Max seconds to wait in the machine-wide GPU queue
+        #[arg(long)]
+        gpu_wait: Option<u64>,
     },
     /// Run a command under the Seatbelt profile used for non-Claude harnesses: writes only to --cwd
     /// (and ldg's private dir), network only to localhost, credential stores unreadable.
@@ -173,6 +182,14 @@ enum Cmd {
     },
     /// Show the machine-wide GPU gate: who holds it and who is waiting.
     Gpu,
+    /// Render an SVG to PNG on a white background, for vision models (macOS sips; works in the worker sandbox).
+    Render {
+        svg: PathBuf,
+        png: PathBuf,
+        /// Longest side in pixels
+        #[arg(long, default_value_t = 1600)]
+        max_px: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -280,11 +297,12 @@ fn main() -> Result<()> {
                            "cwd": std::env::current_dir()?.to_string_lossy()});
             Ok(println!("{}", delegate::ask(&cfg, &a, None)?))
         }
-        Cmd::Task { task, cwd, edit, allow, model, no_sandbox, max_turns, timeout, harness } => {
+        Cmd::Task { task, cwd, edit, allow, model, no_sandbox, max_turns, timeout, harness, verify, retries, gpu_wait } => {
             let a = json!({"task": task, "cwd": cwd.canonicalize()?.to_string_lossy(),
                            "mode": if edit { "edit" } else { "read" }, "allow_commands": allow,
                            "model": model, "max_turns": max_turns, "timeout_s": timeout,
-                           "sandbox": !no_sandbox, "harness": harness});
+                           "sandbox": !no_sandbox, "harness": harness, "verify": verify, "retries": retries,
+                           "gpu_wait_s": gpu_wait});
             Ok(println!("{}", delegate::task(&cfg, &a, None)?))
         }
         Cmd::Claude { model, proxy, think_off, args } => {
@@ -373,6 +391,10 @@ fn main() -> Result<()> {
                 PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/settings.json")
             });
             Ok(println!("{}", hooks::uninstall(&settings)?))
+        }
+        Cmd::Render { svg, png, max_px } => {
+            files::render_svg(&svg, &png, max_px)?;
+            Ok(println!("{}", png.display()))
         }
         Cmd::Gpu => {
             let gate = gpu::Gate::machine()?;
