@@ -2,7 +2,6 @@
 use crate::{config::Config, files::read_files, gpu, ollama::Ollama};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,17 +105,19 @@ pub fn ask(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
     };
     // Images go to the (vision) model as pictures; everything else is inlined as text.
     // ldg converts nothing: SVG/PDF reach the model as text, and the note below says so.
+    // Specs are expanded first (globs, `~/`, ranges), then split by what they matched: a glob
+    // such as `*.png` or `*` must reach the model as pictures, not as a literal filename.
     let vision = crate::harness::model_has_vision(cfg, &model);
-    let (imgs, texts): (Vec<String>, Vec<String>) = strs(&a["files"]).into_iter().partition(|f| crate::files::is_image(f));
-    let (blob, mut notes) = read_files(&texts, &base, MAX_FILE_CHARS);
+    let (imgs, texts, mut notes) = crate::files::expand_images_and_texts(&strs(&a["files"]), &base);
+    let (blob, mut text_notes) = read_files(&texts, &base, MAX_FILE_CHARS);
+    notes.append(&mut text_notes);
     for f in texts.iter().filter(|f| crate::files::is_visual_non_image(f)) {
         notes.push(format!("{f} was sent as text: the model sees only {}; convert it to one of those with your own \
 tools to show the picture", crate::files::IMAGE_EXTS.join("/")));
     }
     let mut images = vec![];
-    for f in &imgs {
-        let p = if Path::new(f).is_absolute() { PathBuf::from(f) } else { base.join(f) };
-        match std::fs::read(&p) {
+    for p in &imgs {
+        match std::fs::read(p) {
             Ok(b) => images.push(crate::files::base64(&b)),
             Err(e) => notes.push(format!("unreadable {}: {e}", p.display())),
         }
@@ -287,6 +288,9 @@ or use checks this machine can run.", missing.join(", "));
     let mut a = a.clone();
     a["task"] = base.clone().into();
     a["checkpoint"] = (a["mode"].as_str() != Some("read")).into();
+    // Baseline for the NO_CHANGES guard below (edit tasks only, like batch/handoff): the git
+    // tree before the first attempt. None outside a git worktree, where no-change cannot be told.
+    let baseline = if a["mode"].as_str() == Some("edit") { crate::checkpoint::capture(&cwd, None) } else { None };
     let (mut turns, mut secs, mut tin, mut tout) = (0, 0.0, 0, 0);
     for attempt in 1..=retries + 1 {
         if attempt > 1 {
@@ -317,6 +321,20 @@ or use checks this machine can run.", missing.join(", "));
                 (ok, out) = (true, format!("{vout}\n[files restored to the worker's state at turn {turn}: its later edits \
 failed verification; they are kept at refs/ldg/discarded/{name}]"));
             }
+        }
+        // An edit task that changed nothing has not done the work, however well the checks pass
+        // (they may already have passed before the worker ran): fail it instead of reporting
+        // success, like batch and handoff do (NO_CHANGES). Not retried: a worker that did
+        // nothing once will do nothing again with the same task.
+        if ok && let Some(base) = &baseline
+            && crate::checkpoint::capture(&cwd, None).as_ref() == Some(base)
+        {
+            (o.turns, o.secs, o.in_tokens, o.out_tokens) = (turns, secs, tin, tout);
+            o.status = "verify_failed".into();
+            o.result = format!("{}\n\n[verification by ldg: FAILED after {attempt} attempt{}]\n{}",
+                               o.result.trim(), if attempt == 1 { "" } else { "s" },
+                               crate::handoff::NO_CHANGES);
+            return Ok(o.render());
         }
         // max_turns, timeout or stuck fail the same way again, so they are not retried
         let worker_status = o.status.clone();
@@ -414,10 +432,17 @@ fn run_worker(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutcome
     }
     let edit = a["mode"].as_str() == Some("edit");
     let max_turns = a["max_turns"].as_u64().unwrap_or(if edit { 50 } else { 30 });
-    // Edit mode: any shell command, but inside Claude Code's OS sandbox (Seatbelt on macOS):
-    // writes confined to cwd (+ temp), no network. The allowlist still applies when sandbox=false.
-    let sandbox = edit && a["sandbox"].as_bool().unwrap_or(true);
+    // Both modes run sandboxed: read mode used to spawn Claude directly, with no sandbox at all,
+    // so a prompt-injected worker could read any file (including credential stores) and exfiltrate
+    // it in its report. The sandbox is Claude Code's own (`--settings`, below) in both modes;
+    // `sandbox: false` opts out explicitly (Claude harness only: other harnesses always sandbox).
+    let sandbox = a["sandbox"].as_bool().unwrap_or(true);
     let timeout = a["timeout_s"].as_u64().unwrap_or(900).min(MAX_TASK_SECS);
+    // Fail closed when the sandbox is on: the probe must run on the Claude path too, including
+    // when no toolchain is detected (preflight only runs for toolchains, so it cannot be the probe).
+    if sandbox {
+        crate::harness::check_sandbox()?;
+    }
 
     let mut allowed: Vec<String> = READ_TOOLS.iter().map(|s| s.to_string()).collect();
     let mut disallowed: Vec<String> = NEVER_TOOLS.iter().map(|s| s.to_string()).collect();
@@ -426,9 +451,10 @@ fn run_worker(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutcome
         allowed.push(format!("Bash({c})"));
         allowed.push(format!("Bash({c} *)"));
     }
-    if sandbox {
+    if sandbox && edit {
         // The OS sandbox is the boundary: Claude Code's own checks would deny (headless) harmless shapes
         // such as `RUSTFLAGS=.. cargo build` or redirects to absolute paths, and workers burned turns on them.
+        // Read mode keeps only the allowlist prefixes: a generic Bash would defeat allow_commands there.
         allowed.push("Bash".into());
     }
     if edit {
@@ -557,7 +583,13 @@ not build or test this project. No worker was started.\n\n$ {} (in {}, worker sa
 
     let mut o = TaskOutcome {
         model: model.clone(),
-        mode: if sandbox { "edit+sandbox" } else if edit { "edit" } else { "read" }.into(),
+        mode: if sandbox {
+            format!("{}+sandbox", if edit { "edit" } else { "read" })
+        } else if edit {
+            "edit".into()
+        } else {
+            "read".into()
+        },
         secs,
         timed_out,
         ..Default::default()
@@ -686,6 +718,95 @@ fn tail(s: &str, n: usize) -> &str {
     &s[i..]
 }
 
+/// TERM then KILL a process group, with `grace` between them. The group is the child's
+/// (run_capture puts it in its own group), so this also kills descendants it spawned.
+pub(crate) fn kill_process_group(pid: u32, grace: Duration) {
+    let pg = format!("-{}", pid);
+    let _ = Command::new("kill").args(["-TERM", "--", &pg]).status();
+    std::thread::sleep(grace);
+    // silence stderr: after TERM only the unreaped leader remains and macOS replies EPERM
+    let _ = Command::new("kill").args(["-KILL", "--", &pg]).stderr(std::process::Stdio::null()).status();
+}
+
+/// Drain whatever the capture readers have sent, without blocking. Returns true when a line
+/// arrived. Sets the `*_done` flags when a reader's channel closes (its pipe hit EOF).
+pub(crate) fn drain_available(rx_out: &std::sync::mpsc::Receiver<String>, rx_err: &std::sync::mpsc::Receiver<String>,
+                   out: &mut String, err: &mut String, out_done: &mut bool, err_done: &mut bool,
+                   tracker: Option<&crate::progress::Tracker>) -> bool {
+    let mut got = false;
+    while !*out_done {
+        match rx_out.try_recv() {
+            Ok(line) => {
+                got = true;
+                if let Some(t) = tracker {
+                    t.on_line(line.trim_end());
+                }
+                out.push_str(&line);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => *out_done = true,
+        }
+    }
+    while !*err_done {
+        match rx_err.try_recv() {
+            Ok(chunk) => {
+                got = true;
+                err.push_str(&chunk);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => *err_done = true,
+        }
+    }
+    got
+}
+
+/// Spawn a detached thread that reads a pipe line by line, sending each line over `tx`.
+/// The thread ends at EOF (or when the receiver is dropped); it never blocks the caller.
+pub(crate) fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(r: R, tx: std::sync::mpsc::Sender<String>) {
+    use std::io::BufRead;
+    std::thread::spawn(move || {
+        let mut r = std::io::BufReader::new(r);
+        let mut buf = Vec::new();
+        while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+            if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                break;
+            }
+            buf.clear();
+        }
+    });
+}
+
+/// Bounded drain after a captured child has exited or been killed: collect what the readers
+/// send, kill the child's process group once if they stall (a descendant holding a pipe open
+/// closes it), and stop waiting after 5s, returning with whatever was collected. The reader
+/// threads are detached: they end on their own when their pipes finally close.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drain_pipes(rx_out: &std::sync::mpsc::Receiver<String>, rx_err: &std::sync::mpsc::Receiver<String>,
+                          out: &mut String, err: &mut String, out_done: &mut bool, err_done: &mut bool,
+                          pid: u32, tracker: Option<&crate::progress::Tracker>) {
+    let drain_start = Instant::now();
+    let mut last_data = Instant::now();
+    let mut group_killed = false;
+    loop {
+        let got = drain_available(rx_out, rx_err, out, err, out_done, err_done, tracker);
+        if *out_done && *err_done {
+            break;
+        }
+        if got {
+            last_data = Instant::now();
+        }
+        if last_data.elapsed() > Duration::from_secs(1) && !group_killed {
+            kill_process_group(pid, Duration::from_millis(500));
+            group_killed = true;
+            last_data = Instant::now();
+        }
+        if drain_start.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Spawn, collect stdout/stderr on threads, kill after `timeout`. Each stdout line also reaches `tracker`
 /// as it arrives (live progress).
 fn run_with_timeout(cmd: Command, timeout: Duration, tracker: Option<&crate::progress::Tracker>)
@@ -694,57 +815,53 @@ fn run_with_timeout(cmd: Command, timeout: Duration, tracker: Option<&crate::pro
 }
 
 /// Like run_with_timeout, plus whether the command succeeded.
+///
+/// Readers send what they read over channels and the caller collects it, so a descendant that
+/// keeps a pipe open cannot hang this call: once the child has exited (or been killed), the
+/// readers get a bounded grace to finish, then the child's process group is killed to close
+/// the pipes, and then this returns with whatever was collected. Reader threads are detached:
+/// one that outlives the call (a descendant that escaped the group kill, e.g. via setsid)
+/// ends on its own when its pipe finally closes, without holding the GPU guard — the guard
+/// lives in the caller and is released as soon as this returns.
 fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::progress::Tracker>)
     -> Result<(String, String, bool, bool)> {
-    use std::io::BufRead;
     use std::os::unix::process::CommandExt;
     cmd.process_group(0); // so a timeout kills the harness's children too (node, shells, test runs)
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()); // read below: a caller that forgot made take() panic
     let mut child = cmd.spawn().with_context(|| format!("spawning {:?}", cmd.get_program()))?;
     let so = child.stdout.take().ok_or_else(|| anyhow::anyhow!("stdout already taken"))?;
-    let mut se = child.stderr.take().ok_or_else(|| anyhow::anyhow!("stderr already taken"))?;
-    std::thread::scope(|sc| {
-        let ho = sc.spawn(move || {
-            let mut r = std::io::BufReader::new(so);
-            let (mut all, mut buf) = (String::new(), Vec::new());
-            while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
-                let line = String::from_utf8_lossy(&buf);
-                if let Some(t) = tracker {
-                    t.on_line(line.trim_end());
-                }
-                all.push_str(&line);
-                buf.clear();
-            }
-            all
-        });
-        let he = sc.spawn(move || {
-            let mut s = String::new();
-            let _ = se.read_to_string(&mut s);
-            s
-        });
-        let t0 = Instant::now();
-        let (mut timed_out, mut success) = (false, false);
-        loop {
-            if let Some(st) = child.try_wait()? {
-                success = st.success();
-                break;
-            }
-            let stuck = tracker.is_some_and(|t| t.stuck().is_some());
-            if t0.elapsed() > timeout || stuck {
-                let pg = format!("-{}", child.id());
-                let _ = Command::new("kill").args(["-TERM", "--", &pg]).status();
-                std::thread::sleep(Duration::from_secs(2));
-                // silence stderr: after TERM only the unreaped leader remains and macOS replies EPERM
-                let _ = Command::new("kill").args(["-KILL", "--", &pg]).stderr(std::process::Stdio::null()).status();
-                let _ = child.kill();
-                let _ = child.wait();
-                timed_out = !stuck;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+    let se = child.stderr.take().ok_or_else(|| anyhow::anyhow!("stderr already taken"))?;
+    let (tx_out, rx_out) = std::sync::mpsc::channel::<String>();
+    let (tx_err, rx_err) = std::sync::mpsc::channel::<String>();
+    spawn_pipe_reader(so, tx_out);
+    spawn_pipe_reader(se, tx_err);
+    let mut out = String::new();
+    let mut err = String::new();
+    let mut out_done = false;
+    let mut err_done = false;
+    let t0 = Instant::now();
+    let (mut timed_out, mut success) = (false, false);
+    loop {
+        drain_available(&rx_out, &rx_err, &mut out, &mut err, &mut out_done, &mut err_done, tracker);
+        if let Some(st) = child.try_wait()? {
+            success = st.success();
+            break;
         }
-        Ok((ho.join().unwrap_or_default(), he.join().unwrap_or_default(), timed_out, success))
-    })
+        let stuck = tracker.is_some_and(|t| t.stuck().is_some());
+        if t0.elapsed() > timeout || stuck {
+            kill_process_group(child.id(), Duration::from_secs(2));
+            let _ = child.kill();
+            let _ = child.wait();
+            timed_out = !stuck;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The child is gone, but a descendant may still hold a pipe open: give the readers a
+    // bounded grace to finish, kill the child's process group once if they stall (that
+    // closes the pipes for any descendant still in the group), then stop waiting.
+    drain_pipes(&rx_out, &rx_err, &mut out, &mut err, &mut out_done, &mut err_done, child.id(), tracker);
+    Ok((out, err, timed_out, success))
 }
 
 // ------------------------------------------------------------------ status
@@ -754,7 +871,7 @@ fn limits(cfg: &Config) -> String {
     let sees = |m: &str| if crate::harness::model_has_vision(cfg, &cfg.resolve(Some(m))) {
         format!("sees {}", crate::files::IMAGE_EXTS.join("/"))
     } else { "no images".into() };
-    format!("limits of delegated work:\n  images: smart {} · fast {} · handoff {}; other formats (SVG, PDF) only as text: convert them with your own tools\n  edit tasks run sandboxed: writes only under cwd and temp dirs, no network (fetch dependencies first; edit tasks \
+    format!("limits of delegated work:\n  images: smart {} · fast {} · handoff {}; other formats (SVG, PDF) only as text: convert them with your own tools\n  workers run sandboxed (read and edit): writes only under cwd and temp dirs, no network (fetch dependencies first; edit tasks \
 check this before starting)\n  tools: what is installed on {} ({} command-line tools) plus what you provide: `tools` on local_task / \
 batch_start, `## Tools` in a handoff plan, or {} for every task (path, env, writable). ldg checks that verify \
 commands' programs exist before starting.\n{}",
@@ -1500,6 +1617,26 @@ mod tests {
         assert!(stdout.contains("line1"));
         assert!(stdout.contains("line2"));
         assert!(stdout.contains("line3"));
+    }
+
+    #[test]
+    fn run_capture_returns_when_descendant_holds_stdout_open() {
+        // `sh -c 'sleep 8 &'` exits at once, but the backgrounded sleep inherits stdout:
+        // the old join-based readers blocked until the sleep exited (8s). The call must
+        // return well before that, with the shell's success, and must not time out.
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 8 &");
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        let t0 = Instant::now();
+        let result = run_capture(cmd, Duration::from_secs(5), None);
+        let elapsed = t0.elapsed();
+        assert!(result.is_ok());
+        let (_, _, timed_out, success) = result.unwrap();
+        assert!(success, "the shell exited 0");
+        assert!(!timed_out);
+        assert!(elapsed < Duration::from_secs(7),
+                "returned after {elapsed:?}: a descendant holding stdout open must not hang the call");
     }
 
     // Note: run_with_timeout / sleep tests are marked ignore because they require

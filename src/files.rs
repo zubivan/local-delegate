@@ -20,23 +20,66 @@ fn expand(path: &str, base: &Path) -> PathBuf {
     if p.is_absolute() { p } else { base.join(p) }
 }
 
+/// Expand one file spec the way `read_files` does: `~/`, globs, and `path:START-END` ranges.
+/// Returns the matched paths, the range (if any), and a note when a glob matched nothing. A plain
+/// path is returned as-is even when it does not exist, so the caller reports it unreadable.
+pub fn expand_spec(spec: &str, base: &Path) -> (Vec<PathBuf>, Option<(usize, usize)>, Option<String>) {
+    let (path_s, range) = parse_range(spec);
+    let p = expand(path_s, base);
+    if path_s.contains(['*', '?', '[']) {
+        let matches: Vec<PathBuf> = glob::glob(&p.to_string_lossy())
+            .map(|g| g.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        if matches.is_empty() {
+            (vec![], range, Some(format!("no match: {spec}")))
+        } else {
+            (matches, range, None)
+        }
+    } else {
+        (vec![p], range, None)
+    }
+}
+
+/// Split file specs into image paths and text specs, expanding globs/`~/`/ranges first: a glob
+/// such as `*.png` yields image paths, `*` yields images and text files by their extensions,
+/// `photo.png:1-2` yields the image (ranges don't apply to pictures), `~/photo.png` expands.
+/// Returns (image paths, text specs, notes). Directories are skipped silently, as in `read_files`.
+/// Text specs come back as expanded paths (with any range re-attached) for `read_files`.
+pub fn expand_images_and_texts(specs: &[String], base: &Path) -> (Vec<PathBuf>, Vec<String>, Vec<String>) {
+    let mut images = Vec::new();
+    let mut texts = Vec::new();
+    let mut notes = Vec::new();
+    for spec in specs {
+        let (matches, range, note) = expand_spec(spec, base);
+        if let Some(n) = note {
+            notes.push(n);
+        }
+        for m in matches {
+            if m.is_dir() {
+                continue;
+            }
+            if is_image(&m.to_string_lossy()) {
+                images.push(m);
+            } else {
+                texts.push(match range {
+                    Some((a, b)) => format!("{}:{a}-{b}", m.display()),
+                    None => m.display().to_string(),
+                });
+            }
+        }
+    }
+    (images, texts, notes)
+}
+
 /// Returns (attachment blob, notes about missing/truncated files).
 pub fn read_files(specs: &[String], base: &Path, budget: usize) -> (String, Vec<String>) {
     let mut parts = Vec::new();
     let mut notes = Vec::new();
     let mut total = 0usize;
     for spec in specs {
-        let (path_s, range) = parse_range(spec);
-        let p = expand(path_s, base);
-        let matches: Vec<PathBuf> = if path_s.contains(['*', '?', '[']) {
-            glob::glob(&p.to_string_lossy())
-                .map(|g| g.filter_map(Result::ok).collect())
-                .unwrap_or_default()
-        } else {
-            vec![p]
-        };
-        if matches.is_empty() {
-            notes.push(format!("no match: {spec}"));
+        let (matches, range, note) = expand_spec(spec, base);
+        if let Some(n) = note {
+            notes.push(n);
         }
         for m in matches {
             if m.is_dir() {
@@ -364,6 +407,74 @@ mod tests {
         let (blob, notes) = read_files(&[], &PathBuf::new(), 10_000);
         assert!(blob.is_empty(), "blob={:?}", blob);
         assert!(notes.is_empty(), "notes={:?}", notes);
+    }
+
+    // ── expand_images_and_texts (image globs must reach the model as pictures) ──
+
+    fn image_fixture() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ld-files-imgs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.png"), b"\x89PNG-a").unwrap();
+        std::fs::write(dir.join("b.png"), b"\x89PNG-b").unwrap();
+        std::fs::write(dir.join("c.txt"), "see").unwrap();
+        dir
+    }
+
+    #[test]
+    fn expand_image_glob_matches() {
+        let dir = image_fixture();
+        let (imgs, texts, notes) = expand_images_and_texts(&["*.png".into()], &dir);
+        assert_eq!(imgs.len(), 2, "imgs={imgs:?}");
+        assert!(texts.is_empty(), "texts={texts:?}");
+        assert!(notes.is_empty(), "notes={notes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_star_glob_splits_images_and_text() {
+        let dir = image_fixture();
+        let (imgs, texts, notes) = expand_images_and_texts(&["*".into()], &dir);
+        assert_eq!(imgs.len(), 2, "imgs={imgs:?}");
+        assert_eq!(texts.len(), 1, "texts={texts:?}");
+        assert!(texts[0].ends_with("c.txt"), "texts={texts:?}");
+        assert!(notes.is_empty(), "notes={notes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_image_range_is_ignored() {
+        // "photo.png:1-2" is an image spec with a line range: the range does not apply to a
+        // picture, but the file must still reach the model as an image, not as text.
+        let dir = image_fixture();
+        let (imgs, texts, notes) = expand_images_and_texts(&["a.png:1-2".into()], &dir);
+        assert_eq!(imgs.len(), 1, "imgs={imgs:?}");
+        assert!(texts.is_empty(), "texts={texts:?}");
+        assert!(notes.is_empty(), "notes={notes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_image_glob_no_match_notes() {
+        let dir = image_fixture();
+        let (imgs, texts, notes) = expand_images_and_texts(&["*.xyz".into(), "*.png".into()], &dir);
+        assert_eq!(imgs.len(), 2, "imgs={imgs:?}");
+        assert!(texts.is_empty(), "texts={texts:?}");
+        assert_eq!(notes.len(), 1, "notes={notes:?}");
+        assert!(notes[0].starts_with("no match:"), "note={}", notes[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_text_glob_range_survives() {
+        // a text glob with a range keeps the range on every matched file
+        let dir = image_fixture();
+        let (imgs, texts, _) = expand_images_and_texts(&["*.txt:1-1".into()], &dir);
+        assert!(imgs.is_empty(), "imgs={imgs:?}");
+        assert_eq!(texts.len(), 1, "texts={texts:?}");
+        assert!(texts[0].ends_with("c.txt:1-1"), "texts={texts:?}");
+        let (blob, _) = read_files(&texts, &dir, 10_000);
+        assert!(blob.contains("1\tsee\n"), "blob={blob}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ── is_image ───────────────────────────────────────────────────

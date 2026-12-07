@@ -61,7 +61,7 @@ worker continues on the same files. If the question shows the task was underspec
                 "allow_commands": {"type": "array", "items": {"type": "string"},
                                    "description": "Shell command prefixes the worker may run."},
                 "model": {"type": "string", "description": "'smart' (default), 'fast', or an Ollama tag."},
-                "sandbox": {"type": "boolean", "description": "Edit mode only. Default true. false = shell limited to allow_commands, unsandboxed."},
+                "sandbox": {"type": "boolean", "description": "Default true. false = unsandboxed, shell limited to allow_commands (Claude harness only: other harnesses always sandbox)."},
                 "harness": {"type": "string", "description": "Worker agent harness spec name[+option...]: claude, pi, opencode, qwen or codex, options think-off, out32k, proxy, guards. Default pi+think-off (claude if pi is missing); non-claude harnesses run under ldg's Seatbelt profile. Leave unset unless comparing."},
                 "max_turns": {"type": "integer", "description": "Default 50 (edit) / 30 (read)."},
                 "timeout_s": {"type": "integer", "description": "Default 900, max 1800."},

@@ -90,7 +90,7 @@ enum Cmd {
         allow: Vec<String>,
         #[arg(short, long)]
         model: Option<String>,
-        /// Edit mode: disable the OS sandbox (shell limited to --allow prefixes instead)
+        /// Disable the OS sandbox (shell limited to --allow prefixes instead; Claude harness only)
         #[arg(long)]
         no_sandbox: bool,
         #[arg(long)]
