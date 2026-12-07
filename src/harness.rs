@@ -13,9 +13,10 @@
 //! address only, because `(allow network* (local ip "localhost:*"))` with the mDNSResponder socket lets ordinary
 //! outbound connections through. The harness's own sandbox is off (Seatbelt profiles cannot nest).
 //!
-//! Linux: bubblewrap (`bwrap`) makes root read-only (`--ro-bind / /`), with `/dev`, `/proc` and a private `/tmp`,
+//! Linux: bubblewrap (`bwrap`) makes root read-only (`--ro-bind / /`), with `/dev`, a private `/tmp`,
 //! cwd (edit mode) and the home/extra writable dirs bound writable, and each secret dir hidden with `--tmpfs`.
-//! Network is *not* isolated (workers reach Ollama on localhost; isolating it needs a proxy).
+//! The worker runs in its own PID namespace, so `/proc` shows only the sandbox's processes. Network is
+//! *not* isolated (workers reach Ollama on localhost; isolating it needs a proxy).
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -151,12 +152,19 @@ fn secret_paths(home: &Path) -> Vec<PathBuf> {
 
 /// Bubblewrap argv (ending in `--`, so the wrapped command follows) confining a Linux worker:
 /// root read-only, with `/dev`, `/proc` and a private `/tmp`, cwd (edit mode only), the private home and
-/// every extra writable dir bound writable, and each secret dir hidden (`--tmpfs`). Network is shared, not
-/// isolated: workers reach Ollama on localhost.
+/// every extra writable dir bound writable, and each secret dir hidden (`--tmpfs`). The worker gets its
+/// own PID namespace (`--unshare-pid`), so `/proc` shows only the sandbox's processes: without it a
+/// worker could read other processes' environment (including ldg's) from `/proc/*/environ`, bypassing
+/// the env-clearing. Network is shared, not isolated: workers reach Ollama on localhost, and a new
+/// network namespace would make the host's localhost unreachable (its loopback is a different
+/// interface), cutting the worker off from the model. Real network isolation needs a bridge that
+/// forwards the model traffic into the namespace (a Unix-socket bridge into the sandbox); that is
+/// deliberately not attempted here.
 pub fn bwrap_args(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf], secrets: &[PathBuf]) -> Vec<String> {
     let mut v = vec![
         "--ro-bind".into(), "/".into(), "/".into(),
         "--dev".into(), "/dev".into(),
+        "--unshare-pid".into(),
         "--proc".into(), "/proc".into(),
         "--tmpfs".into(), "/tmp".into(),
         "--die-with-parent".into(),
@@ -202,6 +210,7 @@ pub fn sandbox_probe_argv() -> Vec<String> {
     } else {
         vec![
             "bwrap".into(),
+            "--unshare-pid".into(),
             "--ro-bind".into(),
             "/".into(),
             "/".into(),
@@ -212,7 +221,9 @@ pub fn sandbox_probe_argv() -> Vec<String> {
 
 /// Run the sandbox probe once per process, caching the result. `Ok(())` on success, `Err` with a
 /// message including the probe's stderr. Never run in tests (they call `sandbox_probe_argv` directly).
-fn check_sandbox() -> Result<()> {
+/// Called for every sandboxed worker, including the Claude path (delegate.rs), so a broken or missing
+/// sandbox fails the task before any worker starts instead of running unsandboxed.
+pub(crate) fn check_sandbox() -> Result<()> {
     static PROBE: std::sync::OnceLock<Result<(), anyhow::Error>> = std::sync::OnceLock::new();
     let cached = PROBE.get_or_init(|| {
         let argv = sandbox_probe_argv();
@@ -580,9 +591,9 @@ pub fn parse(harness: &str, stdout: &str, home: &Path) -> Parsed {
                     _ => {}
                 }
             }
-            if p.status.is_empty() {
-                p.status = "success".into();
-            }
+            // No default to "success" here: the shared fallback below makes an empty
+            // result an error, like pi/qwen/codex. An opencode run that produced no
+            // final message (e.g. it crashed) must not report success.
         }
         "qwen" => {
             // --output-format json: one JSON document (an array of messages, or an object with `response`)
@@ -1094,8 +1105,9 @@ some text
     #[test]
     fn parse_opencode_empty() {
         let p = parse("opencode", "", Path::new("/nonexistent"));
-        // opencode is "success" when no error is detected
-        assert_eq!(p.status, "success");
+        // opencode with no output at all produced no final message: error, like the
+        // other harnesses (previously this defaulted to "success")
+        assert_eq!(p.status, "error");
     }
 
     #[test]
@@ -1110,8 +1122,8 @@ some text
     fn parse_opencode_empty_result_becomes_error() {
         let out = r#"{"type":"step_finish","part":{"tokens":{"input":10}}}"#;
         let p = parse("opencode", out, Path::new("/nonexistent"));
-        assert_eq!(p.status, "success");
-        // step_finish gives success but no text result
+        // step_finish with no text result: the worker produced no final message
+        assert_eq!(p.status, "error");
     }
 
     // qwen harness
@@ -1304,6 +1316,10 @@ some text
         let j = a.join(" ");
         assert!(j.contains(&format!("--ro-bind /dev/null {}", d.join(".netrc").display())), "{j}");
         assert!(j.contains(&format!("--tmpfs {}", d.join(".ssh").display())), "{j}");
+        // own PID namespace: /proc shows only the sandbox's processes, so a worker cannot
+        // read other processes' environment from /proc/*/environ
+        assert!(j.contains("--unshare-pid"), "{j}");
+        assert!(!j.contains("--unshare-net"), "{j}"); // network stays shared: Ollama is on localhost
     }
 
     // ── sandbox_probe_argv tests ────────────────────────────────────────────
@@ -1326,6 +1342,7 @@ some text
         let argv = sandbox_probe_argv();
         assert_eq!(argv, vec![
             "bwrap".to_string(),
+            "--unshare-pid".to_string(),
             "--ro-bind".to_string(),
             "/".to_string(),
             "/".to_string(),

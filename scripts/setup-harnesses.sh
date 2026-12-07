@@ -23,7 +23,11 @@ ls "$P/node_modules/.bin" 2>/dev/null | grep -E '^(qwen|codex|pi)$' | sed 's/^/i
 # pi's grep/find tools need rg and fd. ldg runs pi offline in a sandbox with a private home, where pi can't
 # download them, so fetch them now (pi's own downloader, from the GitHub releases) into that home's bin dir.
 PI=$(command -v pi || echo "$P/node_modules/.bin/pi")
-PKG=$(cd "$(dirname "$(readlink -f "$PI")")/.." && pwd)
+# realpath: BSD readlink (macOS) has no -f, so resolve the pi binary with node (already
+# required above); under `set -euo pipefail` the old `readlink -f` aborted the whole
+# script on macOS before rg/fd were installed. realpathSync follows the .bin symlink
+# to the package file; dirname + '..' is the package root (holds dist/utils/tools-manager.js).
+PKG=$(PI_PATH="$PI" node --input-type=module -e "import {realpathSync} from 'node:fs'; import {dirname, resolve} from 'node:path'; console.log(resolve(dirname(realpathSync(process.env.PI_PATH)), '..'));" )
 mkdir -p "$S/hhome/pi"
 HOME="$S/hhome/pi" node --input-type=module -e "
   const m = await import('$PKG/dist/utils/tools-manager.js');

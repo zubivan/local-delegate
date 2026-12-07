@@ -582,23 +582,42 @@ run_in_background); it exits when the run ends, which wakes this session.{}{}{}"
 
 // ------------------------------------------------------------------ runner
 pub(crate) fn run_cmd(cwd: &Path, cmd: &str, timeout: Duration, tools: &crate::tools::Tools) -> (bool, String) {
-    use std::io::Read;
+    use std::os::unix::process::CommandExt;
     let mut c = Command::new("sh");
     c.args(["-c", cmd]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.process_group(0); // a timeout kills the command's children too, not just the shell
     tools.apply(&mut c); // checks see the same provided tools as the worker
     let child = c.spawn();
     let Ok(mut child) = child else { return (false, format!("could not run: {cmd}")) };
-    let Some(mut so) = child.stdout.take() else { return (false, format!("could not capture stdout: {cmd}")) };
-    let Some(mut se) = child.stderr.take() else { return (false, format!("could not capture stderr: {cmd}")) };
-    let h1 = std::thread::spawn(move || { let mut s = String::new(); let _ = so.read_to_string(&mut s); s });
-    let h2 = std::thread::spawn(move || { let mut s = String::new(); let _ = se.read_to_string(&mut s); s });
+    let Some(so) = child.stdout.take() else { return (false, format!("could not capture stdout: {cmd}")) };
+    let Some(se) = child.stderr.take() else { return (false, format!("could not capture stderr: {cmd}")) };
+    // Readers send over channels and the caller collects them, so a descendant holding a
+    // pipe open cannot hang verification past its timeout (same machinery as delegate::run_capture).
+    let (tx_out, rx_out) = std::sync::mpsc::channel::<String>();
+    let (tx_err, rx_err) = std::sync::mpsc::channel::<String>();
+    crate::delegate::spawn_pipe_reader(so, tx_out);
+    crate::delegate::spawn_pipe_reader(se, tx_err);
+    let mut out = String::new();
+    let mut err = String::new();
+    let mut out_done = false;
+    let mut err_done = false;
     let t0 = Instant::now();
     let ok = loop {
+        crate::delegate::drain_available(&rx_out, &rx_err, &mut out, &mut err, &mut out_done, &mut err_done, None);
         if let Ok(Some(s)) = child.try_wait() { break s.success(); }
-        if t0.elapsed() > timeout { let _ = child.kill(); let _ = child.wait(); break false; }
-        std::thread::sleep(Duration::from_millis(200));
+        if t0.elapsed() > timeout {
+            crate::delegate::kill_process_group(child.id(), Duration::from_secs(2));
+            let _ = child.kill();
+            let _ = child.wait();
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
-    let out = format!("{}{}", h1.join().unwrap_or_default(), h2.join().unwrap_or_default());
+    // Bounded drain after the child is gone: a descendant holding a pipe open gets the
+    // group killed once, then this returns with what was collected.
+    crate::delegate::drain_pipes(&rx_out, &rx_err, &mut out, &mut err, &mut out_done, &mut err_done,
+                                 child.id(), None);
+    let out = format!("{out}{err}");
     let tail: String = out.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
     (ok, format!("$ {cmd}\n{tail}"))
 }
@@ -1668,6 +1687,18 @@ mod tests {
         let (ok, out) = run_cmd(&d, "echo err >&2", Duration::from_secs(5), &crate::tools::Tools::default());
         assert!(ok);
         assert!(out.contains("err"));
+    }
+
+    #[test]
+    fn run_cmd_returns_when_descendant_holds_stdout_open() {
+        // `sleep 8 &` backgrounds a sleep that inherits stdout: the old unconditional
+        // reader joins blocked until it exited (8s). The call must return well before that.
+        let d = test_dir("run_cmd_descendant");
+        let t0 = Instant::now();
+        let (ok, _out) = run_cmd(&d, "sleep 8 &", Duration::from_secs(5), &crate::tools::Tools::default());
+        let elapsed = t0.elapsed();
+        assert!(ok, "the shell exited 0");
+        assert!(elapsed < Duration::from_secs(7), "returned after {elapsed:?}");
     }
 
     // ---- verify ----
