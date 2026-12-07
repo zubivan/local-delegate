@@ -10,6 +10,7 @@
 //! `.ldg/` is added to .git/info/exclude, never to .gitignore.
 use crate::{config::Config, delegate};
 use anyhow::{Context, Result, bail};
+use anyhow::anyhow;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -210,7 +211,7 @@ pub fn parse_plan(text: &str) -> Result<Plan> {
                     match k.as_str() {
                         "path" | "writable" => {
                             if !p.tools[&k].is_array() { p.tools[&k] = json!([]); }
-                            p.tools[&k].as_array_mut().unwrap().push(v.into());
+                            if let Some(arr) = p.tools[&k].as_array_mut() { arr.push(v.into()); }
                         }
                         "env" => if let Some((ek, ev)) = v.split_once('=') {
                             if !p.tools["env"].is_object() { p.tools["env"] = json!({}); }
@@ -313,7 +314,7 @@ pub(crate) fn task_sizing_warning(task: &Task) -> String {
 
 /// All task-sizing warnings for a plan, one per oversized task. Empty for plans that need no warning.
 pub(crate) fn task_sizing_warnings(plan: &Plan) -> Vec<String> {
-    plan.tasks.iter().map(|t| task_sizing_warning(t)).filter(|s| !s.is_empty()).collect()
+    plan.tasks.iter().map(task_sizing_warning).filter(|s| !s.is_empty()).collect()
 }
 
 /// The start message's / validate's note about tasks that look too large for one worker.
@@ -338,7 +339,9 @@ pub(crate) fn exclude_ldg(repo: &Path) {
     let ex = gd.join("info").join("exclude");
     let cur = std::fs::read_to_string(&ex).unwrap_or_default();
     if !cur.lines().any(|l| l.trim() == ".ldg/") {
-        let _ = std::fs::create_dir_all(ex.parent().unwrap());
+        if let Some(parent) = ex.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let _ = std::fs::write(&ex, format!("{cur}{}.ldg/\n", if cur.ends_with('\n') || cur.is_empty() { "" } else { "\n" }));
     }
 }
@@ -486,10 +489,8 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
     // one active run per repo: they would fight over the GPU
     if let Ok(rd) = std::fs::read_dir(runs_dir(&repo)) {
         for e in rd.flatten() {
-            if let Ok(st) = load_state(&e.path()) {
-                if effective_state(&st) == "running" {
-                    bail!("handoff {} is still running in this repo (ldg handoff stop to cancel)", st["id"]);
-                }
+            if let Ok(st) = load_state(&e.path()) && effective_state(&st) == "running" {
+                bail!("handoff {} is still running in this repo (ldg handoff stop to cancel)", st["id"]);
             }
         }
     }
@@ -516,7 +517,7 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
     } else {
         let name = format!("{}-{id}", repo.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or("repo".into()));
         let wt = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/ldg/worktrees").join(name);
-        std::fs::create_dir_all(wt.parent().unwrap())?;
+        if let Some(parent) = wt.parent() { std::fs::create_dir_all(parent)?; }
         git(&repo, &["worktree", "add", "-q", "-b", &branch, &wt.to_string_lossy(), &snap])?;
         wt
     };
@@ -587,7 +588,8 @@ pub(crate) fn run_cmd(cwd: &Path, cmd: &str, timeout: Duration, tools: &crate::t
     tools.apply(&mut c); // checks see the same provided tools as the worker
     let child = c.spawn();
     let Ok(mut child) = child else { return (false, format!("could not run: {cmd}")) };
-    let (mut so, mut se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let Some(mut so) = child.stdout.take() else { return (false, format!("could not capture stdout: {cmd}")) };
+    let Some(mut se) = child.stderr.take() else { return (false, format!("could not capture stderr: {cmd}")) };
     let h1 = std::thread::spawn(move || { let mut s = String::new(); let _ = so.read_to_string(&mut s); s });
     let h2 = std::thread::spawn(move || { let mut s = String::new(); let _ = se.read_to_string(&mut s); s });
     let t0 = Instant::now();
@@ -765,7 +767,7 @@ find the root cause and fix it.")
                                   t.id, t.title, o.turns, o.secs, o.status));
             if let Some(q) = o.question.clone() {
                 if crate::question::repeated(&history, &q) {
-                    *ended.last_mut().unwrap() = "stuck".into();
+                    if let Some(last) = ended.last_mut() { *last = "stuck".into(); }
                     (ok, vout) = (false, format!("STOPPED: the worker asked again a question that was already answered: {}", q.question));
                     break;
                 }
@@ -935,11 +937,9 @@ pub fn pending(cwd: &Path) -> Vec<(String, String, String)> {
     let Ok(repo) = repo_root(cwd) else { return vec![] };
     let mut v = vec![];
     for e in std::fs::read_dir(runs_dir(&repo)).into_iter().flatten().flatten() {
-        if let Ok(st) = load_state(&e.path()) {
-            if st["reviewed"] != true {
-                v.push((st["id"].as_str().unwrap_or("").to_string(), effective_state(&st),
-                        st["goal"].as_str().unwrap_or("").to_string()));
-            }
+        if let Ok(st) = load_state(&e.path()) && st["reviewed"] != true {
+            v.push((st["id"].as_str().unwrap_or("").to_string(), effective_state(&st),
+                    st["goal"].as_str().unwrap_or("").to_string()));
         }
     }
     v.sort();
@@ -1106,7 +1106,7 @@ merge of the run leaves them out.");
         let _ = writeln!(o, "\nChanges vs base ({}):\n```\n{stat}\n```", &base[..12.min(base.len())]);
     }
     let journal = std::fs::read_to_string(run.join("journal.md")).unwrap_or_default();
-    let j = if journal.len() > 12_000 { format!("…(truncated; full journal: {})\n{}", run.join("journal.md").display(), &journal[journal.len() - 12_000..].split_once('\n').map(|x| x.1).unwrap_or("")) } else { journal };
+    let j = if journal.len() > 12_000 { format!("…(truncated; full journal: {})\n{}", run.join("journal.md").display(), journal[journal.len() - 12_000..].split_once('\n').map(|x| x.1).unwrap_or("")) } else { journal };
     let _ = writeln!(o, "\n## Journal\n{j}");
     let _ = writeln!(o, "\n## Resume checklist (frontier model)\n\
 1. Review the work: `git -C {r} log --oneline {base}..{branch}` and `git -C {r} diff {base}..{branch}`.\n\
@@ -1297,7 +1297,7 @@ pub(crate) fn take_incoming(
             Err(e) => {
                 journal(run, &format!("\n## incoming {}: skipped (parse error: {})",
                                  path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-                                 e.to_string()));
+                                 e));
                 let _ = std::fs::remove_file(path);
                 continue;
             }
@@ -1321,7 +1321,7 @@ pub(crate) fn take_incoming(
         // append at the end, then re-apply set_statuses; it handles the `## Tasks` section.
         *plan_text = format!("{plan_text}\n{tasks_block}");
         // add a "todo" entry to state's task list for each new task.
-        let tasks_arr = state["tasks"].as_array_mut().unwrap();
+        let tasks_arr = state["tasks"].as_array_mut().ok_or_else(|| anyhow!("state has no task list"))?;
         for t in &p.tasks {
             tasks_arr.push(json!({"id": t.id, "title": t.title, "status": "todo"}));
         }
@@ -1366,13 +1366,10 @@ pub fn add(cwd: &Path, id: Option<&str>, tasks_markdown: &str) -> Result<String>
     let inc = run.join("incoming");
     for e in std::fs::read_dir(&inc).into_iter().flatten().flatten() {
         let p = e.path();
-        if p.extension().is_some_and(|x| x == "md") {
-            if let Ok(raw) = std::fs::read_to_string(&p) {
-                if let Ok(p2) = parse_plan(&format!("# Handoff: incoming\n\n## Tasks\n{raw}\n")) {
-                    for t in &p2.tasks {
-                        taken.insert(t.id.clone());
-                    }
-                }
+        if p.extension().is_some_and(|x| x == "md") && let Ok(raw) = std::fs::read_to_string(&p)
+            && let Ok(p2) = parse_plan(&format!("# Handoff: incoming\n\n## Tasks\n{raw}\n")) {
+            for t in &p2.tasks {
+                taken.insert(t.id.clone());
             }
         }
     }
@@ -1644,7 +1641,7 @@ mod tests {
     #[test]
     fn missing_note_empty_when_all_present() {
         let d = test_dir("missing_note");
-        let note = missing_note(&d, &vec!["sh".to_string()], &Value::Null);
+        let note = missing_note(&d, &["sh".to_string()], &Value::Null);
         assert!(note.is_empty());
     }
 

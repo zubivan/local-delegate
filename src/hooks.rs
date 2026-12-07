@@ -51,20 +51,21 @@ pub fn statusline() -> Result<()> {
             let _ = std::fs::rename(&tmp, dir.join(format!("{sid}.status.json")));
         }
     }
-    if let Ok(chain) = std::env::var("LDG_STATUSLINE_CHAIN") {
-        if !chain.is_empty() {
-            if let Ok(mut c) = std::process::Command::new("sh").args(["-c", &chain])
-                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn() {
-                let _ = c.stdin.take().unwrap().write_all(raw.as_bytes());
-                if let Ok(o) = c.wait_with_output() {
-                    print!("{}", String::from_utf8_lossy(&o.stdout));
-                    return Ok(());
-                }
-            }
+    if let Ok(chain) = std::env::var("LDG_STATUSLINE_CHAIN")
+        && !chain.is_empty()
+        && let Ok(mut c) = std::process::Command::new("sh").args(["-c", &chain])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()
+    {
+        if let Some(mut stdin) = c.stdin.take() {
+            let _ = stdin.write_all(raw.as_bytes());
+        }
+        if let Ok(o) = c.wait_with_output() {
+            print!("{}", String::from_utf8_lossy(&o.stdout));
+            return Ok(());
         }
     }
     let pct = |x: &Value| x.as_f64().map(|p| format!("{p:.0}%")).unwrap_or("-".into());
-    let mut parts = vec![format!("{}", v["model"]["display_name"].as_str().unwrap_or("?")),
+    let mut parts = vec![v["model"]["display_name"].as_str().unwrap_or("?").to_string(),
                          format!("ctx {}", pct(&v["context_window"]["used_percentage"]))];
     if !v["rate_limits"]["five_hour"].is_null() {
         parts.push(format!("5h {}", pct(&v["rate_limits"]["five_hour"]["used_percentage"])));
@@ -158,10 +159,10 @@ pub fn guard() -> Result<()> {
         return Ok(());
     }
     // a handoff already running for this repo satisfies the requirement
-    if let Some(cwd) = input["cwd"].as_str() {
-        if handoff::pending(Path::new(cwd)).iter().any(|(_, st, _)| st == "running") {
-            return Ok(());
-        }
+    if let Some(cwd) = input["cwd"].as_str()
+        && handoff::pending(Path::new(cwd)).iter().any(|(_, st, _)| st == "running")
+    {
+        return Ok(());
     }
     let _ = std::fs::create_dir_all(state_dir());
     let _ = std::fs::write(&mark, p.level.to_string());

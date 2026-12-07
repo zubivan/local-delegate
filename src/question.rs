@@ -131,7 +131,7 @@ pub fn answered(rec: &Value, answer: &str) -> Result<Vec<Value>> {
         bail!("task {} has no open question: its last question was already answered", rec["id"].as_str().unwrap_or("?"));
     }
     let a = answer.trim();
-    last["answer"] = if a.is_empty() || a.eq_ignore_ascii_case("default") { json!({"default": true}) } else { json!(a) }.into();
+    last["answer"] = if a.is_empty() || a.eq_ignore_ascii_case("default") { json!({"default": true}) } else { json!(a) };
     Ok(h)
 }
 
@@ -221,10 +221,10 @@ pub fn answer_of(run: &Path, task: &str, n: usize) -> Option<Value> {
 /// empty) means go on with the worker's default. `add_to_context`: also add the question and answer to the shared
 /// context of tasks that have not started yet (batch only). Returns a confirmation line.
 pub fn give(run: &Path, task: Option<&str>, answer: &str, by: &str, add_to_context: bool) -> Result<String> {
-    let open: Vec<(PathBuf, Value)> = all(run).into_iter().filter(|(_, q)| q["answer"].is_null())
+    let mut open: Vec<(PathBuf, Value)> = all(run).into_iter().filter(|(_, q)| q["answer"].is_null())
         .filter(|(_, q)| task.is_none_or(|t| q["task"] == t)).collect();
     let (p, mut q) = match (open.len(), task) {
-        (1, _) => open.into_iter().next().unwrap(),
+        (1, _) => open.remove(0),
         (0, Some(t)) => bail!("task {t} has no open question"),
         (0, None) => bail!("no open question in this run"),
         (_, _) => bail!("several open questions: name the task ({})",

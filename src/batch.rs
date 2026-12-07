@@ -3,6 +3,7 @@
 //!   * starts from the same snapshot of the repo (incl. uncommitted work) on its own branch `ldg/b<id>/<task>`,
 //!   * runs as a sandboxed local_task, then its verify commands; one retry with the failure output,
 //!   * is committed on its branch, passed or not, so it can be reviewed and merged one by one.
+//!
 //! Tasks run in worktree "slots" (one per concurrent task) that are reused between tasks: tracked and untracked
 //! files are reset, ignored build caches (target/, node_modules/) are kept. Concurrency is left at 1 by
 //! default: two workers sharing one GPU do not run faster.
@@ -163,12 +164,12 @@ struct Shared {
 
 impl Shared {
     fn update(&self, f: impl FnOnce(&mut Value)) {
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut st);
         let _ = save_state(&self.dir, &st);
     }
     fn get(&self, ptr: &str) -> Value {
-        self.st.lock().unwrap().pointer(ptr).cloned().unwrap_or(Value::Null)
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).pointer(ptr).cloned().unwrap_or(Value::Null)
     }
 }
 
@@ -189,7 +190,7 @@ pub fn run(cfg: &Config, dir: &Path) -> Result<()> {
         for slot in 0..n {
             let (shared, queue, repo, id) = (&shared, &queue, &repo, &id);
             s.spawn(move || {
-                let wt = match make_slot(repo, id, slot, &shared.get("/snapshot").as_str().unwrap_or("").to_string()) {
+                let wt = match make_slot(repo, id, slot, shared.get("/snapshot").as_str().unwrap_or("")) {
                     Ok(wt) => wt,
                     Err(e) => {
                         shared.update(|st| st["error"] = format!("slot {slot}: {e:#}").into());
@@ -199,7 +200,7 @@ pub fn run(cfg: &Config, dir: &Path) -> Result<()> {
                 loop {
                     let asked_left = requeue_answered(shared, queue);
                     let added = ingest_incoming(shared, queue);
-                    let next = queue.lock().unwrap().pop_front();
+                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                     let Some(i) = next else {
                         if asked_left || added {
                             std::thread::sleep(std::time::Duration::from_secs(5)); // a task waits for an answer
@@ -238,7 +239,7 @@ pub fn run(cfg: &Config, dir: &Path) -> Result<()> {
                 "note": "handed in after the runner finished; start a new batch to run them".to_string()});
         }
     });
-    let st = shared.st.lock().unwrap().clone();
+    let st = shared.st.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let c = counts(&st);
     handoff::notify(&format!("batch {id} finished: {} passed, {} failed of {}", c.passed, c.failed + c.error, c.total));
     Ok(())
@@ -255,8 +256,8 @@ fn ingest_incoming(sh: &Shared, queue: &Mutex<VecDeque<usize>>) -> bool {
     if files.is_empty() { return false; }
     files.sort(); // names start with a timestamp, so earliest first
     let dir = sh.dir.clone();
-    let mut q = queue.lock().unwrap();
-    let mut sh = sh.st.lock().unwrap();
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sh = sh.st.lock().unwrap_or_else(|e| e.into_inner());
     let mut any = false;
     for p in files {
         let raw = match std::fs::read_to_string(&p) { Ok(r) => r, Err(_) => continue };
@@ -283,8 +284,8 @@ fn ingest_incoming(sh: &Shared, queue: &Mutex<VecDeque<usize>>) -> bool {
 /// watches the batch or the answer timeout passed: back to the front of the queue. Returns whether any task still
 /// waits for an answer.
 fn requeue_answered(sh: &Shared, queue: &Mutex<VecDeque<usize>>) -> bool {
-    let mut q = queue.lock().unwrap(); // held throughout: two slots must not requeue the same task
-    let st = sh.st.lock().unwrap().clone();
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner()); // held throughout: two slots must not requeue the same task
+    let st = sh.st.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let timeout = st["answer_timeout_s"].as_u64().unwrap_or(crate::question::ANSWER_TIMEOUT_S);
     let mut waiting = false;
     for (i, t) in st["tasks"].as_array().into_iter().flatten().enumerate() {
@@ -314,13 +315,14 @@ QUESTION: {}\nANSWER: {}", rec["question"].as_str().unwrap_or(""), answer.as_str
 fn make_slot(repo: &Path, id: &str, slot: usize, snap: &str) -> Result<PathBuf> {
     let name = format!("{}-b{id}-{slot}", repo.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or("repo".into()));
     let wt = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/ldg/worktrees").join(name);
-    std::fs::create_dir_all(wt.parent().unwrap())?;
+    let parent = wt.parent().ok_or_else(|| anyhow::anyhow!("no parent dir for worktree path"))?;
+    std::fs::create_dir_all(parent)?;
     git(repo, &["worktree", "add", "-q", "--detach", &wt.to_string_lossy(), snap])?;
     Ok(wt)
 }
 
 fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Result<()> {
-    let st = sh.st.lock().unwrap().clone();
+    let st = sh.st.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let t = &st["tasks"][i];
     let (bid, tid) = (st["id"].as_str().unwrap_or(""), t["id"].as_str().unwrap_or(""));
     let branch = format!("ldg/b{bid}/{tid}");
@@ -818,16 +820,14 @@ pub fn add(cwd: &Path, id: Option<&str>, tasks: &Value) -> Result<String> {
     let inc = dir.join("incoming");
     for e in std::fs::read_dir(&inc).into_iter().flatten().flatten() {
         let p = e.path();
-        if p.extension().is_some_and(|x| x == "json") {
-            if let Ok(v) = serde_json::from_str::<Value>(
-                &std::fs::read_to_string(&p).unwrap_or_default()) {
-                for t in v["tasks"].as_array().into_iter().flatten() {
-                    if let Some(i) = t["id"].as_str() {
-                        taken.insert(i.to_string());
-                        if let Some(n) = i.strip_prefix('T').and_then(|s| s.parse::<usize>().ok()) {
-                            maxn = maxn.max(n);
-                        }
-                    }
+        if !p.extension().is_some_and(|x| x == "json") { continue; }
+        let Ok(v) = serde_json::from_str::<Value>(
+            &std::fs::read_to_string(&p).unwrap_or_default()) else { continue; };
+        for t in v["tasks"].as_array().into_iter().flatten() {
+            if let Some(i) = t["id"].as_str() {
+                taken.insert(i.to_string());
+                if let Some(n) = i.strip_prefix('T').and_then(|s| s.parse::<usize>().ok()) {
+                    maxn = maxn.max(n);
                 }
             }
         }
@@ -883,12 +883,11 @@ pub fn pending(cwd: &Path) -> Vec<(String, String, String)> {
     let Ok(repo) = repo_root(cwd) else { return vec![] };
     let mut v = vec![];
     for e in std::fs::read_dir(batches_dir(&repo)).into_iter().flatten().flatten() {
-        if let Ok(st) = handoff::load_state(&e.path()) {
-            if st["reviewed"] != true {
-                let c = counts(&st);
-                v.push((st["id"].as_str().unwrap_or("").to_string(), handoff::effective_state(&st),
-                        format!("{} passed, {} failed of {}", c.passed, c.failed + c.error, c.total)));
-            }
+        let Ok(st) = handoff::load_state(&e.path()) else { continue; };
+        if st["reviewed"] != true {
+            let c = counts(&st);
+            v.push((st["id"].as_str().unwrap_or("").to_string(), handoff::effective_state(&st),
+                    format!("{} passed, {} failed of {}", c.passed, c.failed + c.error, c.total)));
         }
     }
     v.sort();
@@ -1412,7 +1411,7 @@ mod tests {
         // A finished batch
         let finished = batches_dir.join("finished");
         std::fs::create_dir_all(&finished).unwrap();
-        std::fs::write(&finished.join("state.json"), r#"{"id":"finished","state":"finished"}"#).unwrap();
+        std::fs::write(finished.join("state.json"), r#"{"id":"finished","state":"finished"}"#).unwrap();
 
         assert!(running_batch(&d).is_none(), "no running batch when all finished");
         let _ = std::fs::remove_dir_all(&d);
@@ -1432,7 +1431,7 @@ mod tests {
         // A running batch
         let running = batches_dir.join("running-batch");
         std::fs::create_dir_all(&running).unwrap();
-        std::fs::write(&running.join("state.json"), format!(r#"{{"id":"running-batch","state":"running","pid":{}}}"#, std::process::id())).unwrap();
+        std::fs::write(running.join("state.json"), format!(r#"{{"id":"running-batch","state":"running","pid":{}}}"#, std::process::id())).unwrap();
 
         let result = running_batch(&d);
         assert_eq!(result, Some("running-batch".to_string()));
@@ -1453,12 +1452,12 @@ mod tests {
         // A finished batch
         let finished = batches_dir.join("finished");
         std::fs::create_dir_all(&finished).unwrap();
-        std::fs::write(&finished.join("state.json"), r#"{"id":"finished","state":"finished"}"#).unwrap();
+        std::fs::write(finished.join("state.json"), r#"{"id":"finished","state":"finished"}"#).unwrap();
 
         // A running batch
         let running = batches_dir.join("running");
         std::fs::create_dir_all(&running).unwrap();
-        std::fs::write(&running.join("state.json"), format!(r#"{{"id":"running","state":"running","pid":{}}}"#, std::process::id())).unwrap();
+        std::fs::write(running.join("state.json"), format!(r#"{{"id":"running","state":"running","pid":{}}}"#, std::process::id())).unwrap();
 
         let result = running_batch(&d);
         assert_eq!(result, Some("running".to_string()));
@@ -1565,12 +1564,12 @@ mod tests {
         // A batch with bad JSON
         let bad = batches_dir.join("bad");
         std::fs::create_dir_all(&bad).unwrap();
-        std::fs::write(&bad.join("state.json"), "not json at all").unwrap();
+        std::fs::write(bad.join("state.json"), "not json at all").unwrap();
 
         // A valid running batch
         let running = batches_dir.join("good");
         std::fs::create_dir_all(&running).unwrap();
-        std::fs::write(&running.join("state.json"), format!(r#"{{"id":"good","state":"running","pid":{}}}"#, std::process::id())).unwrap();
+        std::fs::write(running.join("state.json"), format!(r#"{{"id":"good","state":"running","pid":{}}}"#, std::process::id())).unwrap();
 
         let result = running_batch(&d);
         assert_eq!(result, Some("good".to_string()));

@@ -33,7 +33,11 @@ docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/tmp/target \
 - **Minimal dependencies.** Current runtime deps: `anyhow`, `clap`, `glob`, `serde_json`, `ureq`.
   Do not add new dependencies without discussion.
 - **Tests for changes.** Every behaviour change or bug fix needs a test.
-- **No warnings.** `cargo build --release` and `cargo clippy` are warning-free.
+- **No warnings.** `cargo build --release` and `cargo clippy --all-targets -- -D warnings` are clean (CI
+  checks both).
+- **No panics in production code.** `unwrap`, `expect`, `panic!`, `todo!` and `unimplemented!` are denied
+  outside tests (Cargo.toml `[lints]`): return an error with context (`?`, anyhow) or use a fallback where a
+  missing value is normal. `unsafe` code is forbidden. Never silence a lint with `#[allow]`.
 
 ## Benchmarks
 

@@ -75,11 +75,11 @@ fn signature(name: &str, args: &Value) -> String {
             let c = match c.find(" && ") { Some(i) if c.starts_with("cd ") => &c[i + 4..], _ => c };
             let words: Vec<&str> = c.split_whitespace().collect();
             // inline-code experiments (`node -e "..."`, `python3 -c "..."`) count as one command whatever the code
-            if let [prog, flag, ..] = words[..] {
-                if crate::toolchains::inline_interpreters().as_slice().contains(&prog)
-                    && matches!(flag, "-e" | "-c" | "--eval" | "-p") {
-                    return format!("bash {prog} {flag}");
-                }
+            if let [prog, flag, ..] = words[..]
+                && crate::toolchains::inline_interpreters().as_slice().contains(&prog)
+                && matches!(flag, "-e" | "-c" | "--eval" | "-p")
+            {
+                return format!("bash {prog} {flag}");
             }
             let nums: Vec<&str> = c.split(|ch: char| !ch.is_ascii_digit()).filter(|n| !n.is_empty()).collect();
             let head = words.join(" ").chars().take(24).collect::<String>();
@@ -102,11 +102,11 @@ fn shell_write_target(cmd: &str) -> Option<String> {
     let line = cmd.lines().next().unwrap_or("");
     let line = match line.find(" && ") { Some(i) if line.starts_with("cd ") => &line[i + 4..], _ => line };
     let words: Vec<&str> = line.split_whitespace().collect();
-    if let [prog, flag, ..] = words[..] {
-        if crate::toolchains::inline_interpreters().as_slice().contains(&prog)
-            && matches!(flag, "-e" | "-c" | "--eval" | "-p") {
-            return None; // inline code: its `>` are comparisons
-        }
+    if let [prog, flag, ..] = words[..]
+        && crate::toolchains::inline_interpreters().as_slice().contains(&prog)
+        && matches!(flag, "-e" | "-c" | "--eval" | "-p")
+    {
+        return None; // inline code: its `>` are comparisons
     }
     let last_arg = |ws: &[&str]| ws.iter().rev().find(|w| !w.starts_with('-') && !w.starts_with('<')).map(|w| w.to_string());
     for (i, w) in words.iter().enumerate() {
@@ -212,7 +212,7 @@ impl Tracker {
     }
 
     fn write_log(&self, line: &str) {
-        if let Some(f) = self.log.lock().unwrap().as_mut() {
+        if let Some(f) = self.log.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let s = self.el();
             let _ = writeln!(f, "[{:02}:{:02}] {line}", s / 60, s % 60);
         }
@@ -238,11 +238,11 @@ impl Tracker {
 
     /// Changes whenever something new happened (to decide whether a progress message is worth sending).
     pub fn version(&self) -> u64 {
-        self.st.lock().unwrap().version
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).version
     }
 
     pub fn summary(&self) -> String {
-        let s = self.st.lock().unwrap();
+        let s = self.st.lock().unwrap_or_else(|e| e.into_inner());
         let mut parts = vec![fmt_secs(self.el())];
         if s.turns > 0 {
             parts.push(format!("turn {}", s.turns));
@@ -286,10 +286,8 @@ impl Tracker {
                 // workers often prefix `cd <task dir> && `; drop it and show paths relative to the task dir
                 let written = shell_write_target(&s("command")).map(|p| self.rel(&p));
                 let mut c = s("command").lines().next().unwrap_or("").trim().to_string();
-                if c.starts_with("cd ") {
-                    if let Some(i) = c.find("&& ") {
-                        c = c[i + 3..].to_string();
-                    }
+                if c.starts_with("cd ") && let Some(i) = c.find("&& ") {
+                    c = c[i + 3..].to_string();
                 }
                 let cwd = self.cwd.to_string_lossy();
                 c = c.replace(&format!("{cwd}/"), "").replace(cwd.as_ref(), ".");
@@ -311,16 +309,16 @@ impl Tracker {
         let (desc, edited) = self.describe(name, args);
         // a command after edits is the worker testing them: snapshot the files as they are now
         if let Some(ex) = &self.checkpoint {
-            let take = name.eq_ignore_ascii_case("bash") && self.st.lock().unwrap().edited_since_checkpoint;
+            let take = name.eq_ignore_ascii_case("bash") && self.st.lock().unwrap_or_else(|e| e.into_inner()).edited_since_checkpoint;
             if let Some(tree) = take.then(|| crate::checkpoint::capture(&self.cwd, ex.as_deref())).flatten() {
-                let mut s = self.st.lock().unwrap();
+                let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
                 let turn = s.turns;
                 s.checkpoints.push((turn, tree));
                 s.edited_since_checkpoint = false;
             }
         }
         {
-            let mut s = self.st.lock().unwrap();
+            let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
             s.steps += 1;
             s.action = desc.clone();
             let is_edit = edited.is_some();
@@ -334,8 +332,9 @@ impl Tracker {
             if s.recent.len() > STUCK_WINDOW {
                 s.recent.pop_front();
             }
-            if s.stuck.is_none() && s.recent.len() == STUCK_WINDOW && !s.recent.iter().any(|r| r.1) {
-                let sig = &s.recent.back().unwrap().0;
+            if s.stuck.is_none() && s.recent.len() == STUCK_WINDOW && !s.recent.iter().any(|r| r.1)
+                && let Some((sig, _)) = s.recent.back()
+            {
                 let n = s.recent.iter().filter(|r| &r.0 == sig).count();
                 if n >= STUCK_SAME_CALLS {
                     s.stuck = Some(format!("{n} of the last {STUCK_WINDOW} tool calls were near-identical (`{}…`) \
@@ -367,7 +366,7 @@ with no file edits", sig.trim_start_matches("bash ")));
         let line: String = line.chars().take(160).collect();
         self.write_log(&format!("    ✗ {line}"));
         {
-            let mut s = self.st.lock().unwrap();
+            let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
             s.errors += 1;
             s.version += 1;
             let step = s.steps;
@@ -384,11 +383,11 @@ edits: {line}", same.len()));
     }
 
     fn log_stuck(&self) {
-        let r = self.st.lock().unwrap().stuck.clone();
-        if let Some(r) = r {
-            if !self.stuck_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                self.write_log(&format!("stuck: {r}; stopping the worker"));
-            }
+        let r = self.st.lock().unwrap_or_else(|e| e.into_inner()).stuck.clone();
+        if let Some(r) = r
+            && !self.stuck_logged.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.write_log(&format!("stuck: {r}; stopping the worker"));
         }
     }
 
@@ -397,12 +396,12 @@ edits: {line}", same.len()));
         if std::env::var("LDG_STUCK").is_ok_and(|v| v.trim() == "off") {
             return None;
         }
-        self.st.lock().unwrap().stuck.clone()
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).stuck.clone()
     }
 
     fn turn(&self) {
         let n = {
-            let mut s = self.st.lock().unwrap();
+            let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
             s.turns += 1;
             s.version += 1;
             s.turns
@@ -423,7 +422,7 @@ edits: {line}", same.len()));
             ("pi", "tool_execution_end") if ev["isError"] == true => self.tool_error(&ev["result"]["content"]),
             ("pi", "message_end") if ev["message"]["role"] == "assistant" => {
                 let u = &ev["message"]["usage"];
-                let mut s = self.st.lock().unwrap();
+                let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
                 s.in_tokens += u["input"].as_u64().unwrap_or(0) + u["cacheRead"].as_u64().unwrap_or(0);
                 s.cached += u["cacheRead"].as_u64().unwrap_or(0);
                 s.out_tokens += u["output"].as_u64().unwrap_or(0);
@@ -432,7 +431,7 @@ edits: {line}", same.len()));
             ("claude", "assistant") => {
                 // stream-json sends each content block as its own event; blocks of one response share the id
                 let id = ev["message"]["id"].as_str().unwrap_or("").to_string();
-                let new_turn = !id.is_empty() && self.st.lock().unwrap().msg_ids.insert(id);
+                let new_turn = !id.is_empty() && self.st.lock().unwrap_or_else(|e| e.into_inner()).msg_ids.insert(id);
                 if new_turn {
                     self.turn();
                 }
@@ -451,7 +450,7 @@ edits: {line}", same.len()));
             }
             ("claude", "result") => {
                 let u = &ev["usage"];
-                let mut s = self.st.lock().unwrap();
+                let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
                 s.in_tokens = u["input_tokens"].as_u64().unwrap_or(0) + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
                 s.cached = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
                 s.out_tokens = u["output_tokens"].as_u64().unwrap_or(0);
@@ -478,24 +477,24 @@ edits: {line}", same.len()));
         let mut v = ev.clone();
         shorten(&mut v);
         v["t"] = self.el().into();
-        if let Some(f) = self.transcript.lock().unwrap().as_mut() {
+        if let Some(f) = self.transcript.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let _ = writeln!(f, "{v}");
         }
     }
 
     /// Snapshots taken during the run, oldest first (empty unless setup had `"checkpoint": true`).
     pub fn checkpoints(&self) -> Vec<(u64, String)> {
-        self.st.lock().unwrap().checkpoints.clone()
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).checkpoints.clone()
     }
 
     pub fn finish(&self, status: &str, turns: u64, in_tokens: u64, out_tokens: u64, result: &str, changes: &str) {
-        if let Some(f) = self.transcript.lock().unwrap().as_mut() {
+        if let Some(f) = self.transcript.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let _ = writeln!(f, "{}", json!({"type": "ldg_end", "status": status, "turns": turns, "secs": self.el(),
                                              "in_tokens": in_tokens, "out_tokens": out_tokens,
                                              "result": result, "changes": changes}));
         }
         {
-            let mut s = self.st.lock().unwrap();
+            let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
             if turns > 0 {
                 s.turns = turns;
             }

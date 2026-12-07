@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+type RequestLine = (String, Vec<(String, String)>);
+
 #[derive(Clone, Default)]
 pub struct ProxyOpts {
     pub think_off: bool,
@@ -202,7 +204,7 @@ fn forward_https(base: &str, start: &str, headers: &[(String, String)], body: Ve
     Ok((first, tail))
 }
 
-fn read_head(r: &mut impl BufRead) -> Result<Option<(String, Vec<(String, String)>)>> {
+fn read_head(r: &mut impl BufRead) -> Result<Option<RequestLine>> {
     let mut line = String::new();
     if r.read_line(&mut line)? == 0 {
         return Ok(None);
@@ -349,7 +351,7 @@ fn handle(client: TcpStream, up: &Upstream, o: &ProxyOpts, convs: &Convs) -> Res
             }
             let text = prompt_text(&v);
             let key = first_user(&v);
-            let mut cv = convs.lock().unwrap();
+            let mut cv = convs.lock().unwrap_or_else(|e| e.into_inner());
             let prev = cv.get(&key).cloned().unwrap_or_default();
             let reuse = common_prefix(&prev, &text);
             cv.insert(key, text.clone());

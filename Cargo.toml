@@ -24,3 +24,16 @@ path = "src/main.rs"
 opt-level = 3
 lto = "thin"
 strip = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+# production code returns errors instead of panicking; tests may unwrap (clippy.toml)
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

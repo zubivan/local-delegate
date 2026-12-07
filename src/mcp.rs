@@ -609,7 +609,7 @@ mod tests {
         });
         let reply = respond(&msg).unwrap();
         assert!(reply["result"]["tools"].is_array());
-        assert!(reply["result"]["tools"].as_array().unwrap().len() > 0);
+        assert!(!reply["result"]["tools"].as_array().unwrap().is_empty());
     }
 
     #[test]
@@ -773,7 +773,7 @@ mod tests {
     fn call_tool_unknown_name_has_is_error_true() {
         let c = cfg();
         let result = call_tool(&c, "totally_unknown", &json!({}), None);
-        assert_eq!(result["isError"].as_bool().unwrap_or(false), true);
+        assert!(result["isError"].as_bool().unwrap_or(false));
     }
 
     #[test]

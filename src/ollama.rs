@@ -54,7 +54,7 @@ impl Ollama {
     pub fn chat(&self, mut body: Value) -> Result<Value> {
         match self.post("/api/chat", &body) {
             Err(e) if body.get("think").is_some() && e.to_string().contains("think") => {
-                body.as_object_mut().unwrap().remove("think");
+                if let Some(obj) = body.as_object_mut() { obj.remove("think"); }
                 self.post("/api/chat", &body)
             }
             r => r,

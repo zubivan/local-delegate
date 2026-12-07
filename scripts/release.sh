@@ -35,7 +35,7 @@ package() { # package <binary> <target>
 }
 
 echo "== aarch64-apple-darwin (native)"
-(cd "$src" && cargo test --release --locked -q && RUSTFLAGS="-D warnings" cargo build --release --locked -q)  # as CI: no warnings in the build
+(cd "$src" && cargo clippy --release --locked -q --all-targets -- -D warnings && cargo test --release --locked -q && RUSTFLAGS="-D warnings" cargo build --release --locked -q)  # as CI: no warnings in the build
 package "$src/target/release/ldg" aarch64-apple-darwin
 
 for arch in arm64 amd64; do

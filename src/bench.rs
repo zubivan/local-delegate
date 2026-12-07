@@ -555,7 +555,7 @@ fn deleg_plans(cfg: &Config, ol: &Ollama, model: &str, dir: &Path) -> Result<Val
         let mut entries: Vec<_> = std::fs::read_dir(fx.join("repo"))?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
         entries.sort();
         for p in entries {
-            files += &format!("\n--- {} ---\n{}", p.file_name().unwrap().to_string_lossy(), std::fs::read_to_string(&p)?);
+            files += &format!("\n--- {} ---\n{}", p.file_name().map_or("<unknown>".into(), |f| f.to_string_lossy()), std::fs::read_to_string(&p)?);
         }
         let prompt = format!("{scenario}\nRepository files:{files}\n\nWrite the handoff plan now. Output ONLY the plan \
 markdown, exactly in this format (fill in real content, keep the headings):\n\n{}", handoff::PLAN_FORMAT);
@@ -1013,7 +1013,7 @@ mod tests {
         // want = 0, so s starts as "[run N]\n", then truncated to 0, + suffix
         // Actually: want=0, s.len() starts at ~11 which is > 0, so while loop doesn't run
         // cut = 0, s.truncate(0), then + suffix
-        assert!(s.len() > 0);
+        assert!(!s.is_empty());
         assert!(s.contains("Reply with the single word: OK"));
     }
 
@@ -1022,7 +1022,7 @@ mod tests {
         // FILLER is a Rust source file (ASCII), so no multi-byte chars
         // but the test ensures we don't panic on truncate
         let s = filler(1000);
-        assert!(s.len() > 0);
+        assert!(!s.is_empty());
     }
 
     #[test]

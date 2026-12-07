@@ -248,6 +248,17 @@ struct RunArgs {
     command: Vec<String>,
 }
 
+/// Print a command's result and succeed (`out` adds a newline, `out_raw` prints the text as is).
+fn out(s: impl std::fmt::Display) -> Result<()> {
+    println!("{s}");
+    Ok(())
+}
+
+fn out_raw(s: impl std::fmt::Display) -> Result<()> {
+    print!("{s}");
+    Ok(())
+}
+
 fn settings_path(settings: Option<PathBuf>) -> PathBuf {
     settings.unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/settings.json"))
 }
@@ -263,7 +274,7 @@ fn run_hook(which: &str) -> Result<()> {
 
 fn gpu_status() -> Result<()> {
     let gate = gpu::Gate::machine()?;
-    Ok(println!("{}", gpu::describe(&gate, &gate.snapshot())))
+    out(gpu::describe(&gate, &gate.snapshot()))
 }
 
 #[derive(Subcommand)]
@@ -432,16 +443,16 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Mcp => mcp::serve(cfg),
         Cmd::Status { gpu: true } => gpu_status(),
-        Cmd::Status { gpu: false } => Ok(println!("{}", delegate::status(&cfg)?)),
+        Cmd::Status { gpu: false } => out(delegate::status(&cfg)?),
         Cmd::Ask { prompt, files, model, think, json, max_tokens } => {
             let a = json!({"prompt": prompt, "files": files, "model": model, "think": think,
                            "json": json, "max_tokens": max_tokens,
                            "cwd": std::env::current_dir()?.to_string_lossy()});
-            Ok(println!("{}", delegate::ask(&cfg, &a, None)?))
+            out(delegate::ask(&cfg, &a, None)?)
         }
         Cmd::Task { continue_id: Some(id), answer, .. } => {
             let a = json!({"continue": id, "answer": answer});
-            Ok(println!("{}", delegate::task(&cfg, &a, None)?))
+            out(delegate::task(&cfg, &a, None)?)
         }
         Cmd::Task { task, cwd, edit, allow, model, no_sandbox, max_turns, timeout, harness, verify, retries, gpu_wait, tools, .. } => {
             anyhow::ensure!(!task.trim().is_empty(), "give the task (or --continue <id> --answer ...)");
@@ -451,7 +462,7 @@ fn main() -> Result<()> {
                            "model": model, "max_turns": max_turns, "timeout_s": timeout,
                            "sandbox": !no_sandbox, "harness": harness, "verify": verify, "retries": retries,
                            "gpu_wait_s": gpu_wait, "tools": tools});
-            Ok(println!("{}", delegate::task(&cfg, &a, None)?))
+            out(delegate::task(&cfg, &a, None)?)
         }
         Cmd::Claude { model, proxy, think_off, args } => {
             use std::os::unix::process::CommandExt;
@@ -538,13 +549,13 @@ fn main() -> Result<()> {
         Cmd::Hooks { cmd: HooksCmd::Statusline } => hooks::statusline(),
         Cmd::Hooks { cmd: HooksCmd::Install { settings, no_statusline } } => {
             let exe = std::env::current_exe()?;
-            Ok(println!("{}", hooks::install(&settings_path(settings), &exe, !no_statusline)?))
+            out(hooks::install(&settings_path(settings), &exe, !no_statusline)?)
         }
         Cmd::Hooks { cmd: HooksCmd::Uninstall { settings } } =>
-            Ok(println!("{}", hooks::uninstall(&settings_path(settings))?)),
+            out(hooks::uninstall(&settings_path(settings))?),
         Cmd::Transcripts { id, full, last, failed, source } => match id {
-            Some(id) => Ok(print!("{}", progress::render_transcript(&id, full)?)),
-            None => Ok(print!("{}", progress::list_transcripts(last, failed, source.as_deref()))),
+            Some(id) => out_raw(progress::render_transcript(&id, full)?),
+            None => out_raw(progress::list_transcripts(last, failed, source.as_deref())),
         },
     }
 }

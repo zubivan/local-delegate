@@ -116,7 +116,7 @@ pub fn profile(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf]) -> Str
     let secrets = secret_paths(&real_home);
     let mut deny_read = String::new();
     for p in &secrets {
-        deny_read += &format!("  (subpath \"{}\")\n", sbpl_str(&p));
+        deny_read += &format!("  (subpath \"{}\")\n", sbpl_str(p));
     }
     format!(
         r#"(version 1)
@@ -262,7 +262,7 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
             let dir = home.join(".pi/agent");
             std::fs::create_dir_all(&dir)?;
             // Vision models get images: pi's read tool attaches png/jpg/gif/webp/bmp only if the model lists "image"
-            let input = if model_has_vision(cfg, &s.model) { json!(["text", "image"]) } else { json!(["text"]) };
+            let input = if model_has_vision(cfg, s.model) { json!(["text", "image"]) } else { json!(["text"]) };
             std::fs::write(dir.join("models.json"), serde_json::to_string_pretty(&json!({"providers": {"ollama": {
                 "api": "openai-completions", "apiKey": "ollama", "baseUrl": v1,
                 // With guards or think-off, pi must be able to switch thinking off (thinking-budget does it on
@@ -570,10 +570,10 @@ pub fn parse(harness: &str, stdout: &str, home: &Path) -> Parsed {
                         p.out_tokens += u(t, &["output"]) + u(t, &["reasoning"]);
                     }
                     Some("text") => {
-                        if let Some(t) = part["text"].as_str() {
-                            if !t.trim().is_empty() {
-                                p.result = t.to_string();
-                            }
+                        if let Some(t) = part["text"].as_str()
+                            && !t.trim().is_empty()
+                        {
+                            p.result = t.to_string();
                         }
                     }
                     Some("error") => p.status = format!("error: {}", ev["error"]),
@@ -629,20 +629,20 @@ pub fn parse(harness: &str, stdout: &str, home: &Path) -> Parsed {
                         if it["type"] != "reasoning" {
                             p.turns += 1;
                         }
-                        if it["type"] == "agent_message" {
-                            if let Some(t) = it["text"].as_str() {
-                                p.result = t.to_string();
-                            }
+                        if it["type"] == "agent_message"
+                            && let Some(t) = it["text"].as_str()
+                        {
+                            p.result = t.to_string();
                         }
                     }
                     Some("turn.failed") | Some("error") => p.status = format!("error: {}", ev),
                     _ => {}
                 }
             }
-            if let Ok(t) = std::fs::read_to_string(home.join("last-message.txt")) {
-                if !t.trim().is_empty() {
-                    p.result = t;
-                }
+            if let Ok(t) = std::fs::read_to_string(home.join("last-message.txt"))
+                && !t.trim().is_empty()
+            {
+                p.result = t;
             }
         }
         _ => {}
@@ -871,7 +871,7 @@ mod tests {
     fn profile_writable_paths() {
         let tmp = std::env::temp_dir().join(format!("ldg-test-profile-writable-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
-        let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[tmp.clone()]);
+        let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, std::slice::from_ref(&tmp));
         // the writable path appears as a subpath
         let tmp_canonical = tmp.canonicalize().unwrap();
         assert!(p.contains(&format!("(subpath \"{}\")", tmp_canonical.display())));

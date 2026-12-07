@@ -252,10 +252,8 @@ impl Gate {
                     if held.len() >= need {
                         break;
                     }
-                    if !held.iter().any(|(j, _)| *j == i) {
-                        if let Some(f) = self.try_slot(i)? {
-                            held.push((i, f));
-                        }
+                    if !held.iter().any(|(j, _)| *j == i) && let Some(f) = self.try_slot(i)? {
+                        held.push((i, f));
                     }
                 }
                 if held.len() >= need {

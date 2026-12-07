@@ -359,11 +359,10 @@ pub fn task_run(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutco
 was writing, usually one very large edit, was lost. Make the change as several smaller edits.]\n\n{}",
                            cfg.max_output, o.result.trim());
     }
-    if a["questions"].as_bool() == Some(true) && o.status == "success" {
-        if let Some(q) = crate::question::parse(&o.result) {
+    if a["questions"].as_bool() == Some(true) && o.status == "success" &&
+        let Some(q) = crate::question::parse(&o.result) {
             o.status = "question".into();
             o.question = Some(q);
-        }
     }
     Ok(o)
 }
@@ -702,8 +701,8 @@ fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::prog
     cmd.process_group(0); // so a timeout kills the harness's children too (node, shells, test runs)
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()); // read below: a caller that forgot made take() panic
     let mut child = cmd.spawn().with_context(|| format!("spawning {:?}", cmd.get_program()))?;
-    let so = child.stdout.take().unwrap();
-    let mut se = child.stderr.take().unwrap();
+    let so = child.stdout.take().ok_or_else(|| anyhow::anyhow!("stdout already taken"))?;
+    let mut se = child.stderr.take().ok_or_else(|| anyhow::anyhow!("stderr already taken"))?;
     std::thread::scope(|sc| {
         let ho = sc.spawn(move || {
             let mut r = std::io::BufReader::new(so);
@@ -990,7 +989,7 @@ mod tests {
         // byte length is 15, so tail at 5 bytes should handle partial char
         let result = tail(s, 5);
         // Should not panic and should return a valid UTF-8 substring
-        assert!(result.len() > 0);
+        assert!(!result.is_empty());
         // The result must be a valid UTF-8 string (not panic on display)
         let _bytes: Vec<u8> = result.as_bytes().to_vec();
     }
@@ -1000,9 +999,9 @@ mod tests {
         let s = "こんにちは world";
         let result = tail(s, 7);
         // Should be a valid UTF-8 substring
-        assert!(result.is_ascii() == false || result.contains('w'));
+        assert!(!result.is_ascii() || result.contains('w'));
         // Verify no panic on display
-        let _ = format!("{}", result);
+        let _ = result.to_string();
     }
 
     #[test]

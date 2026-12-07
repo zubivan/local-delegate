@@ -193,11 +193,8 @@ the BSD versions (no GNU-only flags such as `cat -A`, `sed -i` needs `''`, `grep
 
     #[test]
     fn notify_cmd_off_macos_is_none_or_notify_send() {
-        if !cfg!(target_os = "macos") {
-            match notify_cmd("t", "m") {
-                Some(v) => assert_eq!(v, vec!["notify-send".to_string(), "t".to_string(), "m".to_string()]),
-                None => {} // no notifier on PATH: stay silent
-            }
+        if !cfg!(target_os = "macos") && let Some(v) = notify_cmd("t", "m") {
+            assert_eq!(v, vec!["notify-send".to_string(), "t".to_string(), "m".to_string()])
         }
     }
 }

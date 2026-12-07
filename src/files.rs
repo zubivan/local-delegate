@@ -252,7 +252,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "hello").unwrap();
         let (_, notes) = read_files(&["*.xyz".into()], &dir, 10_000);
-        assert!(notes.len() >= 1);
+        assert!(!notes.is_empty());
         assert!(notes[0].starts_with("no match:"), "note={}", notes[0]);
 
         std::fs::remove_dir_all(&dir).unwrap();
