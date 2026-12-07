@@ -953,6 +953,52 @@ pub fn pending(cwd: &Path) -> Vec<(String, String, String)> {
     v
 }
 
+/// One status-line entry per unreviewed run: id, state and, while it runs, progress such as
+/// `161128 T4 4/10 ✓3 ✗0 · 46s turn 3`. `live` is the newest running worker's summary for the current task.
+pub(crate) fn brief(st: &Value, live: Option<&str>) -> String {
+    let id = st["id"].as_str().unwrap_or("");
+    let short = id.rsplit('-').next().unwrap_or(id);
+    let state = effective_state(st);
+    let tasks = st["tasks"].as_array().cloned().unwrap_or_default();
+    let count = |s: &str| tasks.iter().filter(|t| t["status"] == s).count();
+    let (done, failed) = (count("done"), count("failed"));
+    let tally = format!("✓{done}{}", if failed > 0 { format!(" ✗{failed}") } else { String::new() });
+    if state != "running" {
+        return format!("{short} {state} {tally}/{}", tasks.len());
+    }
+    let cur = st["current"].as_str().unwrap_or("");
+    let pos = tasks.iter().position(|t| t["id"] == cur).map_or(String::new(), |i| format!("{}/{}", i + 1, tasks.len()));
+    let asked = if tasks.iter().any(|t| t["status"] == "asked") { " · QUESTION waiting" } else { "" };
+    // keep "46s · turn 3" from the worker summary; drop the command and token counts
+    let live = live.map(|l| l.split(" · ").take(2).collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty())
+        .map_or(String::new(), |l| format!(" · {l}"));
+    format!("{short} {cur} {pos} {tally}{asked}{live}")
+}
+
+/// Status-line entries for the unreviewed handoff runs of the repo at `cwd`.
+pub fn briefs(cwd: &Path) -> Vec<String> {
+    let Ok(repo) = repo_root(cwd) else { return vec![] };
+    let mut runs: Vec<Value> = std::fs::read_dir(runs_dir(&repo)).into_iter().flatten().flatten()
+        .filter_map(|e| load_state(&e.path()).ok()).filter(|st| st["reviewed"] != true).collect();
+    runs.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    runs.iter().map(|st| {
+        let prefix = format!("handoff {} {} ", st["id"].as_str().unwrap_or(""), st["current"].as_str().unwrap_or("-"));
+        let live = if effective_state(st) == "running" { live_summary(&prefix) } else { None };
+        brief(st, live.as_deref())
+    }).collect()
+}
+
+/// The summary of the newest running worker whose record's source starts with `prefix`.
+fn live_summary(prefix: &str) -> Option<String> {
+    let mut recs: Vec<PathBuf> = std::fs::read_dir(crate::progress::tasks_dir()).ok()?.flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    recs.sort();
+    recs.iter().rev().take(20).find_map(|p| {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+        (v["state"] == "running" && v["source"].as_str()?.starts_with(prefix)).then(|| v["summary"].as_str().map(String::from))?
+    })
+}
+
 /// Block until the run (default latest) is no longer running, then print its status without the journal.
 /// Meant to be started by the supervising session as a background shell command: Claude Code wakes a session when
 /// a background command it started exits, so the session learns the run finished without the user prompting it.
@@ -2201,5 +2247,20 @@ Depends: T1\nDepends: T2\nProtect: tests/**, src/*_tests.rs\ndo c\n";
         // the last task's note goes at the end
         let out = resume_plan_text(text, &st, 2, "LAST");
         assert!(parse_plan(&out).unwrap().tasks[2].body.contains("LAST"));
+    }
+
+    #[test]
+    fn brief_shows_progress_while_running_and_tally_after() {
+        let pid = std::process::id();
+        let st = json!({"id": "20261207-161128", "state": "running", "pid": pid, "current": "T4", "tasks": [
+            {"id": "T1", "status": "done"}, {"id": "T2", "status": "failed"}, {"id": "T3", "status": "done"},
+            {"id": "T4", "status": "running"}, {"id": "T5", "status": "todo"}]});
+        assert_eq!(brief(&st, Some("46s · turn 3 · bash: grep x · 15k tok")), "161128 T4 4/5 ✓2 ✗1 · 46s turn 3");
+        assert_eq!(brief(&st, None), "161128 T4 4/5 ✓2 ✗1");
+        let mut asked = st.clone();
+        asked["tasks"][3]["status"] = "asked".into();
+        assert!(brief(&asked, None).contains("QUESTION waiting"));
+        let fin = json!({"id": "20261207-161128", "state": "finished", "tasks": [{"id": "T1", "status": "done"}, {"id": "T2", "status": "done"}]});
+        assert_eq!(brief(&fin, None), "161128 finished ✓2/2");
     }
 }

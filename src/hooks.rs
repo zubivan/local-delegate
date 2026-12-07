@@ -73,9 +73,9 @@ pub fn statusline() -> Result<()> {
         parts.push(format!("7d {}", pct(&v["rate_limits"]["seven_day"]["used_percentage"])));
     }
     if let Some(cwd) = v["cwd"].as_str() {
-        let p = handoff::pending(Path::new(cwd));
-        if !p.is_empty() {
-            parts.push(format!("handoff: {}", p.iter().map(|(id, st, _)| format!("{id} {st}")).collect::<Vec<_>>().join(", ")));
+        let runs = handoff::briefs(Path::new(cwd));
+        if !runs.is_empty() {
+            parts.push(format!("handoff {}", runs.join(", ")));
         }
         for (id, st, c) in crate::batch::pending(Path::new(cwd)).iter().filter(|(_, st, _)| st == "running") {
             parts.push(format!("batch {id} {st}: {c}"));
@@ -224,6 +224,9 @@ remains, and the path of any handoff plan file under .ldg/ being written.");
 }
 
 // ------------------------------------------------------------------ installer
+/// Seconds between timed status line refreshes (Claude Code's `statusLine.refreshInterval`).
+const STATUSLINE_REFRESH_S: u64 = 10;
+
 pub fn install(settings: &Path, exe: &Path, statusline: bool) -> Result<String> {
     let mut v: Value = if settings.exists() {
         serde_json::from_str(&std::fs::read_to_string(settings)?).with_context(|| format!("parsing {}", settings.display()))?
@@ -261,13 +264,20 @@ pub fn install(settings: &Path, exe: &Path, statusline: bool) -> Result<String> 
         match cur {
             Some(c) if c.contains("ldg") => msg += "; statusLine already ldg",
             Some(c) => {
-                v["statusLine"] = json!({"type": "command", "command": format!("LDG_STATUSLINE_CHAIN={} {exe} statusline", shell_quote(&c))});
+                // change only the command: keep the user's other statusLine fields (padding, refreshInterval, ...)
+                v["statusLine"]["command"] = format!("LDG_STATUSLINE_CHAIN={} {exe} statusline", shell_quote(&c)).into();
                 msg += "; statusLine wrapped (your previous command still renders)";
             }
             None => {
                 v["statusLine"] = json!({"type": "command", "command": format!("{exe} statusline")});
                 msg += "; statusLine set";
             }
+        }
+        // Without a timed refresh the line only changes on session events, so a background run's progress
+        // looks frozen while the session is idle. A refresh the user configured is kept.
+        if v["statusLine"]["refreshInterval"].is_null() {
+            v["statusLine"]["refreshInterval"] = STATUSLINE_REFRESH_S.into();
+            msg += &format!("; status line refreshes every {STATUSLINE_REFRESH_S}s");
         }
     }
     if let Some(d) = settings.parent() { std::fs::create_dir_all(d)?; }
@@ -325,6 +335,9 @@ pub fn uninstall(settings: &Path) -> Result<String> {
             match end.and_then(|e| shell_unquote(&rest[..e])) {
                 Some(prev) => {
                     v["statusLine"]["command"] = prev.into();
+                    if v["statusLine"]["refreshInterval"] == STATUSLINE_REFRESH_S {
+                        v["statusLine"].as_object_mut().map(|o| o.remove("refreshInterval"));
+                    }
                     msg += "; statusLine restored to your previous command";
                 }
                 None => msg += "; statusLine left as is (could not parse the chained command)",
@@ -817,5 +830,21 @@ mod tests {
         let after: Value = serde_json::from_str(&std::fs::read_to_string(&s).unwrap()).unwrap();
         assert_eq!(after, orig);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn install_sets_statusline_refresh_but_keeps_the_users() {
+        let d = crate::test_dir("hooks-refresh");
+        let f = d.join("settings.json");
+        std::fs::write(&f, "{}").unwrap();
+        install(&f, Path::new("/x/ldg"), true).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(v["statusLine"]["refreshInterval"], STATUSLINE_REFRESH_S);
+        std::fs::write(&f, r#"{"statusLine": {"type": "command", "command": "mine.sh", "refreshInterval": 3, "padding": 1}}"#).unwrap();
+        install(&f, Path::new("/x/ldg"), true).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(v["statusLine"]["refreshInterval"], 3);
+        assert_eq!(v["statusLine"]["padding"], 1);
+        assert!(v["statusLine"]["command"].as_str().unwrap().starts_with("LDG_STATUSLINE_CHAIN="));
     }
 }

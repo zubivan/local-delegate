@@ -159,7 +159,9 @@ session, try: *"use local_task to find where we parse config and list every key"
   attempt's report and your note in its instructions. The old run is marked reviewed; its branches are kept.
 * **Guard**: `ldg install-hooks` adds, append-only with a backup, a status line that records
   `context_window.used_percentage` and `rate_limits.five_hour/seven_day.used_percentage` per session (hooks
-  don't receive these), plus hooks:
+  don't receive these) and shows handoff progress (`handoff 161128 T4 4/10 ✓3 · 2m18s turn 9`; `QUESTION waiting`
+  when a worker asked). It sets `statusLine.refreshInterval` to 10 s unless you set one, so the line keeps moving
+  while the session is idle. Plus hooks:
   * UserPromptSubmit / PostToolUse / Stop → `ldg hook guard` injects "prepare a plan" at 70% context or 80% of a
     usage limit, and "hand off now" at 85% / 90%. At "now", Stop blocks so Claude must act. It fires once per
     level and goes quiet when a run is already active. Thresholds: `LDG_CTX_WARN`, `LDG_CTX_HANDOFF`, `LDG_LIMIT_WARN`, `LDG_LIMIT_HANDOFF`.
