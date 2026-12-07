@@ -5,6 +5,13 @@
 //!   tools    tool-call correctness on a fixed suite (native /api/chat tools)
 //!   quality  short delegation-shaped jobs graded deterministically
 //!   agent    real agentic tasks via `local_task` on fixture repos, graded by hidden tests
+//!
+//! # Tests
+//!
+//! Unit tests for the pure helper functions live in the `tests` module below.  They exercise
+//! `rate`, `code_block`, `any_of`, `json_in`, `int`, `filler`, `tool`, `tool_defs`,
+//! `deleg_tool_defs` and the uniqueness of `quality_cases` IDs.
+
 use crate::{config::Config, delegate, handoff, ollama::Ollama};
 use anyhow::{Context, Result};
 use clap::Args;
@@ -585,6 +592,11 @@ markdown, exactly in this format (fill in real content, keep the headings):\n\n{
                     res["run_state"] = st["state"].clone();
                     res["tasks"] = st["tasks"].clone();
                     res["worktree"] = wt.to_string_lossy().into();
+                    if ok {
+                        // the scratch repo is temporary: its run's worktree would be left behind (kept on failure
+                        // for inspection; the transcript has the rest)
+                        let _ = handoff::git(&work, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
+                    }
                 }
                 Err(e) => res["run_error"] = format!("{e:#}").into(),
             }
@@ -688,4 +700,506 @@ pub fn run(cfg: &Config, o: &BenchOpts) -> Result<()> {
                  r["agent"]["in_tokens_per_pass"].as_u64().map(|x| format!("{}k", x / 1000)).unwrap_or("-".into()), dgs);
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------ unit tests for pure helpers
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // ---- rate ----
+
+    #[test]
+    fn rate_basic() {
+        // 10 tokens in 5 seconds: 10/(5e9/1e9)*10 = 20, round(20)/10 = 2.0
+        let count = json!(10);
+        let dur = json!(5_000_000_000.0); // 5 s in nanos
+        assert_eq!(rate(&count, &dur), 2.0);
+    }
+
+    #[test]
+    fn rate_zero_duration() {
+        // d == 0 => returns 0.0
+        let count = json!(100);
+        let dur = json!(0.0);
+        assert_eq!(rate(&count, &dur), 0.0);
+    }
+
+    #[test]
+    fn rate_zero_count() {
+        let count = json!(0);
+        let dur = json!(1_000_000_000.0);
+        assert_eq!(rate(&count, &dur), 0.0);
+    }
+
+    #[test]
+    fn rate_rounds_to_one_decimal() {
+        // 7 / 3 * 10 = 23.333..., round(23.333)/10 = 2.3
+        let count = json!(7);
+        let dur = json!(3_000_000_000.0);
+        assert_eq!(rate(&count, &dur), 2.3);
+    }
+
+    #[test]
+    fn rate_non_number_defaults() {
+        // Non-number values default to 0.0
+        let count = json!("not a number");
+        let dur = json!("also not");
+        assert_eq!(rate(&count, &dur), 0.0);
+    }
+
+    #[test]
+    fn rate_null_values() {
+        assert_eq!(rate(&json!(null), &json!(null)), 0.0);
+    }
+
+    // ---- code_block ----
+
+    #[test]
+    fn code_block_fenced_with_lang() {
+        let t = "Here is some code:\n```python\nprint('hello')\n```\nAfter.";
+        // The trailing newline before closing fence is included
+        assert_eq!(code_block(t), "print('hello')\n");
+    }
+
+    #[test]
+    fn code_block_fenced_without_lang() {
+        let t = "```\ncode here\n```";
+        // trailing newline before closing fence is included
+        assert_eq!(code_block(t), "code here\n");
+    }
+
+    #[test]
+    fn code_block_no_fence_returns_whole() {
+        let t = "just text no fences";
+        assert_eq!(code_block(t), "just text no fences");
+    }
+
+    #[test]
+    fn code_block_empty_string() {
+        assert_eq!(code_block(""), "");
+    }
+
+    #[test]
+    fn code_block_multiple_blocks_picks_first() {
+        let t = "```first```\n```second```";
+        // The first ``` is at 0, rest="first```\n```second```"
+        // find('\n') at 8 (after "first```"), rest[9..]="```second```"
+        // find("```") at 0, so rest[..0]=""
+        // This is the code's actual behavior: the first block has no content after the newline skip
+        assert_eq!(code_block(t), "");
+    }
+
+    #[test]
+    fn code_block_unicode_in_fence_content() {
+        let t = "```\ncafé résumé\n```";
+        // trailing newline is included
+        assert_eq!(code_block(t), "café résumé\n");
+    }
+
+    #[test]
+    fn code_block_fence_with_triple_backtick_in_content() {
+        // The first closing ``` ends the block
+        let t = "```\ncode with ``` inside\n```";
+        // find('\n') after "code with ", rest[12..]="``` inside\n```"
+        // Actually: rest = "\ncode with ``` inside\n```"
+        // find('\n') at 0, rest[1..] = "code with ``` inside\n```"
+        // find("```") at 11, so rest[..11] = "code with "
+        assert_eq!(code_block(t), "code with ");
+    }
+
+    #[test]
+    fn code_block_only_opening_fence() {
+        let t = "```end";
+        // finds ``` at 0, rest="end", no newline => unwrap_or(0) => rest[0..], no ``` => unwrap_or(3)
+        assert_eq!(code_block(t), "end");
+    }
+
+    // ---- any_of ----
+
+    #[test]
+    fn any_of_exact_match() {
+        assert!(any_of("hello world", &["world"]));
+    }
+
+    #[test]
+    fn any_of_case_insensitive() {
+        assert!(any_of("HELLO WORLD", &["hello"]));
+    }
+
+    #[test]
+    fn any_of_no_match() {
+        assert!(!any_of("hello world", &["foo", "bar"]));
+    }
+
+    #[test]
+    fn any_of_empty_alts() {
+        assert!(!any_of("hello", &[]));
+    }
+
+    #[test]
+    fn any_of_unicode() {
+        assert!(any_of("café au lait", &["café"]));
+    }
+
+    #[test]
+    fn any_of_multiple_alts_first_match() {
+        assert!(any_of("hello", &["hello", "world"]));
+    }
+
+    #[test]
+    fn any_of_multiple_alts_second_match() {
+        assert!(any_of("world", &["hello", "world"]));
+    }
+
+    #[test]
+    fn any_of_substring_match() {
+        assert!(any_of("the quick brown fox", &["quick brown"]));
+    }
+
+    #[test]
+    fn any_of_empty_text() {
+        assert!(!any_of("", &["anything"]));
+    }
+
+    // ---- json_in ----
+
+    #[test]
+    fn json_in_simple() {
+        let t = "before {\"key\": \"value\"} after";
+        let result = json_in(t).unwrap();
+        assert_eq!(result["key"], "value");
+    }
+
+    #[test]
+    fn json_in_nested_braces() {
+        let t = "prefix {\"a\": {\"b\": 1}} suffix";
+        let result = json_in(t).unwrap();
+        assert_eq!(result["a"]["b"], 1);
+    }
+
+    #[test]
+    fn json_in_no_json_returns_none() {
+        assert!(json_in("no braces here").is_none());
+    }
+
+    #[test]
+    fn json_in_empty_string() {
+        assert!(json_in("").is_none());
+    }
+
+    #[test]
+    fn json_in_braces_in_string_value() {
+        // { inside a JSON string value: find('{') finds the first,
+        // rfind('}') finds the last.  This should parse correctly
+        // if the braces inside the string are balanced.
+        let t = r#"text {"a": "{b}"} end"#;
+        let result = json_in(t);
+        // The first { is at position 5, last } at position 17
+        // So we try to parse t[5..17] = {"a": "{b}"}
+        assert!(result.is_some());
+        let val = result.unwrap();
+        assert_eq!(val["a"], "{b}");
+    }
+
+    #[test]
+    fn json_in_only_opening_brace() {
+        assert!(json_in("{no closing").is_none());
+    }
+
+    #[test]
+    fn json_in_only_closing_brace() {
+        assert!(json_in("no opening }").is_none());
+    }
+
+    #[test]
+    fn json_in_invalid_json() {
+        let t = "{invalid json}";
+        assert!(json_in(t).is_none());
+    }
+
+    #[test]
+    fn json_in_multiple_braces_picks_outermost() {
+        // find('{') => first '{', rfind('}') => last '}'
+        let t = "{a} {b}";
+        // find('{') => 0, rfind('}') => 6
+        // t[0..6] = "{a} {" which is invalid JSON
+        assert!(json_in(t).is_none());
+    }
+
+    // ---- int (on Call) ----
+
+    #[test]
+    fn int_from_number() {
+        let call = Call {
+            name: "test".into(),
+            args: json!({"count": 42}),
+        };
+        assert_eq!(int(&call, "count"), 42);
+    }
+
+    #[test]
+    fn int_from_string() {
+        let call = Call {
+            name: "test".into(),
+            args: json!({"count": "99"}),
+        };
+        assert_eq!(int(&call, "count"), 99);
+    }
+
+    #[test]
+    fn int_missing_key_defaults_to_minus_one() {
+        let call = Call {
+            name: "test".into(),
+            args: json!({"other": 1}),
+        };
+        assert_eq!(int(&call, "missing"), -1);
+    }
+
+    #[test]
+    fn int_non_numeric_string_defaults() {
+        let call = Call {
+            name: "test".into(),
+            args: json!({"count": "abc"}),
+        };
+        assert_eq!(int(&call, "count"), -1);
+    }
+
+    #[test]
+    fn int_null_defaults() {
+        let call = Call {
+            name: "test".into(),
+            args: json!({"count": null}),
+        };
+        assert_eq!(int(&call, "count"), -1);
+    }
+
+    #[test]
+    fn int_negative_number() {
+        let call = Call {
+            name: "test".into(),
+            args: json!({"count": -5}),
+        };
+        assert_eq!(int(&call, "count"), -5);
+    }
+
+    // ---- filler ----
+
+    #[test]
+    fn filler_grows_with_tokens() {
+        // 10 tokens => want = 10*33/10 = 33 chars (plus header + suffix)
+        let s10 = filler(0);
+        let s100 = filler(100);
+        assert!(s100.len() > s10.len());
+    }
+
+    #[test]
+    fn filler_approx_token_count() {
+        // want = tokens * 33 / 10, so for 100 tokens want = 330
+        let s = filler(100);
+        // The string should be approximately 330 chars + header + suffix
+        let want = 100 * 33 / 10; // 330
+        // Header: "[run N]\n" ~12 chars, suffix: "\n\nReply with the single word: OK" ~39 chars
+        // So total ~330 + 12 + 39 = ~381
+        assert!(s.len() >= want);
+        assert!(s.len() < want + 100); // allow some slack for FILLER chunk size
+    }
+
+    #[test]
+    fn filler_zero_tokens() {
+        let s = filler(0);
+        // want = 0, so s starts as "[run N]\n", then truncated to 0, + suffix
+        // Actually: want=0, s.len() starts at ~11 which is > 0, so while loop doesn't run
+        // cut = 0, s.truncate(0), then + suffix
+        assert!(s.len() > 0);
+        assert!(s.contains("Reply with the single word: OK"));
+    }
+
+    #[test]
+    fn filler_no_unicode_boundary_panic() {
+        // FILLER is a Rust source file (ASCII), so no multi-byte chars
+        // but the test ensures we don't panic on truncate
+        let s = filler(1000);
+        assert!(s.len() > 0);
+    }
+
+    #[test]
+    fn filler_large_tokens() {
+        let s = filler(10000);
+        let want = 10000 * 33 / 10; // 33000
+        assert!(s.len() >= want);
+    }
+
+    // ---- tool ----
+
+    #[test]
+    fn tool_has_type_function() {
+        let t = tool("test_tool", "A test", json!({"x": json!({"type": "string"})}), &["x"]);
+        assert_eq!(t["type"], "function");
+    }
+
+    #[test]
+    fn tool_has_name() {
+        let t = tool("my_tool", "desc", json!({}), &[]);
+        assert_eq!(t["function"]["name"], "my_tool");
+    }
+
+    #[test]
+    fn tool_has_description() {
+        let t = tool("my_tool", "desc", json!({}), &[]);
+        assert_eq!(t["function"]["description"], "desc");
+    }
+
+    #[test]
+    fn tool_has_properties() {
+        let props = json!({"x": json!({"type": "string"})});
+        let t = tool("my_tool", "desc", props.clone(), &[]);
+        assert_eq!(t["function"]["parameters"]["properties"], props);
+    }
+
+    #[test]
+    fn tool_has_required() {
+        let t = tool("my_tool", "desc", json!({"x": json!({"type": "string"})}), &["x"]);
+        assert_eq!(t["function"]["parameters"]["required"][0], "x");
+    }
+
+    #[test]
+    fn tool_required_fields_exist_in_properties() {
+        // Every field in `required` must exist in `properties`
+        let props = json!({
+            "path": {"type": "string"},
+            "content": {"type": "string"},
+            "count": {"type": "integer"}
+        });
+        let t = tool("my_tool", "desc", props.clone(), &["path", "content"]);
+        let props_map = t["function"]["parameters"]["properties"].as_object().unwrap();
+        let required: Vec<&str> = t["function"]["parameters"]["required"]
+            .as_array().unwrap()
+            .iter().filter_map(|v| v.as_str()).collect();
+        for r in required {
+            assert!(props_map.contains_key(r), "required field '{}' not in properties", r);
+        }
+    }
+
+    // ---- tool_defs ----
+
+    #[test]
+    fn tool_defs_returns_array() {
+        let defs = tool_defs();
+        assert!(defs.is_array());
+    }
+
+    #[test]
+    fn tool_defs_each_has_name() {
+        let defs = tool_defs();
+        for item in defs.as_array().unwrap() {
+            assert!(item["function"]["name"].is_string(), "tool missing name");
+        }
+    }
+
+    #[test]
+    fn tool_defs_required_in_properties() {
+        let defs = tool_defs();
+        for item in defs.as_array().unwrap() {
+            let props: &serde_json::Map<String, Value> =
+                item["function"]["parameters"]["properties"].as_object().unwrap();
+            let required: Vec<&str> = item["function"]["parameters"]["required"]
+                .as_array().unwrap()
+                .iter().filter_map(|v| v.as_str()).collect();
+            for r in required {
+                assert!(props.contains_key(r), "required field '{}' not in properties for tool '{}'",
+                    r, item["function"]["name"]);
+            }
+        }
+    }
+
+    #[test]
+    fn tool_defs_has_expected_tools() {
+        let defs = tool_defs();
+        let names: Vec<&str> = defs.as_array().unwrap()
+            .iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"read_file"));
+        assert!(names.contains(&"grep"));
+        assert!(names.contains(&"write_file"));
+        assert!(names.contains(&"edit_file"));
+    }
+
+    // ---- deleg_tool_defs ----
+
+    #[test]
+    fn deleg_tool_defs_returns_array() {
+        let defs = deleg_tool_defs();
+        assert!(defs.is_array());
+    }
+
+    #[test]
+    fn deleg_tool_defs_each_has_name() {
+        let defs = deleg_tool_defs();
+        for item in defs.as_array().unwrap() {
+            assert!(item["function"]["name"].is_string(), "deleg tool missing name");
+        }
+    }
+
+    #[test]
+    fn deleg_tool_defs_required_in_properties() {
+        let defs = deleg_tool_defs();
+        for item in defs.as_array().unwrap() {
+            let props: &serde_json::Map<String, Value> =
+                item["function"]["parameters"]["properties"].as_object().unwrap();
+            let required: Vec<&str> = item["function"]["parameters"]["required"]
+                .as_array().unwrap()
+                .iter().filter_map(|v| v.as_str()).collect();
+            for r in required {
+                assert!(props.contains_key(r), "required field '{}' not in properties for deleg tool '{}'",
+                    r, item["function"]["name"]);
+            }
+        }
+    }
+
+    #[test]
+    fn deleg_tool_defs_has_expected_tools() {
+        let defs = deleg_tool_defs();
+        let names: Vec<&str> = defs.as_array().unwrap()
+            .iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"read_file"));
+        assert!(names.contains(&"local_ask"));
+        assert!(names.contains(&"local_task"));
+        assert!(names.contains(&"handoff_start"));
+    }
+
+    // ---- quality_cases ----
+
+    #[test]
+    fn quality_cases_ids_unique() {
+        let cases = quality_cases();
+        let mut ids: Vec<&str> = cases.iter().map(|(id, _, _)| *id).collect();
+        ids.sort();
+        for i in 1..ids.len() {
+            assert_ne!(ids[i], ids[i - 1], "duplicate quality case ID: '{}'", ids[i]);
+        }
+    }
+
+    #[test]
+    fn quality_cases_non_empty() {
+        let cases = quality_cases();
+        assert!(!cases.is_empty());
+    }
+
+    #[test]
+    fn quality_cases_each_has_name() {
+        let cases = quality_cases();
+        for (name, _, _) in &cases {
+            assert!(!name.is_empty(), "quality case has empty ID");
+        }
+    }
+
+    #[test]
+    fn quality_cases_each_has_prompt() {
+        let cases = quality_cases();
+        for (_, prompt, _) in &cases {
+            assert!(!prompt.is_empty(), "quality case has empty prompt");
+        }
+    }
 }

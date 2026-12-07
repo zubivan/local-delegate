@@ -4,8 +4,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 fn gate(name: &str, slots: usize) -> Gate {
-    let d = std::env::temp_dir().join(format!("ldg-gpu-test-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
+    let d = crate::test_dir(&format!("gpu-{name}"));
     let mut g = Gate::open(&d, slots).unwrap();
     g.poll = Duration::from_millis(20);
     g.report_every = Duration::from_millis(50);

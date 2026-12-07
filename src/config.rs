@@ -97,3 +97,262 @@ impl Config {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a Config with known values (avoids from_env which reads real env).
+    fn cfg() -> Config {
+        Config {
+            ollama: "http://localhost:11434".into(),
+            model: "ld-coder".into(),
+            fast_model: "ld-fast".into(),
+            handoff_model: "ld-handoff".into(),
+            harness: "pi+think-off".into(),
+            max_output: 16000,
+            claude: "/usr/local/bin/claude".into(),
+            compact: "131072".into(),
+            log: None,
+        }
+    }
+
+    // ── resolve ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn resolve_none_returns_model() {
+        let c = cfg();
+        assert_eq!(c.resolve(None), "ld-coder");
+    }
+
+    #[test]
+    fn resolve_empty_string_returns_model() {
+        let c = cfg();
+        assert_eq!(c.resolve(Some("")), "ld-coder");
+    }
+
+    #[test]
+    fn resolve_default_returns_model() {
+        let c = cfg();
+        assert_eq!(c.resolve(Some("default")), "ld-coder");
+    }
+
+    #[test]
+    fn resolve_smart_returns_model() {
+        let c = cfg();
+        assert_eq!(c.resolve(Some("smart")), "ld-coder");
+    }
+
+    #[test]
+    fn resolve_fast_returns_fast_model() {
+        let c = cfg();
+        assert_eq!(c.resolve(Some("fast")), "ld-fast");
+    }
+
+    #[test]
+    fn resolve_handoff_returns_handoff_model() {
+        let c = cfg();
+        assert_eq!(c.resolve(Some("handoff")), "ld-handoff");
+    }
+
+    #[test]
+    fn resolve_raw_tag_passes_through() {
+        let c = cfg();
+        assert_eq!(c.resolve(Some("qwen3.6:35b")), "qwen3.6:35b");
+    }
+
+    #[test]
+    fn resolve_raw_tag_with_colon() {
+        let c = cfg();
+        assert_eq!(c.resolve(Some("model:latest")), "model:latest");
+    }
+
+    #[test]
+    fn resolve_unicode_tag() {
+        let c = cfg();
+        assert_eq!(c.resolve(Some("模型:test")), "模型:test");
+    }
+
+    // ── claude_env ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn claude_env_contains_base_url() {
+        let c = cfg();
+        let env = c.claude_env("ld-coder");
+        let map: std::collections::HashMap<&str, &str> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(map.get("ANTHROPIC_BASE_URL"), Some(&"http://localhost:11434"));
+    }
+
+    #[test]
+    fn claude_env_contains_auth_token() {
+        let c = cfg();
+        let env = c.claude_env("ld-coder");
+        let map: std::collections::HashMap<&str, &str> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(map.get("ANTHROPIC_AUTH_TOKEN"), Some(&"ollama"));
+    }
+
+    #[test]
+    fn claude_env_api_key_is_empty() {
+        let c = cfg();
+        let env = c.claude_env("ld-coder");
+        let map: std::collections::HashMap<&str, &str> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(map.get("ANTHROPIC_API_KEY"), Some(&""));
+    }
+
+    #[test]
+    fn claude_env_sets_model_vars() {
+        let c = cfg();
+        let env = c.claude_env("my-model");
+        let map: std::collections::HashMap<&str, &str> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(map.get("ANTHROPIC_DEFAULT_OPUS_MODEL"), Some(&"my-model"));
+        assert_eq!(map.get("ANTHROPIC_DEFAULT_SONNET_MODEL"), Some(&"my-model"));
+        assert_eq!(map.get("CLAUDE_CODE_SUBAGENT_MODEL"), Some(&"my-model"));
+    }
+
+    #[test]
+    fn claude_env_sets_fast_model_vars() {
+        let c = cfg();
+        let env = c.claude_env("ld-coder");
+        let map: std::collections::HashMap<&str, &str> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(map.get("ANTHROPIC_DEFAULT_HAIKU_MODEL"), Some(&"ld-fast"));
+        assert_eq!(map.get("ANTHROPIC_SMALL_FAST_MODEL"), Some(&"ld-fast"));
+    }
+
+    #[test]
+    fn claude_env_sets_compact_and_max_output() {
+        let c = cfg();
+        let env = c.claude_env("ld-coder");
+        let map: std::collections::HashMap<&str, &str> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(map.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), Some(&"131072"));
+        assert_eq!(map.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS"), Some(&"16000"));
+    }
+
+    #[test]
+    fn claude_env_sets_timeouts() {
+        let c = cfg();
+        let env = c.claude_env("ld-coder");
+        let map: std::collections::HashMap<&str, &str> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(map.get("API_TIMEOUT_MS"), Some(&"300000"));
+        assert_eq!(map.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"), Some(&"1"));
+        assert_eq!(map.get("DISABLE_TELEMETRY"), Some(&"1"));
+    }
+
+    #[test]
+    fn claude_env_has_expected_count() {
+        let c = cfg();
+        let env = c.claude_env("ld-coder");
+        assert_eq!(env.len(), 13);
+    }
+
+    #[test]
+    fn claude_env_uses_custom_ollama_url() {
+        let c = Config {
+            ollama: "http://custom:9999".into(),
+            ..cfg()
+        };
+        let env = c.claude_env("model");
+        let map: std::collections::HashMap<&str, &str> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(map.get("ANTHROPIC_BASE_URL"), Some(&"http://custom:9999"));
+    }
+
+    // ── which ────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn which_finds_existing_binary() {
+        // `sh` should be on every macOS system
+        let result = which("sh");
+        assert!(result.is_some(), "sh should be on PATH");
+        assert!(result.as_ref().unwrap().contains("/bin/sh"));
+    }
+
+    #[test]
+    fn which_returns_path_string() {
+        let result = which("sh");
+        if let Some(p) = result {
+            assert!(p.contains('/'));
+        }
+    }
+
+    #[test]
+    fn which_missing_returns_none() {
+        let result = which("nonexistent_binary_xyz");
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn which_empty_binary_name() {
+        // Edge case: empty string should not find anything
+        let result = which("");
+        assert!(result.is_none());
+    }
+
+    // ── Config struct literal construction ───────────────────────────────────
+
+    #[test]
+    fn config_struct_literal_builds() {
+        let c = Config {
+            ollama: "http://test:1234".into(),
+            model: "test-model".into(),
+            fast_model: "test-fast".into(),
+            handoff_model: "test-handoff".into(),
+            harness: "test-harness".into(),
+            max_output: 8192,
+            claude: "/usr/bin/claude".into(),
+            compact: "65536".into(),
+            log: Some(PathBuf::from("/tmp/test.log")),
+        };
+        assert_eq!(c.ollama, "http://test:1234");
+        assert_eq!(c.model, "test-model");
+        assert_eq!(c.max_output, 8192);
+    }
+
+    // ── resolve edge cases ───────────────────────────────────────────────────
+
+    #[test]
+    fn resolve_multi_byte_unicode() {
+        let c = cfg();
+        // Multi-byte UTF-8 characters should pass through without byte-slicing issues
+        let result = c.resolve(Some("🦀rust-model"));
+        assert_eq!(result, "🦀rust-model");
+    }
+
+    #[test]
+    fn resolve_whitespace_tag() {
+        let c = cfg();
+        // Whitespace is not a recognized alias, so it should pass through as-is
+        let result = c.resolve(Some("  "));
+        assert_eq!(result, "  ");
+    }
+
+    #[test]
+    fn resolve_long_tag() {
+        let c = cfg();
+        let long_tag = "model-with-many-parts:tag:and:version:123";
+        assert_eq!(c.resolve(Some(long_tag)), long_tag);
+    }
+
+    // ── log safety in tests ──────────────────────────────────────────────────
+
+    #[test]
+    fn log_with_none_path_is_noop() {
+        let c = cfg();
+        // When log is None, log should not write anything
+        c.log(serde_json::json!({"event": "test"}));
+        // No panic, no file written — just returns
+    }
+
+    #[test]
+    fn log_with_path_appends_jsonl() {
+        let tmp = std::env::temp_dir().join(format!("ldg-config-log-{}", std::process::id()));
+        let c = Config {
+            log: Some(tmp.clone()),
+            ..cfg()
+        };
+        c.log(serde_json::json!({"test": true}));
+        // Read back and verify
+        let content = std::fs::read_to_string(&tmp).unwrap_or_default();
+        assert!(content.contains("\"test\": true") || content.contains("\"test\":true"));
+        // Clean up
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

@@ -94,6 +94,10 @@ then `batch_merge` and `batch_done`. Re-delegate or fix failed ones yourself.
   `status=success` only means the worker stopped on its own. `max_turns` and `timeout` mean the work is unverified.
   `preflight_failed` means no worker started because dependencies aren't available offline: run the fix it names
   (e.g. `cargo fetch`), then delegate again. `gpu_busy` means the GPU queue was full for longer than `gpu_wait_s`.
+- `status=question`: the worker stopped to ask about a decision the task left open (its edits are in place). Answer
+  in a sentence with `local_task {continue: <id>, answer: "..."}`, or `answer: "default"` to accept its stated
+  default. If the question shows the task itself was underspecified, rewrite the task and start over instead.
+  Check `ASSUMED:` lines in any report: those are choices the worker made on its own.
 - While a task runs, `local_status` (or `ldg status`) shows its current step, and the result names its step log.
   If a delegation went wrong in a way worth preventing, look at its transcript (`ldg transcripts --failed`) and use
   the `analyze-delegations` skill.

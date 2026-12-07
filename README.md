@@ -153,7 +153,7 @@ entirely. `gpu_wait_s` controls the timeout.
 150k tokens of attachments). Use it to summarise logs, explain modules, do first-pass reviews, draft docs,
 or extract JSON.
 
-**`local_task`** `{task, cwd, mode: read|edit, allow_commands?, sandbox?, max_turns?, timeout_s?, harness?}`: runs a
+**`local_task`** `{task, cwd, mode: read|edit, allow_commands?, sandbox?, max_turns?, timeout_s?, harness?, verify?}` or `{continue, answer}`: runs a
 worker agent on the local model. The default harness is **pi with thinking off** (`pi+think-off`), which matched
 Claude Code's pass rate in a third to half the time ([docs/harnesses.md](docs/harnesses.md)). With
 `harness: "claude"` (or when pi isn't set up) it spawns `claude --bare -p --model ld-coder` against Ollama instead.
@@ -183,6 +183,15 @@ Either way there is no home-grown agent loop to maintain.
 worker stops, quotes their output in the result, and on failure starts a fresh worker with the failure (`retries`,
 default 1). `status=success` then means verified; otherwise `verify_failed`. A worker that ended with `max_turns`,
 `timeout` or `stuck` is not retried: in a 42-task run only 1 of 7 such retries passed. Give it what it lacked instead.
+
+**A worker can ask.** A `local_task` worker blocked by a decision the task leaves open, where a wrong guess would
+waste the work, ends its report with `QUESTION: …` and `DEFAULT: …`. The result then has `status=question`, the
+question, its default, the verification of the state so far and a task id. `local_task {continue: <id>, answer: "…"}`
+(CLI `ldg task --continue <id> --answer …`; `"default"` = go on with its default) starts a fresh worker on the same
+files with the original task, every question and answer so far and its previous report. Asking ends the attempt, so
+nothing holds the GPU while the parent thinks. Up to 2 questions per task; after that, and in batch and handoff
+workers (where nobody answers yet), workers decide and list each choice as `ASSUMED: …`, which `batch_status
+task=<id>` shows. A question asked again after its answer stops the task (`stuck`). Design: [docs/ask-parent.md](docs/ask-parent.md).
 
 **Stuck workers are stopped.** If 8 of the last 10 tool calls are near-identical with no file edits (inline-code
 experiments such as `node -e` count as one command), or the same error repeats 4 times in 8 calls with no edit, ldg

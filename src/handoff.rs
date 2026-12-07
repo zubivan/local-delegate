@@ -483,6 +483,12 @@ pub(crate) fn verify(wt: &Path, cmds: &[String], tools: &crate::tools::Tools) ->
     (all, out)
 }
 
+/// Verification output for an edit task whose worker changed no file: it may have stopped after announcing the
+/// work ("Let me write the tests") rather than doing it. Then passing checks prove nothing, so the attempt fails.
+pub(crate) const NO_CHANGES: &str = "NO CHANGES: this is an edit task, but the attempt left every file as it was \
+(the checks passing proves nothing about this task). Do the work the task asks for: make the edits with your tools, \
+then run the checks.";
+
 /// Build artifacts that must never land in a handoff commit, even in repos without a .gitignore.
 /// Written per run and combined with the user's global excludes file (which core.excludesFile overrides).
 pub(crate) fn artifact_excludes(run: &Path) -> PathBuf {
@@ -568,10 +574,11 @@ YOUR TASK — {}: {}\n{}\n\nACCEPTANCE: {}\nDo only this task; later tasks will 
         let (mut turns, mut secs) = (0u64, 0f64);
         let mut restored: Option<u64> = None;
         let mut ended: Vec<String> = vec![];
+        let baseline = if t.mode == "read" { None } else { crate::checkpoint::capture(&wt, Some(&artifact_excludes(run))) };
         // Retry only a worker that finished on its own and was wrong: then the quoted failure is new information.
         // After max_turns, timeout or stuck the same spec fails the same way (handoff 20261206-211837: 1 of 7 such
         // retries passed, ~1.5 h of GPU); the frontier model has to change the spec or do it.
-        while attempts < 2 && !ok && ended.last().is_none_or(|e| e == "success") {
+        while attempts < 2 && !ok && ended.last().is_none_or(|e| crate::delegate::retryable(e)) {
             attempts += 1;
             let prompt = if attempts == 1 { base_prompt.clone() } else {
                 format!("{base_prompt}\n\nA PREVIOUS ATTEMPT AT THIS TASK DID NOT PASS. Its report:\n{last_report}\n\n\
@@ -592,7 +599,10 @@ find the root cause and fix it.")
             let quoted: String = o.result.trim().lines().map(|l| format!("> {l}\n")).collect();
             journal(run, &format!("\n## {} {} — attempt {attempts} ({} turns, {:.0}s, {})\n\n{quoted}",
                                   t.id, t.title, o.turns, o.secs, o.status));
-            (ok, vout) = if t.mode == "read" { (o.status == "success", String::new()) } else { verify(&wt, &checks, &tools) };
+            (ok, vout) = if t.mode == "read" { (o.status == "success", String::new()) }
+                else if baseline.is_some() && crate::checkpoint::capture(&wt, Some(&artifact_excludes(run))) == baseline {
+                    (false, NO_CHANGES.to_string())
+                } else { verify(&wt, &checks, &tools) };
             crate::progress::annotate(&o.transcript, json!({"type": "ldg_grade", "source": "handoff verify",
                                                             "passed": ok, "output": vout.chars().take(4000).collect::<String>()}));
             // the worker may have passed the checks earlier and broken them later: keep that earlier state

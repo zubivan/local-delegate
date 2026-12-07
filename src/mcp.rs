@@ -48,10 +48,15 @@ it may run only the command prefixes listed in allow_commands. Returns its final
 report plus git status/diffstat of what changed. Use for well-specified, verifiable work: codebase exploration \
 questions, mechanical refactors, writing tests until they pass, fixing lint/type errors, applying a pattern \
 across files. Give a crisp task with acceptance criteria and a verification command; review the diff \
-afterwards. Takes from tens of seconds to several minutes. Prefer a clean git tree so changes are easy to review. If other local work holds the GPU, the task waits in a machine-wide queue (progress messages say so); status gpu_busy if it waited longer than gpu_wait_s.",
+afterwards. Takes from tens of seconds to several minutes. Prefer a clean git tree so changes are easy to review. If other local work holds the GPU, the task waits in a machine-wide queue (progress messages say so); status gpu_busy if it waited longer than gpu_wait_s. \
+A worker blocked by a decision the task leaves open may stop and ask: status question, with its question, its default \
+and a task id. Answer by calling local_task with continue=<id> and answer (\"default\" = go on with its default): a fresh \
+worker continues on the same files. If the question shows the task was underspecified, rewrite the task instead.",
             "inputSchema": {"type": "object", "properties": {
-                "task": {"type": "string", "description": "Complete instructions including acceptance criteria."},
-                "cwd": {"type": "string", "description": "Absolute working directory; edits are confined here."},
+                "task": {"type": "string", "description": "Complete instructions including acceptance criteria. Required unless continue is given."},
+                "cwd": {"type": "string", "description": "Absolute working directory; edits are confined here. Required unless continue is given."},
+                "continue": {"type": "string", "description": "Task id from a result with status question: continue that task (same task, cwd and settings) with `answer`."},
+                "answer": {"type": "string", "description": "With continue: the answer to the worker's question, or \"default\" to let it go on with its stated default."},
                 "mode": {"type": "string", "enum": ["read", "edit"], "description": "Default 'read'."},
                 "allow_commands": {"type": "array", "items": {"type": "string"},
                                    "description": "Shell command prefixes the worker may run."},
@@ -62,10 +67,10 @@ afterwards. Takes from tens of seconds to several minutes. Prefer a clean git tr
                 "timeout_s": {"type": "integer", "description": "Default 900, max 1800."},
                 "system": {"type": "string", "description": "Extra instructions appended to the worker's system prompt."},
                 "gpu_wait_s": {"type": "integer", "description": "Max seconds to wait for the machine-wide GPU queue (default 3600)."},
-                "verify": {"type": "array", "items": {"type": "string"}, "description": "Commands ldg runs itself in cwd after the worker stops (not sandboxed). The result says whether they passed and quotes their output; status=success then means verified, verify_failed otherwise. Recommended for every edit task. (Other statuses: max_turns, timeout, stuck = stopped by ldg after near-identical commands or the same error repeating without edits, preflight_failed, gpu_busy.)"},
+                "verify": {"type": "array", "items": {"type": "string"}, "description": "Commands ldg runs itself in cwd after the worker stops (not sandboxed). The result says whether they passed and quotes their output; status=success then means verified, verify_failed otherwise. Recommended for every edit task. (Other statuses: question (see above), max_turns, timeout, stuck = stopped by ldg after near-identical commands or the same error repeating without edits, preflight_failed, gpu_busy.)"},
                 "tools": {"type": "object", "description": "Tooling you provide to the sandboxed worker (ldg ships none): {\"path\": [dirs put first on PATH, relative to cwd], \"env\": {\"KEY\": \"value\"}, \"writable\": [extra dirs the worker may write]}. Applies to verify commands too. Merged with ~/.config/ldg/tools.json. local_status lists the limits."},
                 "retries": {"type": "integer", "description": "With verify: fresh attempts after a failed verification, each given the failure output (default 1, max 3). Only a worker that finished on its own is retried: after max_turns, timeout or stuck the same task would fail the same way. If the worker passed the checks earlier and broke them later, ldg restores that passing state."}
-            }, "required": ["task", "cwd"]}
+            }, "required": []}
         },
         {
             "name": "local_status",
@@ -170,26 +175,33 @@ first conflict and says which task it was. Review the diffs first (git diff <bas
     ])
 }
 
-fn cwd(a: &Value) -> std::path::PathBuf {
-    a["cwd"].as_str().map(Into::into).unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+/// The `cwd` argument, required by every tool that uses it. No fallback to the server's own directory: that is
+/// whatever directory the client started it in, and a status or merge there could act on the wrong repository.
+fn cwd(a: &Value) -> Result<std::path::PathBuf> {
+    match a["cwd"].as_str().map(str::trim) {
+        Some(c) if !c.is_empty() => Ok(c.into()),
+        _ => anyhow::bail!("`cwd` is required: the absolute path of the repository"),
+    }
 }
 
 fn handoff_start(cfg: &Config, a: &Value) -> Result<String> {
     let plan_text = match (a["plan"].as_str(), a["plan_path"].as_str()) {
         (Some(p), _) => p.to_string(),
-        (None, Some(path)) => std::fs::read_to_string(cwd(a).join(path))?,
+        (None, Some(path)) => std::fs::read_to_string(cwd(a)?.join(path))?,
         _ => anyhow::bail!("give `plan` or `plan_path`"),
     };
-    handoff::start(cfg, handoff::StartOpts { plan_text, cwd: &cwd(a), model: a["model"].as_str().map(String::from),
+    handoff::start(cfg, handoff::StartOpts { plan_text, cwd: &cwd(a)?, model: a["model"].as_str().map(String::from),
                                              in_place: false, foreground: false })
 }
 
-fn handle(cfg: &Arc<Config>, msg: Value) {
+/// The reply to a request that is answered at once (everything but tools/call), or None: a notification, or
+/// tools/call (answered later by `call_tool` on its own thread).
+fn respond(msg: &Value) -> Option<Value> {
     let id = msg.get("id").cloned();
-    let method = msg["method"].as_str().unwrap_or("").to_string();
+    let method = msg["method"].as_str().unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(json!({}));
-    match method.as_str() {
-        "initialize" => send(&json!({"jsonrpc": "2.0", "id": id, "result": {
+    let result = match method {
+        "initialize" => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "local-delegate", "version": env!("CARGO_PKG_VERSION")},
@@ -200,55 +212,70 @@ instead of many local_task calls. The local model can see images: a local_task w
 its read tool sees the picture, so visual output can be checked by rendering it (coarse checks; review taste yourself). \
 Before your session's context or usage budget runs out, hand the remaining work \
 off with handoff_start; when a session starts with unreviewed handoff runs, call handoff_status first."
-        }})),
-        "tools/list" => send(&json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools()}})),
-        "tools/call" => {
-            let cfg = Arc::clone(cfg);
-            std::thread::spawn(move || {
-                let name = params["name"].as_str().unwrap_or("").to_string();
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let token = params["_meta"]["progressToken"].clone();
-                let n = AtomicU64::new(0);
-                let notify = |message: String| {
-                    let k = n.fetch_add(1, Ordering::Relaxed) + 1;
-                    send(&json!({"jsonrpc": "2.0", "method": "notifications/progress",
-                                 "params": {"progressToken": token, "progress": k, "message": message}}));
-                };
-                let progress: delegate::Progress = if token.is_null() { None } else { Some(&notify) };
-                let r = match name.as_str() {
-                    "local_ask" => delegate::ask(&cfg, &args, progress),
-                    "local_task" => {
-                        let mut args = args.clone();
-                        args["_source"] = "mcp".into();
-                        delegate::task(&cfg, &args, progress)
-                    }
-                    "local_status" => delegate::status(&cfg),
-                    "handoff_start" => handoff_start(&cfg, &args),
-                    "handoff_status" => handoff::status(&cwd(&args), args["run"].as_str()),
-                    "batch_start" => batch::start(&cfg, &args),
-                    "batch_status" => batch::status(&cwd(&args), args["batch"].as_str(), args["task"].as_str()),
-                    "batch_merge" => batch::merge(&cwd(&args), args["batch"].as_str(),
-                        &args["tasks"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect::<Vec<_>>()),
-                    "batch_stop" => batch::stop(&cwd(&args), args["batch"].as_str()),
-                    "batch_done" => batch::done(&cwd(&args), args["batch"].as_str(), args["delete_branches"].as_bool().unwrap_or(false)),
-                    "handoff_done" => handoff::done(&cwd(&args), args["run"].as_str(),
-                                                    args["delete_branch"].as_bool().unwrap_or(false)),
-                    other => Err(anyhow::anyhow!("unknown tool {other}")),
-                };
-                let result = match r {
-                    Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
-                    Err(e) => json!({"content": [{"type": "text", "text": format!("{name} failed: {e:#}")}],
-                                     "isError": true}),
-                };
-                send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
-            });
-        }
-        "ping" => send(&json!({"jsonrpc": "2.0", "id": id, "result": {}})),
-        m if id.is_some() && !m.starts_with("notifications/") => send(&json!({
+        }),
+        "tools/list" => json!({"tools": tools()}),
+        "ping" => json!({}),
+        "tools/call" => return None,
+        m if id.is_some() && !m.starts_with("notifications/") => return Some(json!({
             "jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("method not found: {m}")}
         })),
-        _ => {}
+        _ => return None,
+    };
+    id.as_ref()?; // a notification gets no reply
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+/// Run one tool and build its tools/call result (errors become an isError result, never a JSON-RPC error).
+fn call_tool(cfg: &Config, name: &str, args: &Value, progress: delegate::Progress) -> Value {
+    let r = match name {
+        "local_ask" => delegate::ask(cfg, args, progress),
+        "local_task" => {
+            let mut args = args.clone();
+            args["_source"] = "mcp".into();
+            delegate::task(cfg, &args, progress)
+        }
+        "local_status" => delegate::status(cfg),
+        "handoff_start" => handoff_start(cfg, args),
+        "handoff_status" => cwd(args).and_then(|c| handoff::status(&c, args["run"].as_str())),
+        "batch_start" => batch::start(cfg, args),
+        "batch_status" => cwd(args).and_then(|c| batch::status(&c, args["batch"].as_str(), args["task"].as_str())),
+        "batch_merge" => cwd(args).and_then(|c| batch::merge(&c, args["batch"].as_str(),
+            &args["tasks"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect::<Vec<_>>())),
+        "batch_stop" => cwd(args).and_then(|c| batch::stop(&c, args["batch"].as_str())),
+        "batch_done" => cwd(args).and_then(|c| batch::done(&c, args["batch"].as_str(), args["delete_branches"].as_bool().unwrap_or(false))),
+        "handoff_done" => cwd(args).and_then(|c| handoff::done(&c, args["run"].as_str(), args["delete_branch"].as_bool().unwrap_or(false))),
+        other => Err(anyhow::anyhow!("unknown tool {other}")),
+    };
+    match r {
+        Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
+        Err(e) => json!({"content": [{"type": "text", "text": format!("{name} failed: {e:#}")}], "isError": true}),
     }
+}
+
+fn handle(cfg: &Arc<Config>, msg: Value) {
+    if let Some(reply) = respond(&msg) {
+        return send(&reply);
+    }
+    if msg["method"] != "tools/call" {
+        return;
+    }
+    let id = msg.get("id").cloned();
+    let params = msg.get("params").cloned().unwrap_or(json!({}));
+    let cfg = Arc::clone(cfg);
+    std::thread::spawn(move || {
+        let name = params["name"].as_str().unwrap_or("").to_string();
+        let args = params.get("arguments").cloned().unwrap_or(json!({}));
+        let token = params["_meta"]["progressToken"].clone();
+        let n = AtomicU64::new(0);
+        let notify = |message: String| {
+            let k = n.fetch_add(1, Ordering::Relaxed) + 1;
+            send(&json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                         "params": {"progressToken": token, "progress": k, "message": message}}));
+        };
+        let progress: delegate::Progress = if token.is_null() { None } else { Some(&notify) };
+        let result = call_tool(&cfg, &name, &args, progress);
+        send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    });
 }
 
 pub fn serve(cfg: Config) -> Result<()> {
@@ -266,4 +293,656 @@ pub fn serve(cfg: Config) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use std::collections::HashSet;
+
+    // ── helpers ───────────────────────────────────────────────────────────────
+
+    /// Build a Config with known values (avoids from_env which reads real env).
+    fn cfg() -> Config {
+        Config {
+            ollama: "http://localhost:11434".into(),
+            model: "ld-coder".into(),
+            fast_model: "ld-fast".into(),
+            handoff_model: "ld-handoff".into(),
+            harness: "pi+think-off".into(),
+            max_output: 16000,
+            claude: "/usr/local/bin/claude".into(),
+            compact: "131072".into(),
+            log: None,
+        }
+    }
+
+    // ── tools() ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn tools_returns_array() {
+        let t = tools();
+        assert!(t.is_array(), "tools() must return an array");
+    }
+
+    #[test]
+    fn tools_has_expected_count() {
+        let t = tools();
+        // Count: local_ask, local_task, local_status, handoff_start, handoff_status,
+        // batch_start, batch_status, batch_merge, batch_stop, batch_done, handoff_done
+        assert_eq!(t.as_array().unwrap().len(), 11);
+    }
+
+    #[test]
+    fn tools_each_has_name_and_description() {
+        let t = tools();
+        for item in t.as_array().unwrap() {
+            assert!(item["name"].is_string(), "tool must have name");
+            assert!(item["description"].is_string(), "tool must have description");
+            assert!(!item["name"].as_str().unwrap().is_empty(), "tool name must not be empty");
+            assert!(
+                !item["description"].as_str().unwrap().is_empty(),
+                "tool description must not be empty"
+            );
+        }
+    }
+
+    #[test]
+    fn tools_each_has_object_input_schema() {
+        let t = tools();
+        for item in t.as_array().unwrap() {
+            let schema = &item["inputSchema"];
+            assert_eq!(schema["type"].as_str().unwrap(), "object");
+            assert!(schema["properties"].is_object());
+        }
+    }
+
+    #[test]
+    fn tools_required_entries_exist_in_properties() {
+        let t = tools();
+        for item in t.as_array().unwrap() {
+            let schema = &item["inputSchema"];
+            let props = schema["properties"].as_object().unwrap();
+            if let Some(req) = schema["required"].as_array() {
+                for name in req {
+                    assert!(
+                        props.contains_key(name.as_str().unwrap()),
+                        "required entry '{}' not found in properties",
+                        name.as_str().unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tools_names_are_unique() {
+        let t = tools();
+        let names: Vec<&str> = t
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        let unique: HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            names.len(),
+            "duplicate tool names found"
+        );
+    }
+
+    #[test]
+    fn tools_names_match_call_tool_handlers() {
+        // Collect every tool name from tools()
+        let t = tools();
+        let tool_names: HashSet<&str> = t
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+
+        // Collect every name that call_tool handles by reading the match arms.
+        // We verify this by checking that for each tool name, calling call_tool
+        // does NOT return the "unknown tool" error.
+        let c = cfg();
+        for name in &tool_names {
+            let result = call_tool(&c, name, &json!({}), None);
+            // The result must not be an "unknown tool" error
+            let text = result["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                !text.contains("unknown tool"),
+                "Tool '{}' is not handled by call_tool",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn tools_list_contains_expected_names() {
+        let t = tools();
+        let names: HashSet<&str> = t
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        // Verify all expected tools are present
+        assert!(names.contains("local_ask"));
+        assert!(names.contains("local_task"));
+        assert!(names.contains("local_status"));
+        assert!(names.contains("handoff_start"));
+        assert!(names.contains("handoff_status"));
+        assert!(names.contains("batch_start"));
+        assert!(names.contains("batch_status"));
+        assert!(names.contains("batch_merge"));
+        assert!(names.contains("batch_stop"));
+        assert!(names.contains("batch_done"));
+        assert!(names.contains("handoff_done"));
+    }
+
+    #[test]
+    fn tools_schema_properties_match_required() {
+        let t = tools();
+        for item in t.as_array().unwrap() {
+            let schema = &item["inputSchema"];
+            let props = schema["properties"].as_object().unwrap();
+            if let Some(req) = schema["required"].as_array() {
+                for name in req {
+                    let key = name.as_str().unwrap();
+                    assert!(
+                        props.contains_key(key),
+                        "required: '{}' missing from properties",
+                        key
+                    );
+                    // Also verify the property has a type
+                    let prop = &props[key];
+                    assert!(prop["type"].is_string(), "property '{}' must have type",
+                        key);
+                }
+            }
+        }
+    }
+
+    // ── respond() ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn respond_initialize_echoes_protocol_version() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-01-01"},
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        assert_eq!(
+            reply["result"]["protocolVersion"].as_str().unwrap(),
+            "2025-01-01"
+        );
+    }
+
+    #[test]
+    fn respond_initialize_default_protocol_version() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        assert_eq!(
+            reply["result"]["protocolVersion"].as_str().unwrap(),
+            "2025-06-18"
+        );
+    }
+
+    #[test]
+    fn respond_initialize_has_server_info() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        assert!(reply["result"]["serverInfo"]["name"].is_string());
+        assert_eq!(reply["result"]["serverInfo"]["name"].as_str().unwrap(), "local-delegate");
+        assert!(reply["result"]["serverInfo"]["version"].is_string());
+    }
+
+    #[test]
+    fn respond_initialize_has_instructions() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        let instructions = reply["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.len() > 10, "instructions should be meaningful");
+        assert!(instructions.contains("local model"));
+    }
+
+    #[test]
+    fn respond_initialize_has_capabilities_tools() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        assert!(reply["result"]["capabilities"]["tools"].is_object());
+    }
+
+    #[test]
+    fn respond_tools_list_returns_tools() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "tools/list",
+            "id": 2
+        });
+        let reply = respond(&msg).unwrap();
+        assert!(reply["result"]["tools"].is_array());
+        assert!(reply["result"]["tools"].as_array().unwrap().len() > 0);
+    }
+
+    #[test]
+    fn respond_ping_returns_empty_result() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "ping",
+            "id": 3
+        });
+        let reply = respond(&msg).unwrap();
+        assert!(reply["result"].is_object());
+        assert!(reply["result"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn respond_unknown_method_returns_error_32601() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "nonexistent",
+            "id": 4
+        });
+        let reply = respond(&msg).unwrap();
+        assert_eq!(reply["error"]["code"].as_i64().unwrap(), -32601);
+        assert!(reply["error"]["message"].as_str().unwrap().contains("nonexistent"));
+    }
+
+    #[test]
+    fn respond_unknown_method_preserves_id() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "unknown_method",
+            "id": "my-id"
+        });
+        let reply = respond(&msg).unwrap();
+        assert_eq!(reply["id"].as_str().unwrap(), "my-id");
+    }
+
+    #[test]
+    fn respond_notification_returns_none() {
+        // A message without "id" is a notification — no reply expected
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/didChangeCapabilities"
+        });
+        assert!(respond(&msg).is_none());
+    }
+
+    #[test]
+    fn respond_initialize_without_id_returns_none() {
+        // initialize is normally a request, but without id it becomes a notification
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "params": {}
+        });
+        assert!(respond(&msg).is_none());
+    }
+
+    #[test]
+    fn respond_tools_call_returns_none() {
+        // tools/call is handled asynchronously, not by respond
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": "local_ask", "arguments": {}}
+        });
+        assert!(respond(&msg).is_none());
+    }
+
+    #[test]
+    fn respond_string_id_is_echoed() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "ping",
+            "id": "string-id-123"
+        });
+        let reply = respond(&msg).unwrap();
+        assert_eq!(reply["id"].as_str().unwrap(), "string-id-123");
+    }
+
+    #[test]
+    fn respond_number_id_is_echoed() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "ping",
+            "id": 42
+        });
+        let reply = respond(&msg).unwrap();
+        assert_eq!(reply["id"].as_i64().unwrap(), 42);
+    }
+
+    #[test]
+    fn respond_unknown_method_with_string_id() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "some_method",
+            "id": "abc"
+        });
+        let reply = respond(&msg).unwrap();
+        assert_eq!(reply["error"]["code"].as_i64().unwrap(), -32601);
+        assert_eq!(reply["id"].as_str().unwrap(), "abc");
+    }
+
+    #[test]
+    fn respond_notification_for_unknown_method_returns_none() {
+        // Unknown method without id → notification → None
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "totally_unknown"
+        });
+        assert!(respond(&msg).is_none());
+    }
+
+    #[test]
+    fn respond_tools_call_notification_returns_none() {
+        // tools/call without id is also None
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "tools/call"
+        });
+        assert!(respond(&msg).is_none());
+    }
+
+    #[test]
+    fn respond_initialize_with_string_protocol_version() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "params": {"protocolVersion": "custom-version"},
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        assert_eq!(reply["result"]["protocolVersion"].as_str().unwrap(), "custom-version");
+    }
+
+    #[test]
+    fn respond_empty_params_initialize() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "params": {},
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        assert!(reply["result"]["serverInfo"]["name"].is_string());
+    }
+
+    // ── call_tool() ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn call_tool_unknown_name_returns_error() {
+        let c = cfg();
+        let result = call_tool(&c, "nonexistent_tool", &json!({}), None);
+        assert!(result["isError"].as_bool().unwrap_or(false));
+        let text = result["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("nonexistent_tool"));
+        assert!(text.contains("unknown tool"));
+    }
+
+    #[test]
+    fn call_tool_unknown_name_has_is_error_true() {
+        let c = cfg();
+        let result = call_tool(&c, "totally_unknown", &json!({}), None);
+        assert_eq!(result["isError"].as_bool().unwrap_or(false), true);
+    }
+
+    #[test]
+    fn call_tool_unknown_name_contains_tool_name() {
+        let c = cfg();
+        let result = call_tool(&c, "my_tool_xyz", &json!({}), None);
+        let text = result["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("my_tool_xyz"));
+    }
+
+    #[test]
+    fn call_tool_handoff_status_non_git_repo_returns_error() {
+        let c = cfg();
+        let tmp = std::env::temp_dir()
+            .join(format!("ldg-mcp-test-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let args = json!({"cwd": tmp.to_str().unwrap()});
+        let result = call_tool(&c, "handoff_status", &args, None);
+        assert!(result["isError"].as_bool().unwrap_or(false));
+        // Should not panic
+        let _ = result["content"][0]["text"].as_str().unwrap_or("");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn call_tool_batch_status_non_git_repo_returns_error() {
+        let c = cfg();
+        let tmp = std::env::temp_dir()
+            .join(format!("ldg-mcp-test-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let args = json!({"cwd": tmp.to_str().unwrap()});
+        let result = call_tool(&c, "batch_status", &args, None);
+        assert!(result["isError"].as_bool().unwrap_or(false));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn call_tool_handoff_status_non_git_no_panic() {
+        let c = cfg();
+        let tmp = std::env::temp_dir()
+            .join(format!("ldg-mcp-test-handoff-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let args = json!({"cwd": tmp.to_str().unwrap()});
+        // Must not panic
+        let result = call_tool(&c, "handoff_status", &args, None);
+        assert!(result["isError"].as_bool().unwrap_or(false));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn call_tool_batch_status_non_git_no_panic() {
+        let c = cfg();
+        let tmp = std::env::temp_dir()
+            .join(format!("ldg-mcp-test-batch-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let args = json!({"cwd": tmp.to_str().unwrap()});
+        let result = call_tool(&c, "batch_status", &args, None);
+        assert!(result["isError"].as_bool().unwrap_or(false));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn call_tool_handoff_status_missing_cwd_returns_error() {
+        let c = cfg();
+        let args = json!({});
+        let result = call_tool(&c, "handoff_status", &args, None);
+        assert!(result["isError"].as_bool().unwrap_or(false));
+    }
+
+    #[test]
+    fn call_tool_handoff_status_empty_cwd_returns_error() {
+        let c = cfg();
+        let args = json!({"cwd": ""});
+        let result = call_tool(&c, "handoff_status", &args, None);
+        // Empty cwd falls back to current_dir which is a real dir but not a git repo
+        assert!(result["isError"].as_bool().unwrap_or(false));
+    }
+
+    #[test]
+    fn respond_tools_list_has_expected_tools_count() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "tools/list",
+            "id": 10
+        });
+        let reply = respond(&msg).unwrap();
+        let tools_arr = &reply["result"]["tools"];
+        assert!(tools_arr.is_array());
+        let tools = tools_arr.as_array().unwrap();
+        assert_eq!(tools.len(), 11);
+    }
+
+    #[test]
+    fn respond_initialize_returns_jsonrpc_200() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        assert_eq!(reply["jsonrpc"].as_str().unwrap(), "2.0");
+    }
+
+    #[test]
+    fn respond_tools_list_returns_jsonrpc_200() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "tools/list",
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        assert_eq!(reply["jsonrpc"].as_str().unwrap(), "2.0");
+    }
+
+    #[test]
+    fn respond_ping_returns_jsonrpc_200() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "ping",
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        assert_eq!(reply["jsonrpc"].as_str().unwrap(), "2.0");
+    }
+
+    #[test]
+    fn respond_unknown_method_has_jsonrpc_200() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "unknown_method",
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        assert_eq!(reply["jsonrpc"].as_str().unwrap(), "2.0");
+    }
+
+    #[test]
+    fn respond_unknown_method_message_contains_method_name() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "xyz_abc",
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        assert!(reply["error"]["message"].as_str().unwrap().contains("xyz_abc"));
+    }
+
+    #[test]
+    fn respond_tools_call_no_id_returns_none() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {}
+        });
+        assert!(respond(&msg).is_none());
+    }
+
+    #[test]
+    fn respond_empty_message_defaults_to_none() {
+        let msg = json!({});
+        assert!(respond(&msg).is_none());
+    }
+
+    #[test]
+    fn respond_message_without_method_returns_error() {
+        // A message with id but no method defaults to "" which triggers the error branch
+        let msg = json!({"id": 1});
+        let reply = respond(&msg).unwrap();
+        assert_eq!(reply["error"]["code"].as_i64().unwrap(), -32601);
+    }
+
+    #[test]
+    fn respond_message_without_id_and_method_returns_none() {
+        // A message with neither id nor method is a notification → None
+        let msg = json!({"jsonrpc": "2.0"});
+        assert!(respond(&msg).is_none());
+    }
+
+    #[test]
+    fn respond_tools_call_with_id_returns_none() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "id": 42,
+            "params": {}
+        });
+        assert!(respond(&msg).is_none());
+    }
+
+    #[test]
+    fn respond_initialize_protocol_version_empty_string() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "params": {"protocolVersion": ""},
+            "id": 1
+        });
+        let reply = respond(&msg).unwrap();
+        // Empty string is truthy for as_str() so unwrap_or returns ""
+        assert_eq!(reply["result"]["protocolVersion"].as_str().unwrap(), "");
+    }
+
+    #[test]
+    fn call_tool_handoff_status_with_nonexistent_path() {
+        let c = cfg();
+        let args = json!({"cwd": "/nonexistent/path/that/does/not/exist"});
+        let result = call_tool(&c, "handoff_status", &args, None);
+        assert!(result["isError"].as_bool().unwrap_or(false));
+    }
+
+    #[test]
+    fn call_tool_handoff_status_with_valid_cwd_no_run_returns_error() {
+        // A valid git repo with no handoff runs
+        let tmp = std::env::temp_dir()
+            .join(format!("ldg-mcp-test-git-repo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let g = |a: &[&str]| {
+            std::process::Command::new("git")
+                .args(a)
+                .current_dir(&tmp)
+                .output()
+                .unwrap();
+        };
+        g(&["init", "-q"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+
+        let args = json!({"cwd": tmp.to_str().unwrap()});
+        let result = call_tool(&cfg(), "handoff_status", &args, None);
+        // Should error because no handoff runs exist
+        assert!(result["isError"].as_bool().unwrap_or(false));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

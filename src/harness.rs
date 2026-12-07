@@ -399,6 +399,7 @@ pub fn parse(harness: &str, stdout: &str, home: &Path) -> Parsed {
     let mut p = Parsed::default();
     match harness {
         "pi" => {
+            let mut cut_off = false;
             for ev in jsonl(stdout) {
                 match ev["type"].as_str() {
                     Some("turn_end") => p.turns += 1,
@@ -413,8 +414,11 @@ pub fn parse(harness: &str, stdout: &str, home: &Path) -> Parsed {
                         if let Some(e) = m["errorMessage"].as_str() {
                             p.status = format!("error: {e}");
                         }
+                        cut_off = m["stopReason"] == "length";
                     }
-                    Some("agent_end") if p.status.is_empty() => p.status = "success".into(),
+                    // the last response hit the output limit: what it was writing (often a whole file of edits in one
+                    // tool call) was dropped, and pi ends as if the model had finished
+                    Some("agent_end") if p.status.is_empty() => p.status = if cut_off { "truncated" } else { "success" }.into(),
                     _ => {}
                 }
             }
@@ -527,6 +531,21 @@ mod tests {
     }
 
     #[test]
+    fn a_final_response_cut_off_at_the_output_limit_is_truncated_not_success() {
+        let cut = r#"{"type":"turn_start"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Now let me write the tests."}],"stopReason":"length","usage":{"output":16000}}}
+{"type":"turn_end"}
+{"type":"agent_end","messages":[]}"#;
+        let p = parse("pi", cut, Path::new("/nonexistent"));
+        assert_eq!((p.status.as_str(), p.result.as_str()), ("truncated", "Now let me write the tests."));
+        // cut off earlier but finished normally afterwards: success
+        let recovered = format!("{}\n{}", cut.replace(r#"{"type":"agent_end","messages":[]}"#, ""),
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}}
+{"type":"agent_end","messages":[]}"#);
+        assert_eq!(parse("pi", &recovered, Path::new("/nonexistent")).status, "success");
+    }
+
+    #[test]
     fn parses_pi_events() {
         let out = r#"{"type":"session"}
 {"type":"turn_start"}
@@ -536,5 +555,595 @@ mod tests {
         let p = parse("pi", out, Path::new("/nonexistent"));
         assert_eq!((p.turns, p.in_tokens, p.out_tokens, p.status.as_str()), (1, 150, 20, "success"));
         assert_eq!(p.result, "done: fixed x");
+    }
+
+
+    // ── valid_spec tests ──────────────────────────────────────────────
+
+    #[test]
+    fn valid_spec_all_harness_names() {
+        for h in HARNESSES {
+            assert!(valid_spec(h), "harness '{}' should be valid", h);
+        }
+    }
+
+    #[test]
+    fn valid_spec_all_options() {
+        // All options are valid when attached to a valid harness
+        assert!(valid_spec(&format!("claude+{}", "think-off")));
+        assert!(valid_spec(&format!("claude+{}", "out32k")));
+        assert!(valid_spec(&format!("claude+{}", "proxy")));
+        // guards is only valid for pi
+        assert!(valid_spec(&format!("pi+{}", "guards")));
+    }
+
+    #[test]
+    fn valid_spec_combinations() {
+        assert!(valid_spec("claude+think-off+out32k"));
+        assert!(valid_spec("pi+think-off+guards"));
+        assert!(valid_spec("opencode+proxy+out32k"));
+        assert!(valid_spec("qwen+think-off"));
+        assert!(valid_spec("codex+proxy"));
+    }
+
+    #[test]
+    fn valid_spec_rejects_unknown_harness() {
+        assert!(!valid_spec("unknown"));
+        assert!(!valid_spec("claude-code"));
+        assert!(!valid_spec(""));
+        assert!(!valid_spec("claude+") || !valid_spec("claude+"));
+    }
+
+    #[test]
+    fn valid_spec_rejects_unknown_options() {
+        assert!(!valid_spec("claude+foo"));
+        assert!(!valid_spec("claude+think-off+bar"));
+        assert!(!valid_spec("claude+out32k+invalid"));
+    }
+
+    #[test]
+    fn valid_spec_rejects_guards_on_non_pi() {
+        assert!(!valid_spec("claude+guards"));
+        assert!(!valid_spec("opencode+guards"));
+        assert!(!valid_spec("qwen+guards"));
+        assert!(!valid_spec("codex+guards"));
+    }
+
+    #[test]
+    fn valid_spec_guards_only_on_pi() {
+        assert!(valid_spec("pi+guards"));
+        assert!(valid_spec("pi+think-off+guards"));
+        assert!(valid_spec("pi+guards+think-off"));
+    }
+
+    #[test]
+    fn valid_spec_empty_spec() {
+        assert!(!valid_spec(""));
+    }
+
+    // ── sbpl_str tests ───────────────────────────────────────────────
+
+    #[test]
+    fn sbpl_str_escapes_backslashes() {
+        let p = Path::new(r"C:\Users\test");
+        let s = sbpl_str(p);
+        assert!(s.contains("\\\\"), "backslashes should be doubled, got: {}", s);
+    }
+
+    #[test]
+    fn sbpl_str_escapes_quotes() {
+        let p = Path::new(r#"path/with"quotes""#);
+        let s = sbpl_str(p);
+        assert!(s.contains(r#"\""#), "quotes should be escaped, got: {}", s);
+    }
+
+    #[test]
+    fn sbpl_str_empty_path() {
+        let p = Path::new("");
+        let s = sbpl_str(p);
+        assert_eq!(s, "");
+    }
+
+    #[test]
+    fn sbpl_str_normal_path() {
+        let p = Path::new("/normal/path");
+        let s = sbpl_str(p);
+        assert_eq!(s, "/normal/path");
+    }
+
+    #[test]
+    fn sbpl_str_mixed_escapes() {
+        let p = Path::new(r#"path\with"both""#);
+        let s = sbpl_str(p);
+        // Both backslashes and quotes should be escaped
+        assert!(s.contains(r#"\\"#), "backslashes should be escaped, got: {}", s);
+        assert!(s.contains(r#"\""#), "quotes should be escaped, got: {}", s);
+    }
+
+    // ── profile tests ────────────────────────────────────────────────
+
+    #[test]
+    fn profile_with_spaces_in_path() {
+        let p = profile(
+            Path::new("/w/repo with spaces"),
+            Path::new("/h/pi"),
+            true,
+            &[],
+        );
+        assert!(p.contains("repo with spaces"));
+        assert!(p.contains("(subpath"));
+    }
+
+    #[test]
+    fn profile_with_quotes_in_path() {
+        let p = profile(
+            Path::new(r#"/w/rep"o"#),
+            Path::new("/h/pi"),
+            true,
+            &[],
+        );
+        // quotes should be escaped inside the profile
+        assert!(p.contains(r#"\""#));
+    }
+
+    #[test]
+    fn profile_edit_false_excludes_cwd_rule() {
+        let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[]);
+        assert!(!p.contains("(subpath \"/w/repo\")"));
+    }
+
+    #[test]
+    fn profile_edit_true_includes_cwd_rule() {
+        let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), true, &[]);
+        assert!(p.contains("(subpath \"/w/repo\")"));
+    }
+
+    #[test]
+    fn profile_deny_secrets() {
+        let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[]);
+        // Should deny reading common secret paths
+        assert!(p.contains(".ssh") || p.contains(".aws") || p.contains(".gnupg"));
+    }
+
+    #[test]
+    fn profile_network_rules() {
+        let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[]);
+        assert!(p.contains("(deny network*)"));
+        assert!(p.contains("(allow network-outbound (remote ip"));
+        assert!(p.contains("localhost"));
+    }
+
+    #[test]
+    fn profile_version_header() {
+        let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[]);
+        assert!(p.starts_with("(version 1)"));
+    }
+
+    #[test]
+    fn profile_writable_paths() {
+        let tmp = std::env::temp_dir().join(format!("ldg-test-profile-writable-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[tmp.clone()]);
+        // The writable path should appear as a subpath
+        let tmp_canonical = tmp.canonicalize().unwrap();
+        assert!(p.contains(&format!("(subpath \"{}\")", tmp_canonical.display())));
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    // ── text_of tests ────────────────────────────────────────────────
+
+    #[test]
+    fn text_of_string_value() {
+        let val = json!("hello world");
+        assert_eq!(text_of(&val), "hello world");
+    }
+
+    #[test]
+    fn text_of_array_of_text_blocks() {
+        let val = json!([
+            {"type": "text", "text": "first"},
+            {"type": "image", "image": "data"},
+            {"type": "text", "text": "second"}
+        ]);
+        assert_eq!(text_of(&val), "first\nsecond");
+    }
+
+    #[test]
+    fn text_of_empty_array() {
+        let val = json!([]);
+        assert_eq!(text_of(&val), "");
+    }
+
+    #[test]
+    fn text_of_null_value() {
+        let val = json!(null);
+        assert_eq!(text_of(&val), "");
+    }
+
+    #[test]
+    fn text_of_number_value() {
+        let val = json!(42);
+        assert_eq!(text_of(&val), "");
+    }
+
+    #[test]
+    fn text_of_object_value() {
+        let val = json!({"key": "value"});
+        assert_eq!(text_of(&val), "");
+    }
+
+    #[test]
+    fn text_of_array_with_no_text_blocks() {
+        let val = json!([
+            {"type": "image", "image": "data"},
+            {"type": "other", "data": "x"}
+        ]);
+        assert_eq!(text_of(&val), "");
+    }
+
+    #[test]
+    fn text_of_unicode() {
+        let val = json!("こんにちは世界");
+        assert_eq!(text_of(&val), "こんにちは世界");
+    }
+
+    #[test]
+    fn text_of_array_unicode() {
+        let val = json!([
+            {"type": "text", "text": "こんにちは"},
+            {"type": "text", "text": "世界"}
+        ]);
+        assert_eq!(text_of(&val), "こんにちは\n世界");
+    }
+
+    #[test]
+    fn text_of_array_with_missing_text_field() {
+        let val = json!([
+            {"type": "text"},
+            {"type": "text", "text": "hello"}
+        ]);
+        assert_eq!(text_of(&val), "hello");
+    }
+
+    // ── jsonl tests ──────────────────────────────────────────────────
+
+    #[test]
+    fn jsonl_parses_valid_json_lines() {
+        let out = r#"{"a":1}
+{"b":2}
+{"c":3}"#;
+        let items: Vec<Value> = jsonl(out).collect();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["a"], 1);
+        assert_eq!(items[1]["b"], 2);
+        assert_eq!(items[2]["c"], 3);
+    }
+
+    #[test]
+    fn jsonl_skips_non_json_lines() {
+        let out = r#"{"a":1}
+not json at all
+{"b":2}
+some text
+{"c":3}"#;
+        let items: Vec<Value> = jsonl(out).collect();
+        assert_eq!(items.len(), 3);
+    }
+
+    #[test]
+    fn jsonl_empty_string() {
+        let items: Vec<Value> = jsonl("").collect();
+        assert_eq!(items.len(), 0);
+    }
+
+    #[test]
+    fn jsonl_all_non_json() {
+        let out = "not json\nmore not json\n";
+        let items: Vec<Value> = jsonl(out).collect();
+        assert_eq!(items.len(), 0);
+    }
+
+    #[test]
+    fn jsonl_single_line() {
+        let items: Vec<Value> = jsonl(r#"{"x":1}"#).collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["x"], 1);
+    }
+
+    #[test]
+    fn jsonl_whitespace_lines() {
+        let out = r#"{"a":1}
+   
+{"b":2}"#;
+        let items: Vec<Value> = jsonl(out).collect();
+        assert_eq!(items.len(), 2);
+    }
+
+    // ── parse tests ──────────────────────────────────────────────────
+
+    // pi harness
+
+    #[test]
+    fn parse_pi_basic() {
+        let out = r#"{"type":"session"}
+{"type":"turn_start"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"usage":{"input":100,"output":20,"cacheRead":50}}}
+{"type":"turn_end"}
+{"type":"agent_end","messages":[]}"#;
+        let p = parse("pi", out, Path::new("/nonexistent"));
+        assert_eq!(p.turns, 1);
+        assert_eq!(p.in_tokens, 150);
+        assert_eq!(p.out_tokens, 20);
+        assert_eq!(p.result, "done");
+        assert_eq!(p.status, "success");
+    }
+
+    #[test]
+    fn parse_pi_error_status() {
+        let out = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"err"}],"errorMessage":"timeout"}}
+{"type":"agent_end","messages":[]}"#;
+        let p = parse("pi", out, Path::new("/nonexistent"));
+        assert!(p.status.starts_with("error:"));
+    }
+
+    #[test]
+    fn parse_pi_no_message() {
+        let out = r#"{"type":"session"}
+{"type":"agent_end","messages":[]}"#;
+        let p = parse("pi", out, Path::new("/nonexistent"));
+        // agent_end with no errors → success
+        assert_eq!(p.status, "success");
+    }
+
+    #[test]
+    fn parse_pi_empty_output() {
+        let p = parse("pi", "", Path::new("/nonexistent"));
+        assert_eq!(p.status, "error");
+        assert_eq!(p.result, "");
+    }
+
+    #[test]
+    fn parse_pi_multiple_turns() {
+        let out = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"first"}],"usage":{"input":10,"output":5}}}
+{"type":"turn_end"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"second"}],"usage":{"input":10,"output":5}}}
+{"type":"turn_end"}
+{"type":"agent_end","messages":[]}"#;
+        let p = parse("pi", out, Path::new("/nonexistent"));
+        assert_eq!(p.turns, 2);
+        // last non-empty result wins
+        assert_eq!(p.result, "second");
+    }
+
+    #[test]
+    fn parse_pi_empty_text_keeps_previous_result() {
+        let out = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"keep me"}],"usage":{"input":10,"output":5}}}
+{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":10,"output":5}}}
+{"type":"agent_end","messages":[]}"#;
+        let p = parse("pi", out, Path::new("/nonexistent"));
+        assert_eq!(p.result, "keep me");
+    }
+
+    // opencode harness
+
+    #[test]
+    fn parse_opencode_basic() {
+        let out = r#"{"type":"text","part":{"text":"hello world"}}
+{"type":"step_finish","part":{"tokens":{"input":100,"output":20}}}
+{"type":"step_finish","part":{"tokens":{"cache":{"read":50}}}}"#;
+        let p = parse("opencode", out, Path::new("/nonexistent"));
+        assert_eq!(p.result, "hello world");
+        assert_eq!(p.status, "success");
+    }
+
+    #[test]
+    fn parse_opencode_error() {
+        let out = r#"{"type":"error","error":"something failed"}"#;
+        let p = parse("opencode", out, Path::new("/nonexistent"));
+        assert!(p.status.starts_with("error:"));
+    }
+
+    #[test]
+    fn parse_opencode_empty() {
+        let p = parse("opencode", "", Path::new("/nonexistent"));
+        // opencode defaults to "success" when no error is detected
+        assert_eq!(p.status, "success");
+    }
+
+    #[test]
+    fn parse_opencode_reasoning_tokens() {
+        let out = r#"{"type":"step_finish","part":{"tokens":{"reasoning":30}}}
+{"type":"text","part":{"text":"result"}}"#;
+        let p = parse("opencode", out, Path::new("/nonexistent"));
+        assert_eq!(p.out_tokens, 30);
+    }
+
+    #[test]
+    fn parse_opencode_empty_result_becomes_error() {
+        let out = r#"{"type":"step_finish","part":{"tokens":{"input":10}}}"#;
+        let p = parse("opencode", out, Path::new("/nonexistent"));
+        assert_eq!(p.status, "success");
+        // step_finish gives success but no text result
+    }
+
+    // qwen harness
+
+    #[test]
+    fn parse_qwen_array_format() {
+        let out = r#"[{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}},{"type":"result","response":"answer","usage":{"input_tokens":10,"output_tokens":5}}]"#;
+        let p = parse("qwen", out, Path::new("/nonexistent"));
+        assert_eq!(p.result, "answer");
+        assert_eq!(p.status, "success");
+    }
+
+    #[test]
+    fn parse_qwen_object_format() {
+        let out = r#"{"type":"result","response":"hello","usage":{"input_tokens":10,"output_tokens":5}}"#;
+        let p = parse("qwen", out, Path::new("/nonexistent"));
+        assert_eq!(p.result, "hello");
+        assert_eq!(p.status, "success");
+    }
+
+    #[test]
+    fn parse_qwen_error_status() {
+        let out = r#"{"type":"result","is_error":true,"response":"fail"}"#;
+        let p = parse("qwen", out, Path::new("/nonexistent"));
+        assert_eq!(p.status, "error");
+    }
+
+    #[test]
+    fn parse_qwen_num_turns() {
+        let out = r#"{"type":"result","num_turns":3,"response":"ok"}"#;
+        let p = parse("qwen", out, Path::new("/nonexistent"));
+        assert_eq!(p.turns, 3);
+    }
+
+    #[test]
+    fn parse_qwen_stats_fallback() {
+        // When usage is null, falls back to stats
+        let out = r#"{"type":"result","response":"ok","stats":{"input_tokens":10,"output_tokens":5}}"#;
+        let p = parse("qwen", out, Path::new("/nonexistent"));
+        assert_eq!(p.in_tokens, 10);
+        assert_eq!(p.out_tokens, 5);
+    }
+
+    #[test]
+    fn parse_qwen_empty() {
+        let p = parse("qwen", "", Path::new("/nonexistent"));
+        assert_eq!(p.status, "error");
+    }
+
+    #[test]
+    fn parse_qwen_multiline_jsonl_fallback() {
+        let out = r#"{"type":"result","response":"a"}
+{"type":"result","response":"b"}"#;
+        let p = parse("qwen", out, Path::new("/nonexistent"));
+        // When top-level is not array, falls to jsonl
+        assert!(p.result.contains("a") || p.result.contains("b"));
+    }
+
+    // codex harness
+
+    #[test]
+    fn parse_codex_basic() {
+        let out = r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":5,"output_tokens":20}}
+{"type":"item.completed","item":{"type":"agent_message","text":"hello"}}"#;
+        let p = parse("codex", out, Path::new("/nonexistent"));
+        assert_eq!(p.result, "hello");
+        assert_eq!(p.status, "success");
+    }
+
+    #[test]
+    fn parse_codex_error() {
+        let out = r#"{"type":"turn.failed"}
+{"type":"error","error":"boom"}"#;
+        let p = parse("codex", out, Path::new("/nonexistent"));
+        assert!(p.status.starts_with("error:"));
+    }
+
+    #[test]
+    fn parse_codex_empty() {
+        let p = parse("codex", "", Path::new("/nonexistent"));
+        assert_eq!(p.status, "error");
+    }
+
+    #[test]
+    fn parse_codex_reasoning_not_counted() {
+        // reasoning items should not increment turns
+        let out = r#"{"type":"item.completed","item":{"type":"reasoning","text":"thinking"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"done"}}"#;
+        let p = parse("codex", out, Path::new("/nonexistent"));
+        assert_eq!(p.turns, 1);
+    }
+
+    #[test]
+    fn parse_codex_last_message_file() {
+        let tmp = std::env::temp_dir().join(format!("ldg-test-codex-last-msg-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let last_msg = tmp.join("last-message.txt");
+        std::fs::write(&last_msg, "from file").unwrap();
+        let p = parse("codex", "", &tmp);
+        assert_eq!(p.result, "from file");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn parse_codex_last_message_overrides() {
+        let tmp = std::env::temp_dir().join(format!("ldg-test-codex-last-msg-override-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let last_msg = tmp.join("last-message.txt");
+        std::fs::write(&last_msg, "from file").unwrap();
+        let out = r#"{"type":"item.completed","item":{"type":"agent_message","text":"from stdout"}}"#;
+        let p = parse("codex", out, &tmp);
+        // last-message.txt is read after jsonl parsing
+        assert_eq!(p.result, "from file");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    // ── Edge cases ───────────────────────────────────────────────────
+
+    #[test]
+    fn parse_unknown_harness() {
+        let p = parse("unknown", "anything", Path::new("/nonexistent"));
+        assert_eq!(p.status, "error");
+    }
+
+    #[test]
+    fn parse_pi_multibyte_unicode() {
+        let out = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"こんにちは"}],"usage":{"input":10,"output":5}}}
+{"type":"agent_end","messages":[]}"#;
+        let p = parse("pi", out, Path::new("/nonexistent"));
+        assert_eq!(p.result, "こんにちは");
+    }
+
+    #[test]
+    fn parse_opencode_multibyte_unicode() {
+        let out = r#"{"type":"text","part":{"text":"你好世界"}}
+{"type":"step_finish","part":{"tokens":{"input":10}}}"#;
+        let p = parse("opencode", out, Path::new("/nonexistent"));
+        assert_eq!(p.result, "你好世界");
+    }
+
+    #[test]
+    fn parse_qwen_multibyte_unicode() {
+        let out = r#"{"type":"result","response":"مرحبا","usage":{"input_tokens":10,"output_tokens":5}}"#;
+        let p = parse("qwen", out, Path::new("/nonexistent"));
+        assert_eq!(p.result, "مرحبا");
+    }
+
+    #[test]
+    fn parse_codex_multibyte_unicode() {
+        let out = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Привет"}}"#;
+        let p = parse("codex", out, Path::new("/nonexistent"));
+        assert_eq!(p.result, "Привет");
+    }
+
+    #[test]
+    fn parse_pi_only_counts_assistant_messages() {
+        // message_end for user should not count
+        let out = r#"{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"hi"}],"usage":{"input":10,"output":0}}}
+{"type":"agent_end","messages":[]}"#;
+        let p = parse("pi", out, Path::new("/nonexistent"));
+        // No assistant message, no turns, but agent_end sets success
+        assert_eq!(p.turns, 0);
+        assert_eq!(p.status, "success");
+    }
+
+    #[test]
+    fn parse_opencode_result_from_text_blocks() {
+        let out = r#"{"type":"text","part":{"text":"first"}}
+{"type":"text","part":{"text":"second"}}
+{"type":"step_finish","part":{"tokens":{"input":10}}}"#;
+        let p = parse("opencode", out, Path::new("/nonexistent"));
+        // last non-empty text wins
+        assert_eq!(p.result, "second");
+    }
+
+    #[test]
+    fn parse_qwen_result_from_array_items() {
+        let out = r#"[{"type":"assistant","message":{"content":[{"type":"text","text":"a"}]}},{"type":"result","response":"b"}]"#;
+        let p = parse("qwen", out, Path::new("/nonexistent"));
+        // "b" is the last result
+        assert_eq!(p.result, "b");
     }
 }

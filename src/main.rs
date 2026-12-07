@@ -13,6 +13,27 @@ mod ollama;
 mod batch;
 mod gpu;
 mod progress;
+mod question;
+
+/// Scratch directory for a test: `$TMPDIR/ldg-tests/<pid>/<name>`, empty. Directories of test processes that have
+/// ended are removed on first use, so tests that don't clean up after themselves leave nothing behind for long.
+#[cfg(test)]
+pub(crate) fn test_dir(name: &str) -> std::path::PathBuf {
+    static CLEAN: std::sync::Once = std::sync::Once::new();
+    let base = std::env::temp_dir().join("ldg-tests");
+    CLEAN.call_once(|| {
+        for e in std::fs::read_dir(&base).into_iter().flatten().flatten() {
+            let pid = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok());
+            if pid.is_some_and(|p| p != std::process::id() && !gpu::pid_alive(p)) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    });
+    let d = base.join(std::process::id().to_string()).join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
 mod proxy;
 
 use anyhow::{Context, Result};
@@ -50,6 +71,8 @@ enum Cmd {
     },
     /// Agentic task: a sandboxed worker agent (pi or headless Claude Code) driven by the local model.
     Task {
+        /// The task (not needed with --continue)
+        #[arg(default_value = "")]
         task: String,
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
@@ -84,6 +107,12 @@ enum Cmd {
         /// Tooling for the worker, as JSON: {"path": [dirs], "env": {"K": "v"}, "writable": [dirs]}
         #[arg(long)]
         tools: Option<String>,
+        /// Continue a task that stopped with a question (its task id), with --answer
+        #[arg(long = "continue")]
+        continue_id: Option<String>,
+        /// The answer to the worker's question ("default": go on with its default)
+        #[arg(long)]
+        answer: Option<String>,
     },
     /// Run a command under the Seatbelt profile used for non-Claude harnesses: writes only to --cwd
     /// (and ldg's private dir), network only to localhost, credential stores unreadable.
@@ -312,7 +341,12 @@ fn main() -> Result<()> {
                            "cwd": std::env::current_dir()?.to_string_lossy()});
             Ok(println!("{}", delegate::ask(&cfg, &a, None)?))
         }
-        Cmd::Task { task, cwd, edit, allow, model, no_sandbox, max_turns, timeout, harness, verify, retries, gpu_wait, tools } => {
+        Cmd::Task { continue_id: Some(id), answer, .. } => {
+            let a = json!({"continue": id, "answer": answer});
+            Ok(println!("{}", delegate::task(&cfg, &a, None)?))
+        }
+        Cmd::Task { task, cwd, edit, allow, model, no_sandbox, max_turns, timeout, harness, verify, retries, gpu_wait, tools, .. } => {
+            anyhow::ensure!(!task.trim().is_empty(), "give the task (or --continue <id> --answer ...)");
             let tools: serde_json::Value = match tools { Some(t) => serde_json::from_str(&t).context("--tools must be JSON")?, None => serde_json::Value::Null };
             let a = json!({"task": task, "cwd": cwd.canonicalize()?.to_string_lossy(),
                            "mode": if edit { "edit" } else { "read" }, "allow_commands": allow,

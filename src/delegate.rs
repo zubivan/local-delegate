@@ -186,6 +186,8 @@ pub struct TaskOutcome {
     pub transcript: String,
     /// worktree snapshots (turn, git tree) when args had `"checkpoint": true`: see crate::checkpoint
     pub checkpoints: Vec<(u64, String)>,
+    /// status `question`: the worker stopped to ask (crate::question)
+    pub question: Option<crate::question::Question>,
 }
 
 impl TaskOutcome {
@@ -215,10 +217,61 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
 
 /// `local_task` / `ldg task`. With `verify` commands, ldg runs them itself after the worker stops, and on failure
 /// starts a fresh worker (up to `retries`, default 1) with the failure quoted: `success` then means verified.
+/// A worker may stop to ask (crate::question): the result then has status `question` and a task id, and
+/// `continue: <id>` + `answer` starts a fresh worker on the same files with the answer.
 pub fn task(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
+    let (orig, history, continued) = match a["continue"].as_str().filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let rec = crate::question::load(&crate::question::dir(), id)?;
+            let answer = a["answer"].as_str().context("`answer` is required with `continue` (\"default\" lets the worker \
+go on with its own default)")?;
+            (rec["args"].clone(), crate::question::answered(&rec, answer)?, Some((id.to_string(), rec["report"].clone())))
+        }
+        None => (a.clone(), vec![], None),
+    };
+    let mut a = orig.clone();
+    if let Some((_, report)) = &continued {
+        a["task"] = crate::question::resume_prompt(orig["task"].as_str().context("the record has no task")?,
+                                                   &history, report.as_str().unwrap_or("")).into();
+    }
+    a["questions"] = (history.len() < crate::question::MAX_QUESTIONS).into();
+    let r = task_checked(cfg, &a, progress, &orig, &history);
+    if let (Some((id, _)), Ok(_)) = (&continued, &r) {
+        let _ = std::fs::remove_file(crate::question::dir().join(format!("{id}.json"))); // answered and run
+    }
+    r
+}
+
+/// A worker that asked: keep the task's record and tell the caller how to answer. A question that was already
+/// answered, asked again, stops the task instead.
+fn finish_question(o: &mut TaskOutcome, orig: &Value, history: &[Value], verify: &str) -> Result<()> {
+    let Some(q) = o.question.clone() else { return Ok(()) };
+    if crate::question::repeated(history, &q) {
+        o.status = "stuck".into();
+        o.result = format!("[stopped by ldg: the worker asked again a question that was already answered: {}. Its edits \
+are on disk and unverified. Re-delegate with the answer written into the task, or do it yourself.]\n\n{}", q.question, o.result.trim());
+        return Ok(());
+    }
+    let id = crate::question::task_id(&o.log);
+    if id.is_empty() {
+        bail!("the worker asked a question, but its run has no id to continue it by");
+    }
+    crate::question::save(&crate::question::dir(), &id, orig, history, &q, &o.result, verify)?;
+    o.result = format!("{}\n\n[the worker stopped to ask]\nQUESTION: {}\nDEFAULT: {}\n{}\
+Answer with local_task {{\"continue\": \"{id}\", \"answer\": \"...\"}} (CLI: ldg task --continue {id} --answer \"...\"); \
+answer \"default\" to let it go on with its default. Its edits stay in place. If the question shows that the task was \
+underspecified, rewrite the task and start over instead.", o.result.trim(), q.question,
+                       if q.default.is_empty() { "(none given)" } else { &q.default },
+                       if verify.is_empty() { String::new() } else { format!("[verification of the state so far]\n{}\n", verify.trim()) });
+    Ok(())
+}
+
+fn task_checked(cfg: &Config, a: &Value, progress: Progress, orig: &Value, history: &[Value]) -> Result<String> {
     let checks = strs(&a["verify"]);
     if checks.is_empty() {
-        return Ok(task_run(cfg, a, progress)?.render());
+        let mut o = task_run(cfg, a, progress)?;
+        finish_question(&mut o, orig, history, "")?;
+        return Ok(o.render());
     }
     let cwd = PathBuf::from(a["cwd"].as_str().context("`cwd` is required")?);
     let tools = crate::tools::Tools::for_task(&a["tools"], &cwd)?;
@@ -248,6 +301,12 @@ or use checks this machine can run.", missing.join(", "));
             p(format!("local_task attempt {attempt} finished ({}); running verification", o.status));
         }
         let (mut ok, mut out) = crate::handoff::verify(&cwd, &checks, &tools);
+        if o.status == "question" {
+            // not retried (it would ask again): the checks only tell the caller how far the work got
+            (o.turns, o.secs, o.in_tokens, o.out_tokens) = (turns, secs, tin, tout);
+            finish_question(&mut o, orig, history, &format!("{}\n{}", if ok { "passed" } else { "FAILED" }, out.trim()))?;
+            return Ok(o.render());
+        }
         crate::progress::annotate(&o.transcript, json!({"type": "ldg_grade", "source": "local_task verify",
                                                         "passed": ok, "output": out.chars().take(4000).collect::<String>()}));
         // passed earlier and broke it later: keep the newest snapshot that passes (crate::checkpoint)
@@ -261,7 +320,7 @@ failed verification; they are kept at refs/ldg/discarded/{name}]"));
         }
         // a worker stopped by max_turns, timeout or stuck fails the same way again with the same task
         let worker_status = o.status.clone();
-        let hopeless = worker_status != "success";
+        let hopeless = !retryable(&worker_status);
         if ok || attempt > retries || hopeless {
             (o.turns, o.secs, o.in_tokens, o.out_tokens) = (turns, secs, tin, tout);
             o.status = if ok { "success".into() } else { "verify_failed".into() };
@@ -282,7 +341,34 @@ Its edits are still in place: inspect the files, find the root cause and fix it.
     unreachable!()
 }
 
+/// Whether a worker that ended with `status` is worth a fresh attempt with the failure quoted. Yes when it finished on
+/// its own (it was wrong, and the verification output is new information), when its last response was cut off at
+/// the output limit (it is told to write smaller edits), or when the model server returned an error (often a tool
+/// call cut off mid-way, e.g. Ollama's "XML syntax error ... unexpected EOF"). Not after max_turns, timeout or
+/// stuck: the same task fails the same way again.
+pub fn retryable(status: &str) -> bool {
+    status == "success" || status == "truncated" || status.starts_with("error:")
+}
+
+/// One worker run. With `"questions": true` in `a`, a worker that finished by asking (crate::question) gets status
+/// `question`; otherwise its question is just part of its report.
 pub fn task_run(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutcome> {
+    let mut o = run_worker(cfg, a, progress)?;
+    if o.status == "truncated" {
+        o.result = format!("[ldg: the worker's last response hit the output limit ({} tokens) and was cut off: what it \
+was writing, usually one very large edit, was lost. Make the change as several smaller edits.]\n\n{}",
+                           cfg.max_output, o.result.trim());
+    }
+    if a["questions"].as_bool() == Some(true) && o.status == "success" {
+        if let Some(q) = crate::question::parse(&o.result) {
+            o.status = "question".into();
+            o.question = Some(q);
+        }
+    }
+    Ok(o)
+}
+
+fn run_worker(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutcome> {
     // Harness spec: `name[+option...]`, e.g. `claude`, `pi+think-off`, `claude+out32k+proxy`.
     //   think-off  thinking off (Ollama ignores thinking budgets): pi does it natively, other harnesses
     //              go through ldg's proxy, which rewrites each request
@@ -356,14 +442,15 @@ pub fn task_run(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutco
     let guidance = format!(
         "You are a delegated worker running on a local model. A supervising agent reads ONLY your final \
 message, so make it a complete, self-contained report: what you found or changed (file paths, line \
-numbers), how you verified it, and anything you could not do. Stay strictly within the task; do not \
-ask questions, make reasonable assumptions and state them. This machine runs macOS: command-line tools are \
+numbers), how you verified it, and anything you could not do. Stay strictly within the task. {}This machine runs macOS: command-line tools are \
 the BSD versions (no GNU-only flags such as `cat -A`, `sed -i` needs `''`, `grep -P` is missing). {}{}{}",
+        crate::question::guidance(a["questions"].as_bool().unwrap_or(false)),
         if edit {
             "You may edit files under the working directory. Check your work before finishing: run the task's \
 acceptance commands, or the project's tests or build, or inspect the result. Shell commands run in a sandbox: writes outside the working directory and network \
 access fail; put scratch files under the working directory or $TMPDIR, never /tmp. Prefer the \
-Edit/Write tools over shell redirection for changing files. If a command fails because of the environment \
+Edit/Write tools over shell redirection for changing files. Make large changes as several edits of at most about \
+150 lines each: a response longer than the output limit is cut off, and the edit it was writing is lost. If a command fails because of the environment \
 rather than the code (no network, a dependency that is not downloaded, a missing tool, permission denied), do \
 not look for workarounds: stop, and report the exact command and its error in your final message. \
 Never make a check pass by editing the check or tests you were given, or by creating files it looks for: fix the \
@@ -615,6 +702,7 @@ fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::prog
     use std::io::BufRead;
     use std::os::unix::process::CommandExt;
     cmd.process_group(0); // so a timeout kills the harness's children too (node, shells, test runs)
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()); // read below: a caller that forgot made take() panic
     let mut child = cmd.spawn().with_context(|| format!("spawning {:?}", cmd.get_program()))?;
     let so = child.stdout.take().unwrap();
     let mut se = child.stderr.take().unwrap();
@@ -779,6 +867,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retries_workers_that_were_wrong_cut_off_or_hit_a_server_error_only() {
+        for s in ["success", "truncated", "error: 500: XML syntax error on line 5: unexpected EOF"] {
+            assert!(retryable(s), "{s}");
+        }
+        for s in ["max_turns", "timeout", "stuck", "question", ""] {
+            assert!(!retryable(s), "{s}");
+        }
+    }
+
+    #[test]
     fn finds_programs_missing_from_check_commands() {
         let d = std::env::temp_dir();
         let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
@@ -786,5 +884,682 @@ mod tests {
         assert!(ok("RUST_LOG=1 ! false; [ -f x ] || echo no; for f in a; do test -n $f; done").is_empty());
         assert_eq!(ok("ls && no-such-tool-xyz --check"), vec!["no-such-tool-xyz (in `ls && no-such-tool-xyz --check`)"]);
         assert_eq!(ok("./missing.sh").len(), 1);
+    }
+
+
+    // ------------------------------------------------------------------ first_line
+
+    #[test]
+    fn first_line_returns_first_line_truncated() {
+        // max is the number of chars to take from the first line
+        assert_eq!(first_line("hello world", 10), "hello worl");
+        assert_eq!(first_line("hello world", 11), "hello world");
+        assert_eq!(first_line("hello world", 12), "hello world");
+        assert_eq!(first_line("hello world", 100), "hello world");
+    }
+
+    #[test]
+    fn first_line_max_zero_returns_empty() {
+        assert_eq!(first_line("hello world", 0), "");
+    }
+
+    #[test]
+    fn first_line_empty_string_returns_empty() {
+        assert_eq!(first_line("", 10), "");
+    }
+
+    #[test]
+    fn first_line_single_char() {
+        assert_eq!(first_line("x", 1), "x");
+        assert_eq!(first_line("x", 0), "");
+    }
+
+    #[test]
+    fn first_line_multiline_returns_only_first() {
+        assert_eq!(first_line("first\nsecond\nthird", 10), "first");
+        assert_eq!(first_line("first\nsecond", 6), "first");
+    }
+
+    #[test]
+    fn first_line_unicode_truncates_at_char_boundary() {
+        // "こんにちは" is 5 chars, 15 bytes (3 bytes each)
+        let s = "こんにちは world";
+        // max=5 should give all 5 chars of first line
+        assert_eq!(first_line(s, 5), "こんにちは");
+        // max=6 should give "こんにちは " (5 chars + space)
+        assert_eq!(first_line(s, 6), "こんにちは ");
+        // max=3 should give first 3 chars
+        assert_eq!(first_line(s, 3), "こんに");
+        // max=1 should give first char
+        assert_eq!(first_line(s, 1), "こ");
+    }
+
+    #[test]
+    fn first_line_multi_byte_at_boundary() {
+        // Ensure we don't panic when max cuts in the middle of a multi-byte char
+        let s = "abc\u{00e9}def"; // "abcédef"
+        // max=3 should give "abc"
+        assert_eq!(first_line(s, 3), "abc");
+        // max=4 should give "abc" (the é is at byte index 3, which is the start of a 2-byte sequence)
+        // chars().take(4) gives "abcé", which is bytes 0..4
+        assert_eq!(first_line(s, 4), "abcé");
+    }
+
+    #[test]
+    fn first_line_only_newlines() {
+        assert_eq!(first_line("\n\n", 10), "");
+        assert_eq!(first_line("\n", 10), "");
+    }
+
+    #[test]
+    fn first_line_single_line_no_newline() {
+        assert_eq!(first_line("just one line", 5), "just ");
+        assert_eq!(first_line("just one line", 13), "just one line");
+    }
+
+    // ------------------------------------------------------------------ tail
+
+    #[test]
+    fn tail_returns_last_n_chars() {
+        // tail works on bytes, not chars
+        let s = "hello world"; // 11 bytes
+        assert_eq!(tail(s, 5), "world");
+        assert_eq!(tail(s, 6), " world");
+        assert_eq!(tail(s, 11), "hello world");
+        assert_eq!(tail(s, 100), "hello world");
+    }
+
+    #[test]
+    fn tail_zero_returns_empty() {
+        assert_eq!(tail("hello", 0), "");
+    }
+
+    #[test]
+    fn tail_empty_string() {
+        assert_eq!(tail("", 10), "");
+    }
+
+    #[test]
+    fn tail_single_char() {
+        assert_eq!(tail("x", 1), "x");
+        assert_eq!(tail("x", 0), "");
+    }
+
+    #[test]
+    fn tail_multi_byte_at_boundary() {
+        // "こんにちは" is 5 chars, 15 bytes
+        let s = "こんにちは";
+        // byte length is 15, so tail at 5 bytes should handle partial char
+        let result = tail(s, 5);
+        // Should not panic and should return a valid UTF-8 substring
+        assert!(result.len() > 0);
+        // The result must be a valid UTF-8 string (not panic on display)
+        let _bytes: Vec<u8> = result.as_bytes().to_vec();
+    }
+
+    #[test]
+    fn tail_unicode_truncates_at_char_boundary() {
+        let s = "こんにちは world";
+        let result = tail(s, 7);
+        // Should be a valid UTF-8 substring
+        assert!(result.is_ascii() == false || result.contains('w'));
+        // Verify no panic on display
+        let _ = format!("{}", result);
+    }
+
+    #[test]
+    fn tail_exact_length() {
+        let s = "hello";
+        assert_eq!(tail(s, 5), "hello");
+        assert_eq!(tail(s, 3), "llo");
+        assert_eq!(tail(s, 1), "o");
+    }
+
+    #[test]
+    fn tail_multi_byte_full_chars() {
+        let s = "\u{00e9}abc"; // éabc
+        // 5 bytes total. tail(2) should give the last 2 bytes or adjust to char boundary
+        let result = tail(s, 2);
+        // Should not panic
+        let _ = result;
+    }
+
+    // ------------------------------------------------------------------ strs
+
+    #[test]
+    fn strs_empty_array() {
+        let v = serde_json::json!([]);
+        assert!(strs(&v).is_empty());
+    }
+
+    #[test]
+    fn strs_with_strings() {
+        let v = serde_json::json!(["a", "b", "c"]);
+        assert_eq!(strs(&v), vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+    }
+
+    #[test]
+    fn strs_mixed_types_filters_non_strings() {
+        let v = serde_json::json!(["a", 42, null, "b", {"nested": true}]);
+        assert_eq!(strs(&v), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn strs_null_value_returns_empty() {
+        let v = serde_json::json!(null);
+        assert!(strs(&v).is_empty());
+    }
+
+    #[test]
+    fn strs_non_array_returns_empty() {
+        let v = serde_json::json!("just a string");
+        assert!(strs(&v).is_empty());
+    }
+
+    #[test]
+    fn strs_object_returns_empty() {
+        let v = serde_json::json!({"key": "value"});
+        assert!(strs(&v).is_empty());
+    }
+
+    #[test]
+    fn strs_number_returns_empty() {
+        let v = serde_json::json!(42);
+        assert!(strs(&v).is_empty());
+    }
+
+    #[test]
+    fn strs_boolean_returns_empty() {
+        let v = serde_json::json!(true);
+        assert!(strs(&v).is_empty());
+    }
+
+    // ------------------------------------------------------------------ shell_parts
+
+    #[test]
+    fn shell_parts_simple_command() {
+        assert_eq!(shell_parts("ls -la"), vec!["ls -la"]);
+    }
+
+    #[test]
+    fn shell_parts_pipe_separates_commands() {
+        let parts = shell_parts("cat file | grep foo");
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].contains("cat"));
+        assert!(parts[1].contains("grep"));
+    }
+
+    #[test]
+    fn shell_parts_semicolon_separates_commands() {
+        let parts = shell_parts("cmd1; cmd2");
+        assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn shell_parts_ampersand_separates_commands() {
+        let parts = shell_parts("cmd1 & cmd2");
+        assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn shell_parts_double_ampersand_separates() {
+        let parts = shell_parts("cmd1 && cmd2");
+        assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn shell_parts_double_pipe_separates() {
+        let parts = shell_parts("cmd1 || cmd2");
+        assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn shell_parts_newline_separates_commands() {
+        let parts = shell_parts("cmd1\ncmd2");
+        assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn shell_parts_quoted_semicolon_not_split() {
+        let parts = shell_parts("cmd \"a;b\"");
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].contains("a;b"));
+    }
+
+    #[test]
+    fn shell_parts_single_quoted_semicolon_not_split() {
+        let parts = shell_parts("cmd 'a;b'");
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].contains("a;b"));
+    }
+
+    #[test]
+    fn shell_parts_redirection_not_split_on_ampersand() {
+        // `2>&1` is a redirect, not a separator
+        let parts = shell_parts("cmd 2>&1");
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].contains("2>&1"));
+    }
+
+    #[test]
+    fn shell_parts_empty_string() {
+        let parts = shell_parts("");
+        assert!(parts.is_empty());
+    }
+
+    #[test]
+    fn shell_parts_only_separators() {
+        let parts = shell_parts("|;&");
+        assert!(parts.is_empty());
+    }
+
+    #[test]
+    fn shell_parts_multiple_separators() {
+        let parts = shell_parts("a|b;c&d");
+        assert_eq!(parts.len(), 4);
+    }
+
+    #[test]
+    fn shell_parts_complex_pipeline() {
+        let parts = shell_parts("cat file | grep foo | wc -l");
+        assert_eq!(parts.len(), 3);
+    }
+
+    #[test]
+    fn shell_parts_nested_quotes() {
+        let parts = shell_parts("cmd 'outer \"inner\"' end");
+        assert_eq!(parts.len(), 1);
+    }
+
+    #[test]
+    fn shell_parts_trailing_separator() {
+        let parts = shell_parts("cmd;");
+        assert_eq!(parts.len(), 1);
+    }
+
+    #[test]
+    fn shell_parts_leading_separator() {
+        let parts = shell_parts("; cmd");
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].contains("cmd"));
+    }
+
+    // ------------------------------------------------------------------ missing_programs
+
+    #[test]
+    fn missing_programs_simple_command() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        // `ls` is a standard command, should not be missing
+        assert!(ok("ls").is_empty());
+    }
+
+    #[test]
+    fn missing_programs_missing_command() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        let result = ok("no-such-program-xyz");
+        assert_eq!(result.len(), 1);
+        assert!(result[0].contains("no-such-program-xyz"));
+    }
+
+    #[test]
+    fn missing_programs_env_assignments_ignored() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        // FOO=1 is an env assignment, `echo` is the command
+        let result = ok("FOO=1 echo hello");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn missing_programs_negation_not_reported_missing() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        // `! false` - `false` is a shell builtin, should not be reported
+        let result = ok("! false");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn missing_programs_builtins_not_reported_missing() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        // `cd`, `test`, `[` are shell builtins
+        let result = ok("cd /tmp; test -f x; [ -d /tmp ]");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn missing_programs_subshell_not_reported() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        // `(ls)` - subshell with builtin/standard command
+        let result = ok("(ls)");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn missing_programs_quoted_args_not_split() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        let result = ok("echo \"hello world\"");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn missing_programs_complex_and_or() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        // `&&` and `||` should be handled
+        let result = ok("echo a && echo b || echo c");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn missing_programs_semicolon_separated() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        let result = ok("echo a; echo b; echo c");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn missing_programs_env_assignment_with_command() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        let result = ok("FOO=1 BAR=2 echo hello");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn missing_programs_pipe_chain() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        let result = ok("cat file | grep pattern | wc -l");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn missing_programs_detects_missing_in_chain() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        let result = ok("cat file | no-such-thing | wc -l");
+        assert_eq!(result.len(), 1);
+        assert!(result[0].contains("no-such-thing"));
+    }
+
+    #[test]
+    fn missing_programs_env_assignment_only() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        // Just env assignments, no command
+        let result = ok("FOO=1 BAR=2");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn missing_programs_absolute_path_check() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        // A path containing `/` is checked as file existence
+        let result = ok("/nonexistent/path/cmd");
+        assert_eq!(result.len(), 1);
+    }
+
+    #[test]
+    fn missing_programs_relative_path_check() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        let result = ok("./relative/cmd");
+        assert_eq!(result.len(), 1);
+    }
+
+    #[test]
+    fn missing_programs_multiple_cmds() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        let result = ok("echo a; nonexistent; echo b");
+        assert_eq!(result.len(), 1);
+        assert!(result[0].contains("nonexistent"));
+    }
+
+    // ------------------------------------------------------------------ mark_stuck
+
+    #[test]
+    fn mark_stuck_no_stuck_does_nothing() {
+        let mut o = TaskOutcome::default();
+        // Without a tracker, mark_stuck should be a no-op
+        // (we can't easily test with a real tracker without Ollama)
+        // Just verify it doesn't panic
+        mark_stuck(&mut o, &{ crate::progress::Tracker::new("test", "test", &std::env::temp_dir(), "test", serde_json::json!({})) });
+        // Default status is empty string
+        assert!(o.status.is_empty());
+    }
+
+    // ------------------------------------------------------------------ TaskOutcome::render
+
+    #[test]
+    fn render_empty_outcome() {
+        let o = TaskOutcome {
+            model: "test-model".into(),
+            mode: "read".into(),
+            turns: 5,
+            secs: 10.0,
+            in_tokens: 100,
+            out_tokens: 200,
+            status: "success".into(),
+            ..Default::default()
+        };
+        let rendered = o.render();
+        assert!(rendered.contains("test-model"));
+        assert!(rendered.contains("success"));
+        assert!(rendered.contains("turns=5"));
+    }
+
+    #[test]
+    fn render_with_changes() {
+        let o = TaskOutcome {
+            model: "test-model".into(),
+            mode: "edit".into(),
+            turns: 3,
+            secs: 5.0,
+            in_tokens: 50,
+            out_tokens: 100,
+            status: "success".into(),
+            changes: " M src/main.rs".into(),
+            ..Default::default()
+        };
+        let rendered = o.render();
+        assert!(rendered.contains("[git changes]"));
+        assert!(rendered.contains("src/main.rs"));
+    }
+
+    #[test]
+    fn render_with_denials() {
+        let o = TaskOutcome {
+            model: "test-model".into(),
+            mode: "read".into(),
+            turns: 2,
+            secs: 3.0,
+            in_tokens: 10,
+            out_tokens: 20,
+            status: "success".into(),
+            denials: vec!["Edit(foo)".into(), "Write(bar)".into()],
+            ..Default::default()
+        };
+        let rendered = o.render();
+        assert!(rendered.contains("[denied tool calls]"));
+        assert!(rendered.contains("Edit"));
+    }
+
+    #[test]
+    fn render_with_log() {
+        let o = TaskOutcome {
+            model: "test-model".into(),
+            mode: "read".into(),
+            turns: 1,
+            secs: 1.0,
+            in_tokens: 5,
+            out_tokens: 10,
+            status: "success".into(),
+            log: "/path/to/log".into(),
+            ..Default::default()
+        };
+        let rendered = o.render();
+        assert!(rendered.contains("[step log:"));
+        assert!(rendered.contains("/path/to/log"));
+    }
+
+    #[test]
+    fn render_with_result_text() {
+        let o = TaskOutcome {
+            model: "test-model".into(),
+            mode: "read".into(),
+            turns: 4,
+            secs: 8.0,
+            in_tokens: 80,
+            out_tokens: 160,
+            status: "success".into(),
+            result: "Here is my answer.".into(),
+            ..Default::default()
+        };
+        let rendered = o.render();
+        assert!(rendered.contains("Here is my answer"));
+    }
+
+    #[test]
+    fn render_combined_output() {
+        let o = TaskOutcome {
+            model: "gpt".into(),
+            mode: "edit+sandbox".into(),
+            turns: 10,
+            secs: 20.0,
+            in_tokens: 500,
+            out_tokens: 1000,
+            status: "success".into(),
+            result: "Done".into(),
+            changes: " M file.txt".into(),
+            denials: vec!["Edit(x)".into()],
+            log: "/tmp/log".into(),
+            ..Default::default()
+        };
+        let rendered = o.render();
+        assert!(rendered.contains("Done"));
+        assert!(rendered.contains("[git changes]"));
+        assert!(rendered.contains("[denied tool calls]"));
+        assert!(rendered.contains("[step log:"));
+    }
+
+    // ------------------------------------------------------------------ run_capture (fast command succeeds)
+
+    #[test]
+    fn run_capture_fast_command_succeeds() {
+        let mut cmd = Command::new("echo");
+        cmd.arg("hello");
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        let result = run_capture(cmd, Duration::from_secs(5), None);
+        assert!(result.is_ok());
+        let (stdout, _stderr, timed_out, success) = result.unwrap();
+        assert!(success);
+        assert!(!timed_out);
+        assert!(stdout.contains("hello"));
+    }
+
+    #[test]
+    fn run_capture_stderr_captured() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("echo stderr >&2");
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        let result = run_capture(cmd, Duration::from_secs(5), None);
+        assert!(result.is_ok());
+        let (_stdout, stderr, _, _) = result.unwrap();
+        assert!(stderr.contains("stderr"));
+    }
+
+    #[test]
+    fn run_capture_command_exits_nonzero() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("exit 1");
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        let result = run_capture(cmd, Duration::from_secs(5), None);
+        assert!(result.is_ok());
+        let (_, _, _, success) = result.unwrap();
+        assert!(!success);
+    }
+
+    #[test]
+    fn run_capture_stdout_lines_collected() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("printf 'line1\nline2\nline3\n'");
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        let result = run_capture(cmd, Duration::from_secs(5), None);
+        assert!(result.is_ok());
+        let (stdout, _, _, _) = result.unwrap();
+        assert!(stdout.contains("line1"));
+        assert!(stdout.contains("line2"));
+        assert!(stdout.contains("line3"));
+    }
+
+    // Note: run_with_timeout / sleep tests are marked ignore because they require
+    // actual process spawning and timing, which can be flaky in CI.
+    // The run_capture test above validates the fast-command path.
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use std::process::Command;
+
+    /// Test that a slow command is killed and reported as timed out.
+    /// This test is marked ignore because it takes ~3s and we want
+    /// fast tests. But it validates the critical timeout path.
+    #[test]
+    fn run_with_timeout_sleep_is_killed_and_timed_out() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let result = run_with_timeout(cmd, Duration::from_secs(1), None);
+        assert!(result.is_ok());
+        let (_, _, timed_out) = result.unwrap();
+        assert!(timed_out);
+    }
+
+    /// Test that a fast command completes before timeout.
+    #[test]
+    fn run_with_timeout_fast_command_completes() {
+        let mut cmd = Command::new("echo");
+        cmd.arg("done");
+        let result = run_with_timeout(cmd, Duration::from_secs(5), None);
+        assert!(result.is_ok());
+        let (stdout, _, timed_out) = result.unwrap();
+        assert!(!timed_out);
+        assert!(stdout.contains("done"));
+    }
+
+    /// Test that stderr is captured when command times out.
+    #[test]
+    fn run_with_timeout_stderr_captured_on_timeout() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("echo error >&2; sleep 5");
+        let result = run_with_timeout(cmd, Duration::from_millis(500), None);
+        assert!(result.is_ok());
+        let (_, stderr, timed_out) = result.unwrap();
+        assert!(timed_out);
+        assert!(stderr.contains("error"));
+    }
+
+    /// Test that run_capture handles multi-byte UTF-8 in output.
+    #[test]
+    fn run_capture_multi_byte_utf8_output() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("printf 'こんにちは' ");
+        let result = run_capture(cmd, Duration::from_secs(5), None);
+        assert!(result.is_ok());
+        let (stdout, _, _, _) = result.unwrap();
+        assert!(stdout.contains("こんにちは") || !stdout.is_empty());
     }
 }

@@ -252,9 +252,10 @@ fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Resu
     let mut transcripts = vec![];
     let mut last_status = String::new();
     let mut restored: Option<u64> = None;
+    let baseline = if mode == "edit" { crate::checkpoint::capture(wt, Some(&artifact_excludes(&sh.dir))) } else { None };
     // retry only a worker that finished on its own: after max_turns, timeout or stuck the same task fails the same
     // way (handoff 20261206-211837: 1 of 7 such retries passed)
-    while attempts < 2 && !ok && (attempts == 0 || last_status == "success") {
+    while attempts < 2 && !ok && (attempts == 0 || delegate::retryable(&last_status)) {
         attempts += 1;
         let prompt = if attempts == 1 { base.clone() } else {
             format!("{base}\n\nA PREVIOUS ATTEMPT DID NOT PASS. Its report:\n{report}\n\nVerification output:\n{vout}\n\n\
@@ -278,6 +279,8 @@ Its edits are still in place: inspect the files, find the root cause and fix it.
         (ok, vout) = if !touched.is_empty() {
             (false, format!("REJECTED: you changed protected files, which must stay exactly as given: {}\n\
 Restore them and make the change in the code instead.", touched.join(", ")))
+        } else if baseline.is_some() && crate::checkpoint::capture(wt, Some(&artifact_excludes(&sh.dir))) == baseline {
+            (false, handoff::NO_CHANGES.to_string())
         } else if mode == "read" || checks.is_empty() {
             (o.status == "success", String::new())
         } else {
@@ -328,6 +331,7 @@ Restore them and make the change in the code instead.", touched.join(", ")))
         x["finished"] = now().into();
         x["commit"] = commit.into();
         x["diffstat"] = diffstat.trim().into();
+        x["assumed"] = json!(crate::question::assumptions(&report)); // kept whole: the report is clipped
         x["report"] = report.trim().chars().take(4000).collect::<String>().into();
         x["verify_output"] = vout.chars().take(4000).collect::<String>().into();
         x["transcripts"] = json!(transcripts);
@@ -341,8 +345,11 @@ fn protected_changes(wt: &Path, protect: &[String]) -> Vec<String> {
         return vec![];
     }
     let pats: Vec<glob::Pattern> = protect.iter().filter_map(|g| glob::Pattern::new(g).ok()).collect();
-    let out = git(wt, &["status", "--porcelain", "--untracked-files=all", "--no-renames"]).unwrap_or_default();
-    out.lines().filter_map(|l| l.get(3..)).map(|p| p.trim_matches('"').to_string())
+    // -z: paths verbatim (no quoting of spaces or non-ASCII) and output untrimmed. The `git` helper trims, which
+    // cut the first entry's leading status space (" M f" -> "M f") and so the first letter of its path.
+    let out = Command::new("git").args(["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"])
+        .current_dir(wt).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    out.split('\0').filter_map(|e| e.get(3..)).filter(|p| !p.is_empty()).map(str::to_string)
         .filter(|p| pats.iter().any(|g| g.matches(p) || g.matches(Path::new(p).file_name().and_then(|f| f.to_str()).unwrap_or(""))))
         .collect()
 }
@@ -447,6 +454,11 @@ pub fn status(cwd: &Path, id: Option<&str>, task: Option<&str>) -> Result<String
             }
         }
         let _ = writeln!(o, "\ntask:\n{}", t["task"].as_str().unwrap_or("").trim());
+        let assumed: Vec<&str> = t["assumed"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+        if !assumed.is_empty() {
+            let _ = writeln!(o, "\ndecided by the worker (ASSUMED; check these):\n{}",
+                             assumed.iter().map(|x| format!("- {x}")).collect::<Vec<_>>().join("\n"));
+        }
         for (k, title) in [("diffstat", "changes"), ("report", "worker report"), ("verify_output", "verification")] {
             if let Some(v) = t[k].as_str().filter(|v| !v.trim().is_empty()) {
                 let _ = writeln!(o, "\n{title}:\n{}", v.trim());
@@ -563,8 +575,12 @@ pub fn done(cwd: &Path, id: Option<&str>, delete_branches: bool) -> Result<Strin
         bail!("batch is still running (batch_stop first)");
     }
     let repo = repo_root(cwd)?;
-    let _ = git(&repo, &["worktree", "prune"]);
     let bid = st["id"].as_str().unwrap_or("").to_string();
+    // A runner that was stopped or crashed never removed its slot worktrees (`git worktree prune` only forgets
+    // worktrees whose directory is already gone): remove them, before the branches they have checked out.
+    let removed = slot_worktrees(&repo, &bid).into_iter()
+        .filter(|wt| git(&repo, &["worktree", "remove", "--force", wt]).is_ok()).count();
+    let _ = git(&repo, &["worktree", "prune"]);
     let mut deleted = 0;
     if delete_branches {
         for t in st["tasks"].as_array().into_iter().flatten() {
@@ -575,7 +591,17 @@ pub fn done(cwd: &Path, id: Option<&str>, delete_branches: bool) -> Result<Strin
     }
     st["reviewed"] = true.into();
     save_state(&dir, &st)?;
-    Ok(format!("batch {bid} marked reviewed{}", if delete_branches { format!("; {deleted} branches deleted") } else { String::new() }))
+    Ok(format!("batch {bid} marked reviewed{}{}", if removed > 0 { format!("; {removed} leftover worktree(s) removed") } else { String::new() },
+               if delete_branches { format!("; {deleted} branches deleted") } else { String::new() }))
+}
+
+/// Worktrees of `repo` that are slots of batch `bid` (named by make_slot: `<repo>-b<bid>-<slot>`).
+fn slot_worktrees(repo: &Path, bid: &str) -> Vec<String> {
+    let marker = format!("-b{bid}-");
+    git(repo, &["worktree", "list", "--porcelain"]).unwrap_or_default().lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .filter(|p| Path::new(p).file_name().and_then(|f| f.to_str()).is_some_and(|f| f.contains(&marker)))
+        .map(String::from).collect()
 }
 
 /// Batches in this repo not yet marked reviewed: (id, state, "passed/total").
@@ -639,5 +665,555 @@ mod tests {
         assert_eq!(find_wait(&queue, "nope", "T2"), None);
         // T2 should NOT match T5's holder (prefix is "batch xyz789 T5 ", not "batch abc123 T2 ")
         assert_eq!(find_wait(&queue, "abc123", "T5"), None);
+    }
+
+
+    // ------------------------------------------------------------------ strs
+
+    #[test]
+    fn strs_returns_single_string_for_string_value() {
+        assert_eq!(strs(&json!("hello")), vec!["hello".to_string()]);
+        assert_eq!(strs(&json!("  ")), Vec::<String>::new()); // whitespace-only is empty
+        assert_eq!(strs(&json!("  trim  ")), vec!["  trim  ".to_string()]); // non-whitespace
+    }
+
+    #[test]
+    fn strs_returns_array_elements_as_strings() {
+        let v = json!(["a", "b", "c"]);
+        assert_eq!(strs(&v), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn strs_filters_non_string_array_elements() {
+        let v = json!(["a", 42, null, "b", true, "c"]);
+        assert_eq!(strs(&v), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn strs_returns_empty_for_non_string_and_non_array() {
+        assert_eq!(strs(&json!(42)), Vec::<String>::new());
+        assert_eq!(strs(&json!(null)), Vec::<String>::new());
+        assert_eq!(strs(&json!({})), Vec::<String>::new());
+        assert_eq!(strs(&json!([])), Vec::<String>::new());
+    }
+
+    // ------------------------------------------------------------------ chrono_id
+
+    #[test]
+    fn chrono_id_format_is_sortable_iso_date_time() {
+        let id = chrono_id();
+        // Format: %Y%m%d-%H%M%S (e.g. 20261207-121501)
+        assert!(id.len() >= 15, "chrono_id should be at least 15 chars, got {}", id);
+        // Should match pattern: 8 digits, dash, 6 digits
+        let digits: Vec<char> = id.chars().filter(|c| c.is_ascii_digit()).collect();
+        assert_eq!(digits.len(), 14, "chrono_id should have exactly 14 digits, got {}", id);
+        // Should contain a dash at position 8
+        assert_eq!(id.chars().nth(8), Some('-'), "chrono_id should have dash at position 8, got {}", id);
+    }
+
+    #[test]
+    fn chrono_id_is_unique_on_consecutive_calls() {
+        let id1 = chrono_id();
+        std::thread::sleep(std::time::Duration::from_millis(1100)); // 1+ second gap
+        let id2 = chrono_id();
+        assert_ne!(id1, id2, "chrono_id should be unique on consecutive calls: both got {}", id1);
+    }
+
+    // ------------------------------------------------------------------ counts
+
+    #[test]
+    fn counts_all_zero_for_empty_tasks() {
+        let st = json!({"tasks": []});
+        let c = counts(&st);
+        assert_eq!(c.total, 0);
+        assert_eq!(c.passed, 0);
+        assert_eq!(c.failed, 0);
+        assert_eq!(c.error, 0);
+        assert_eq!(c.running, 0);
+        assert_eq!(c.queued, 0);
+    }
+
+    #[test]
+    fn counts_empty_array_for_missing_tasks_key() {
+        let st = json!({});
+        let c = counts(&st);
+        assert_eq!(c.total, 0);
+    }
+
+    #[test]
+    fn counts_single_task_per_status() {
+        for status in ["passed", "failed", "error", "running", "queued", "unknown"] {
+            let c = counts(&json!({"tasks": [{"status": status}]}));
+            let got = [c.passed, c.failed, c.error, c.running, c.queued];
+            let want = match status {
+                "passed" => [1, 0, 0, 0, 0], "failed" => [0, 1, 0, 0, 0], "error" => [0, 0, 1, 0, 0],
+                "running" => [0, 0, 0, 1, 0], _ => [0, 0, 0, 0, 1], // anything else is still queued
+            };
+            assert_eq!((c.total, got), (1, want), "status={status}");
+        }
+    }
+
+    #[test]
+    fn counts_mixed_statuses_correctly() {
+        let st = json!({"tasks": [
+            {"status": "passed"},
+            {"status": "passed"},
+            {"status": "failed"},
+            {"status": "error"},
+            {"status": "running"},
+            {"status": "queued"},
+            {"status": "unknown"},
+        ]});
+        let c = counts(&st);
+        assert_eq!(c.total, 7);
+        assert_eq!(c.passed, 2);
+        assert_eq!(c.failed, 1);
+        assert_eq!(c.error, 1);
+        assert_eq!(c.running, 1);
+        assert_eq!(c.queued, 2); // queued + unknown
+    }
+
+    #[test]
+    fn counts_null_status_is_queued() {
+        let st = json!({"tasks": [{"status": null}]});
+        let c = counts(&st);
+        assert_eq!(c.total, 1);
+        assert_eq!(c.queued, 1);
+    }
+
+    // ------------------------------------------------------------------ protected_changes
+
+    #[test]
+    fn protected_changes_empty_protect_returns_empty() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-empty-protect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.py"), "x").unwrap();
+        let changes = protected_changes(&d, &[]);
+        assert!(changes.is_empty(), "empty protect should return empty changes, got {:?}", changes);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn protected_changes_no_changes_returns_empty() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-no-changes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.py"), "x").unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        // No changes
+        let changes = protected_changes(&d, &["a.py".into()]);
+        assert!(changes.is_empty(), "no changes should return empty, got {:?}", changes);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn protected_changes_deleted_protected_file_counts_as_change() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-deleted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("protected.txt"), "keep").unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        // Delete the protected file
+        std::fs::remove_file(d.join("protected.txt")).unwrap();
+        let changes = protected_changes(&d, &["protected.txt".into()]);
+        eprintln!("DEBUG: d={:?}", d);
+        eprintln!("DEBUG: changes={:?}", changes);
+        assert_eq!(changes, vec!["protected.txt".to_string()], "deleted protected file should be caught");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn protected_changes_nested_glob_double_star() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("src").join("nested")).unwrap();
+        std::fs::write(d.join("src").join("deep.snap"), "x").unwrap();
+        std::fs::write(d.join("src").join("nested").join("deep.snap"), "x").unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        // Modify both
+        std::fs::write(d.join("src").join("deep.snap"), "changed").unwrap();
+        std::fs::write(d.join("src").join("nested").join("deep.snap"), "changed").unwrap();
+        let changes = protected_changes(&d, &["**/*.snap".into()]);
+        assert_eq!(changes.len(), 2);
+        assert!(changes.contains(&"src/deep.snap".to_string()));
+        assert!(changes.contains(&"src/nested/deep.snap".to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn protected_changes_no_protect_globs_returns_empty() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-no-globs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let changes = protected_changes(&d, &[]);
+        assert!(changes.is_empty(), "no protect globs => empty");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn protected_changes_unicode_filename() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-unicode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("café.py"), "x").unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        std::fs::write(d.join("café.py"), "changed").unwrap();
+        let changes = protected_changes(&d, &["café.py".into()]);
+        assert!(changes.contains(&"café.py".to_string()), "unicode file should be caught, got {:?}", changes);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn protected_changes_renamed_file_detected() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-renamed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("old.txt"), "x").unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        // Rename: delete old, create new
+        std::fs::remove_file(d.join("old.txt")).unwrap();
+        std::fs::write(d.join("new.txt"), "x").unwrap();
+        let changes = protected_changes(&d, &["old.txt".into(), "new.txt".into()]);
+        // old.txt is deleted (tracked change), new.txt is untracked
+        assert!(changes.contains(&"old.txt".to_string()), "deleted old should be caught");
+        assert!(changes.contains(&"new.txt".to_string()), "new file should be caught");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn protected_changes_untracked_not_matching_protect() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-untracked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("keep.txt"), "x").unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        // Create untracked file not matching protect
+        std::fs::write(d.join("unrelated.py"), "x").unwrap();
+        let changes = protected_changes(&d, &["keep.txt".into()]);
+        assert!(changes.is_empty(), "untracked file not matching protect should not be caught");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn protected_changes_invalid_glob_ignored() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-invalid-glob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.py"), "x").unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        std::fs::write(d.join("a.py"), "changed").unwrap();
+        // Invalid glob is silently ignored (filter_map .ok())
+        let changes = protected_changes(&d, &["[invalid".into()]);
+        assert!(changes.is_empty(), "invalid glob should not match anything");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ------------------------------------------------------------------ find_wait
+
+    #[test]
+    fn done_finds_the_batch_slot_worktrees_only() {
+        let d = crate::test_dir("batch-slots");
+        let repo = d.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&repo).output().unwrap(); };
+        g(&["init", "-q"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"]);
+        for name in ["repo-b42-0", "repo-b42-1", "repo-b421-0", "other"] {
+            g(&["worktree", "add", "-q", "--detach", &d.join(name).to_string_lossy()]);
+        }
+        let mut found: Vec<String> = slot_worktrees(&repo, "42").iter()
+            .map(|p| Path::new(p).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        found.sort();
+        assert_eq!(found, vec!["repo-b42-0", "repo-b42-1"]);
+    }
+
+    #[test]
+    fn find_wait_empty_queue_returns_none() {
+        let queue: Vec<Holder> = vec![];
+        assert_eq!(find_wait(&queue, "any", "bid"), None);
+    }
+
+    #[test]
+    fn find_wait_prefix_exact_match() {
+        let queue = vec![
+            Holder { pid: 1, label: "batch abc T1 ".into(), since: 100 },
+        ];
+        assert_eq!(find_wait(&queue, "abc", "T1"), Some((1, 100)));
+    }
+
+    #[test]
+    fn find_wait_prefix_with_extra_text() {
+        let queue = vec![
+            Holder { pid: 1, label: "batch abc T1 some worker text here".into(), since: 100 },
+        ];
+        assert_eq!(find_wait(&queue, "abc", "T1"), Some((1, 100)));
+    }
+
+    #[test]
+    fn find_wait_prefix_partial_batch_id_no_match() {
+        let queue = vec![
+            Holder { pid: 1, label: "batch abc123 T1 ".into(), since: 100 },
+        ];
+        // "abc" should NOT match "abc123" because prefix is "batch abc T1 " not "batch abc123 T1 "
+        assert_eq!(find_wait(&queue, "abc", "T1"), None);
+    }
+
+    #[test]
+    fn find_wait_first_match_in_queue_order() {
+        let queue = vec![
+            Holder { pid: 1, label: "batch abc T1 first".into(), since: 100 },
+            Holder { pid: 2, label: "batch abc T1 second".into(), since: 200 },
+        ];
+        // Should return first match (position 1)
+        assert_eq!(find_wait(&queue, "abc", "T1"), Some((1, 100)));
+    }
+
+    #[test]
+    fn find_wait_spaces_in_batch_and_task_ids() {
+        let queue = vec![
+            Holder { pid: 1, label: "batch batch id T task id ".into(), since: 42 },
+        ];
+        assert_eq!(find_wait(&queue, "batch id", "T task id"), Some((1, 42)));
+    }
+
+    // ------------------------------------------------------------------ find (no batches)
+
+    #[test]
+    fn find_returns_error_for_no_batches_in_empty_repo() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-find-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+        // No batches exist
+        let result = find(&d, None);
+        assert!(result.is_err(), "find should error when no batches exist");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("no batches"), "error should mention 'no batches', got: {}", err);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn find_returns_error_for_non_git_directory() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-find-notgit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let result = find(&d, None);
+        assert!(result.is_err(), "find should error for non-git directory");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn find_returns_latest_batch_when_multiple_exist() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-find-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+
+        let batches_dir = d.join(".ldg").join("batches");
+        std::fs::create_dir_all(&batches_dir).unwrap();
+
+        // Create batch "aaa" (older)
+        let dir_aaa = batches_dir.join("aaa");
+        std::fs::create_dir_all(&dir_aaa).unwrap();
+        std::fs::write(dir_aaa.join("state.json"), r#"{"id":"aaa"}"#).unwrap();
+
+        // Create batch "zzz" (newer, will be returned)
+        let dir_zzz = batches_dir.join("zzz");
+        std::fs::create_dir_all(&dir_zzz).unwrap();
+        std::fs::write(dir_zzz.join("state.json"), r#"{"id":"zzz"}"#).unwrap();
+
+        let result = find(&d, None).unwrap();
+        assert_eq!(result.file_name().unwrap(), "zzz", "should return latest batch");
+
+        let result = find(&d, Some("aaa")).unwrap();
+        assert_eq!(result.file_name().unwrap(), "aaa");
+
+        let result = find(&d, Some("zzz")).unwrap();
+        assert_eq!(result.file_name().unwrap(), "zzz");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn find_returns_error_for_nonexistent_batch_id() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-find-nonexist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+
+        let result = find(&d, Some("nonexistent"));
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("nonexistent"), "error should mention batch id");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn find_ignores_dirs_without_state_json() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-find-nojson-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+
+        let batches_dir = d.join(".ldg").join("batches");
+        std::fs::create_dir_all(&batches_dir).unwrap();
+
+        // A dir without state.json should be ignored
+        std::fs::create_dir_all(batches_dir.join("nobody")).unwrap();
+
+        // Create a real batch
+        let real = batches_dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("state.json"), r#"{"id":"real"}"#).unwrap();
+
+        let result = find(&d, None).unwrap();
+        assert_eq!(result.file_name().unwrap(), "real");
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ------------------------------------------------------------------ chrono_id edge cases
+
+    #[test]
+    fn chrono_id_is_alphanumeric_dash_underscore_safe() {
+        let id = chrono_id();
+        for c in id.chars() {
+            assert!(c.is_ascii_alphanumeric() || c == '-' || c == '_',
+                "chrono_id char {:?} is not alphanumeric, dash, or underscore", c);
+        }
+    }
+
+    // ------------------------------------------------------------------ running_batch
+
+    #[test]
+    fn running_batch_returns_none_when_no_batches() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-running-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+        assert!(running_batch(&d).is_none(), "no running batch in empty repo");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn running_batch_returns_none_when_no_running_batches() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-running-finished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+
+        let batches_dir = d.join(".ldg").join("batches");
+        std::fs::create_dir_all(&batches_dir).unwrap();
+
+        // A finished batch
+        let finished = batches_dir.join("finished");
+        std::fs::create_dir_all(&finished).unwrap();
+        std::fs::write(&finished.join("state.json"), r#"{"id":"finished","state":"finished"}"#).unwrap();
+
+        assert!(running_batch(&d).is_none(), "no running batch when all finished");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn running_batch_returns_id_of_running_batch() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-running-found-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+
+        let batches_dir = d.join(".ldg").join("batches");
+        std::fs::create_dir_all(&batches_dir).unwrap();
+
+        // A running batch
+        let running = batches_dir.join("running-batch");
+        std::fs::create_dir_all(&running).unwrap();
+        std::fs::write(&running.join("state.json"), format!(r#"{{"id":"running-batch","state":"running","pid":{}}}"#, std::process::id())).unwrap();
+
+        let result = running_batch(&d);
+        assert_eq!(result, Some("running-batch".to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn running_batch_skips_non_running_batches() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-running-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+
+        let batches_dir = d.join(".ldg").join("batches");
+        std::fs::create_dir_all(&batches_dir).unwrap();
+
+        // A finished batch
+        let finished = batches_dir.join("finished");
+        std::fs::create_dir_all(&finished).unwrap();
+        std::fs::write(&finished.join("state.json"), r#"{"id":"finished","state":"finished"}"#).unwrap();
+
+        // A running batch
+        let running = batches_dir.join("running");
+        std::fs::create_dir_all(&running).unwrap();
+        std::fs::write(&running.join("state.json"), format!(r#"{{"id":"running","state":"running","pid":{}}}"#, std::process::id())).unwrap();
+
+        let result = running_batch(&d);
+        assert_eq!(result, Some("running".to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn running_batch_handles_malformed_state_json() {
+        let d = std::env::temp_dir().join(format!("ldg-batch-test-running-malformed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&d).output().unwrap(); };
+        g(&["init", "-q"]);
+
+        let batches_dir = d.join(".ldg").join("batches");
+        std::fs::create_dir_all(&batches_dir).unwrap();
+
+        // A batch with bad JSON
+        let bad = batches_dir.join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(&bad.join("state.json"), "not json at all").unwrap();
+
+        // A valid running batch
+        let running = batches_dir.join("good");
+        std::fs::create_dir_all(&running).unwrap();
+        std::fs::write(&running.join("state.json"), format!(r#"{{"id":"good","state":"running","pid":{}}}"#, std::process::id())).unwrap();
+
+        let result = running_batch(&d);
+        assert_eq!(result, Some("good".to_string()));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

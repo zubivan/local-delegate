@@ -10,8 +10,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// ldg's state directory, `~/.local/state/ldg`. Tests get a private one (crate::test_dir's area), so they never
+/// add task logs or transcripts to the user's.
+pub fn state_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join("ldg-tests").join(std::process::id().to_string()).join("state");
+    }
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/ldg")
+}
+
 pub fn tasks_dir() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/ldg/tasks")
+    state_dir().join("tasks")
 }
 
 fn now_unix() -> u64 {
@@ -108,8 +117,10 @@ fn shell_write_target(cmd: &str) -> Option<String> {
             (None, '\'' | '"') => quote = Some(c),
             (None, '>') if !prev.is_ascii_digit() && prev != '>' && chars.get(i + 1) != Some(&'&') => {
                 let rest: String = chars[i + 1..].iter().collect();
-                let target = rest.trim_start_matches('>').split_whitespace().next()?.to_string();
-                if target != "/dev/null" && !target.starts_with('&') {
+                let word = rest.trim_start_matches('>').split_whitespace().next()?;
+                // `> 'out.txt'` writes out.txt: the shell removes the quotes
+                let target = word.trim_matches(['\'', '"']).to_string();
+                if !target.is_empty() && target != "/dev/null" && !word.starts_with('&') {
                     return Some(target);
                 }
             }
@@ -495,7 +506,7 @@ edits: {line}", same.len()));
 const TRANSCRIPT_BYTES: u64 = 2_000_000_000;
 
 pub fn transcripts_dir() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/ldg/transcripts")
+    state_dir().join("transcripts")
 }
 
 /// Cut long strings (tool output, file contents) to head + tail.
@@ -621,6 +632,257 @@ mod tests {
                   "grep -n 'a > b' x.js", "ls -la", "make 2> err.txt >&2"] {
             assert_eq!(t(c), None, "{c}");
         }
+    }
+
+    #[test]
+    fn fmt_secs_basic() {
+        assert_eq!(fmt_secs(0), "0s");
+        assert_eq!(fmt_secs(59), "59s");
+        assert_eq!(fmt_secs(60), "1m00s");
+        assert_eq!(fmt_secs(61), "1m01s");
+        assert_eq!(fmt_secs(120), "2m00s");
+        assert_eq!(fmt_secs(3661), "61m01s");
+        assert_eq!(fmt_secs(99999), "1666m39s");
+    }
+
+    #[test]
+    fn kilo_basic() {
+        assert_eq!(kilo(0), "0");
+        assert_eq!(kilo(999), "999");
+        assert_eq!(kilo(1000), "1k");
+        assert_eq!(kilo(1499), "1k");
+        assert_eq!(kilo(1500), "2k");
+        assert_eq!(kilo(2000), "2k");
+        assert_eq!(kilo(2499), "2k");
+        assert_eq!(kilo(2500), "3k");
+        assert_eq!(kilo(999999), "1000k");
+    }
+
+    #[test]
+    fn signature_non_bash() {
+        let edit_sig = |p: &str| signature("edit", &json!({"path": p}));
+        assert_eq!(edit_sig("/w/src/main.rs"), "edit /w/src/main.rs");
+        let write_sig = |p: &str| signature("write", &json!({"file_path": p}));
+        assert_eq!(write_sig("/w/src/main.rs"), "write /w/src/main.rs");
+        let no_path = signature("edit", &json!({}));
+        assert_eq!(no_path, "edit ");
+    }
+
+    #[test]
+    fn signature_whitespace_collapsed() {
+        let bash = |c: &str| signature("bash", &json!({"command": c}));
+        let sig = bash("cat   file   with   spaces.txt");
+        assert!(sig.contains("cat file with spaces.txt"));
+    }
+
+    #[test]
+    fn clip_edge_cases() {
+        assert_eq!(clip("hello", 0), "…");
+        assert_eq!(clip("a", 1), "a");
+        assert_eq!(clip("abc", 3), "abc");
+        assert_eq!(clip("abcd", 3), "abc…");
+    }
+
+    #[test]
+    fn content_text_basic() {
+        let s = |v: &Value| content_text(v);
+        assert_eq!(s(&json!("hello")), "hello");
+        assert_eq!(s(&json!([{"text": "a"}, {"text": "b"}])), "a\nb");
+        assert_eq!(s(&json!([{"type": "thinking", "thinking": "x"}, {"text": "y"}])), "y");
+        assert_eq!(s(&json!([])), "");
+        assert_eq!(s(&json!(42)), "");
+        assert_eq!(s(&json!(null)), "");
+    }
+
+    #[test]
+    fn content_text_multibyte() {
+        let s = |v: &Value| content_text(v);
+        let v = json!([{"text": "こんにちは"}, {"text": "世界"}]);
+        assert_eq!(s(&v), "こんにちは\n世界");
+        let v2 = json!("🌍こんにちは");
+        assert_eq!(s(&v2), "🌍こんにちは");
+    }
+
+    #[test]
+    fn content_text_array_empty() {
+        let s = |v: &Value| content_text(v);
+        assert_eq!(s(&json!([])), "");
+        assert_eq!(s(&json!([null])), "");
+        assert_eq!(s(&json!([1, 2, 3])), "");
+    }
+
+    #[test]
+    fn shell_write_target_more_forms() {
+        let t = |c: &str| shell_write_target(c);
+        assert_eq!(t("echo hi >> out.txt").as_deref(), Some("out.txt"));
+        assert_eq!(t("echo hi | tee -a out.txt").as_deref(), Some("out.txt"));
+        assert_eq!(t("perl -i -pe 's/a/b/' src/x.js").as_deref(), Some("src/x.js"));
+        assert_eq!(t("echo hi > /dev/null"), None);
+        assert_eq!(t("echo hi > /dev/null 2>&1"), None);
+        assert_eq!(t("2>&1 echo hi"), None);
+        assert_eq!(t("echo hi > '/tmp/x'").as_deref(), Some("/tmp/x"));
+        assert_eq!(t("echo hi > '/dev/null'"), None);
+        assert_eq!(t("cd /w && echo hi > out.txt && cat out.txt").as_deref(), Some("out.txt"));
+        assert_eq!(t(""), None);
+    }
+
+    #[test]
+    fn shell_write_target_quoted_paths() {
+        let t = |c: &str| shell_write_target(c);
+        assert_eq!(t("echo hi > '\''out.txt'\''").as_deref(), Some("out.txt"));
+        assert_eq!(t("echo hi > \"out.txt\"").as_deref(), Some("out.txt"));
+        assert_eq!(t("echo hi > out.txt").as_deref(), Some("out.txt"));
+    }
+
+    #[test]
+    fn shell_write_target_dev_null() {
+        let t = |c: &str| shell_write_target(c);
+        assert_eq!(t("echo hi > /dev/null"), None);
+        assert_eq!(t("echo hi > /dev/null 2>&1"), None);
+        assert_eq!(t("echo hi 2> /dev/null"), None);
+        assert_eq!(t("echo hi >&2"), None);
+    }
+
+    #[test]
+    fn shell_write_target_pipe_chain() {
+        let t = |c: &str| shell_write_target(c);
+        assert_eq!(t("cat in.txt | tee out.txt | cat").as_deref(), Some("out.txt"));
+        assert_eq!(t("sed -i 's/a/b/' in.txt | cat").as_deref(), Some("in.txt"));
+    }
+
+    #[test]
+    fn prune_respects_keep_limit() {
+        let dir = std::env::temp_dir().join(format!("ldg-prune-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..2 {
+            let name = format!("{:04}.json", i);
+            std::fs::write(dir.join(&name), format!("content{}", i)).unwrap();
+        }
+        prune(&dir, 5);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(files.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_transcripts_prunes_to_keep() {
+        let dir = std::env::temp_dir().join(format!("ldg-prune-transcripts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..3 {
+            let name = format!("{:04}.jsonl", i);
+            std::fs::write(dir.join(&name), "x".repeat(100)).unwrap();
+        }
+        prune_transcripts(&dir, 150);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(files.len() <= 2);
+        assert!(!files.contains(&"0000.jsonl".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_transcripts_no_prune_under_limit() {
+        let dir = std::env::temp_dir().join(format!("ldg-prune-tlimit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0000.jsonl"), "x".repeat(50)).unwrap();
+        prune_transcripts(&dir, 100);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(files.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_interrupted_missing_id() {
+        let dir = std::env::temp_dir().join(format!("ldg-mark-interrupted-no-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = json!({"state": "running"});
+        mark_interrupted(&v);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(files.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summary_empty_tracker() {
+        let t = Tracker::new("pi", "m", Path::new("/w"), "x", json!({}));
+        let s = t.summary();
+        assert!(s.contains("s"));
+        assert!(!s.contains("turn"));
+        assert!(!s.contains("edited"));
+        assert!(!s.contains("failed"));
+        assert!(!s.contains("tok"));
+        let _ = std::fs::remove_file(&t.log_path);
+        let _ = std::fs::remove_file(&t.status_path);
+        let _ = std::fs::remove_file(&t.transcript_path);
+    }
+
+    #[test]
+    fn summary_errors_count() {
+        let t = Tracker::new("pi", "m", Path::new("/w"), "x", json!({}));
+        t.on_line(r#"{"type":"tool_execution_end","isError":true,"result":{"content":[{"type":"text","text":"error: bad"}]}}"#);
+        t.on_line(r#"{"type":"tool_execution_end","isError":true,"result":{"content":[{"type":"text","text":"error: bad2"}]}}"#);
+        let s = t.summary();
+        assert!(s.contains("2 failed tool calls"));
+        let _ = std::fs::remove_file(&t.log_path);
+        let _ = std::fs::remove_file(&t.status_path);
+        let _ = std::fs::remove_file(&t.transcript_path);
+    }
+
+    #[test]
+    fn checkpoints_empty() {
+        let t = Tracker::new("pi", "m", Path::new("/w"), "x", json!({}));
+        assert!(t.checkpoints().is_empty());
+        let _ = std::fs::remove_file(&t.log_path);
+        let _ = std::fs::remove_file(&t.status_path);
+        let _ = std::fs::remove_file(&t.transcript_path);
+    }
+
+    #[test]
+    fn version_increments() {
+        let t = Tracker::new("pi", "m", Path::new("/w"), "x", json!({}));
+        let v0 = t.version();
+        t.on_line(r#"{"type":"turn_start"}"#);
+        assert!(t.version() > v0);
+        t.on_line(r#"{"type":"tool_execution_start","toolName":"bash","args":{"command":"ls"}}"#);
+        assert!(t.version() > v0);
+        let _ = std::fs::remove_file(&t.log_path);
+        let _ = std::fs::remove_file(&t.status_path);
+        let _ = std::fs::remove_file(&t.transcript_path);
+    }
+
+    #[test]
+    fn annotate_appends_record() {
+        let dir = std::env::temp_dir().join(format!("ldg-annotate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        std::fs::write(&path, "").unwrap();
+        annotate(path.to_str().unwrap(), json!({"type": "ldg_grade", "passed": true}));
+        let content = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = content.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines.len(), 1);
+        let last: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(last["passed"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn annotate_empty_transcript() {
+        annotate("", json!({"type": "ldg_grade"}));
+        annotate("  ", json!({"type": "ldg_grade"}));
+    }
+
+    #[test]
+    fn shell_write_target_sed_i_macos() {
+        let t = |c: &str| shell_write_target(c);
+        assert_eq!(t("sed -i '' 's/a/b/' src/x.js").as_deref(), Some("src/x.js"));
+        assert_eq!(t("sed -i 's/a/b/' src/x.js").as_deref(), Some("src/x.js"));
+    }
+
+    #[test]
+    fn shell_write_target_perl_in_place() {
+        let t = |c: &str| shell_write_target(c);
+        assert_eq!(t("perl -i -pe 's/a/b/' src/x.js").as_deref(), Some("src/x.js"));
+        assert_eq!(t("perl -pi -e 's/a/b/' src/x.js").as_deref(), Some("src/x.js"));
     }
 
     #[test]
