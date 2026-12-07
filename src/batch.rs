@@ -1647,7 +1647,7 @@ mod tests {
         let inc = sh.dir.join("incoming");
         std::fs::create_dir_all(&inc).unwrap();
         std::fs::write(inc.join("1-1.json"), serde_json::to_string_pretty(&json!({"tasks": [
-            {"id": "T3", "task": "prev", "mode": "edit", "status": "queued"}]})).unwrap());
+            {"id": "T3", "task": "prev", "mode": "edit", "status": "queued"}]})).unwrap()).unwrap();
         let tasks = json!([{"task": "next"}]);
         let out = add(&root, None, &tasks).unwrap();
         assert!(out.contains("T4"), "defaults skip the id already waiting: {out}");

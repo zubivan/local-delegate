@@ -70,17 +70,17 @@ MIT License (`LICENSE-APACHE`, `LICENSE-MIT`).
 
 ## Releasing
 
-Each release ships one native tarball per platform (a Linux tarball is **not** cross-compiled from
-macOS: the TLS dependency `aws-lc` needs the target's C compiler). To make a release:
+Releases are built on an Apple silicon Mac: macOS natively, Linux (arm64 and x86_64) in Apple
+[`container`](https://github.com/apple/container), because a Linux binary cannot be cross-compiled from
+macOS (the TLS dependency `aws-lc` needs the target's C compiler). CI runs on Linux only; the release
+script runs the full test suite on all three targets.
 
 ```sh
-# 1. bump the version in Cargo.toml (the `[package]` `version`)
-# 2. tag it, then push the tag
-git tag vX.Y.Z
-git push origin vX.Y.Z
+# 1. bump the version in Cargo.toml and commit
+git tag -a vX.Y.Z -m "ldg vX.Y.Z" && git push origin vX.Y.Z
+scripts/release.sh vX.Y.Z            # build and test into dist/vX.Y.Z/
+scripts/release.sh vX.Y.Z --upload   # ... and attach them to the GitHub release
 ```
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds on `macos-latest` and Linux runners,
-packages `ldg` with `README.md` and both `LICENSE` files into
-`ldg-<tag>-<target>.tar.gz` (with a `ldg-<tag>-<target>.tar.gz.sha256` beside it), and uploads both
-to the GitHub release. Users install from the tarball as shown in [docs/install.md](docs/install.md).
+Each target becomes `ldg-<tag>-<target>.tar.gz` (the binary, `README.md` and both `LICENSE` files) with a
+`.sha256` beside it. Users install from the tarball as shown in [docs/install.md](docs/install.md).

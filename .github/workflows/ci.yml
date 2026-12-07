@@ -9,7 +9,7 @@ jobs:
   build-and-test:
     strategy:
       matrix:
-        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm]
+        os: [ubuntu-latest, ubuntu-24.04-arm]  # macOS is built and tested locally (scripts/release.sh)
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
