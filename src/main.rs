@@ -1,5 +1,7 @@
 //! `ldg` — delegate work from Claude to local models served by Ollama.
 mod bench;
+mod checkpoint;
+mod tools;
 mod config;
 mod delegate;
 mod files;
@@ -79,6 +81,9 @@ enum Cmd {
         /// Max seconds to wait in the machine-wide GPU queue
         #[arg(long)]
         gpu_wait: Option<u64>,
+        /// Tooling for the worker, as JSON: {"path": [dirs], "env": {"K": "v"}, "writable": [dirs]}
+        #[arg(long)]
+        tools: Option<String>,
     },
     /// Run a command under the Seatbelt profile used for non-Claude harnesses: writes only to --cwd
     /// (and ldg's private dir), network only to localhost, credential stores unreadable.
@@ -182,14 +187,6 @@ enum Cmd {
     },
     /// Show the machine-wide GPU gate: who holds it and who is waiting.
     Gpu,
-    /// Render an SVG to PNG on a white background, for vision models (macOS sips; works in the worker sandbox).
-    Render {
-        svg: PathBuf,
-        png: PathBuf,
-        /// Longest side in pixels
-        #[arg(long, default_value_t = 1600)]
-        max_px: u32,
-    },
 }
 
 #[derive(Subcommand)]
@@ -205,6 +202,15 @@ enum BatchCmd {
     #[command(hide = true)]
     Run { dir: PathBuf },
     /// Progress of a batch (default latest), or one task's details.
+    /// Wait until a batch (default latest) ends, then report. Run it in the background to be woken when it ends.
+    Wait {
+        id: Option<String>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Give up after this many hours
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
+    },
     Status {
         id: Option<String>,
         #[arg(long)]
@@ -260,6 +266,15 @@ enum HandoffCmd {
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
     },
+    /// Wait until a run (default latest) ends, then report. Run it in the background to be woken when it ends.
+    Wait {
+        id: Option<String>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Give up after this many hours
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
+    },
     /// List runs in this repository.
     List {
         #[arg(long, default_value = ".")]
@@ -297,12 +312,13 @@ fn main() -> Result<()> {
                            "cwd": std::env::current_dir()?.to_string_lossy()});
             Ok(println!("{}", delegate::ask(&cfg, &a, None)?))
         }
-        Cmd::Task { task, cwd, edit, allow, model, no_sandbox, max_turns, timeout, harness, verify, retries, gpu_wait } => {
+        Cmd::Task { task, cwd, edit, allow, model, no_sandbox, max_turns, timeout, harness, verify, retries, gpu_wait, tools } => {
+            let tools: serde_json::Value = match tools { Some(t) => serde_json::from_str(&t).context("--tools must be JSON")?, None => serde_json::Value::Null };
             let a = json!({"task": task, "cwd": cwd.canonicalize()?.to_string_lossy(),
                            "mode": if edit { "edit" } else { "read" }, "allow_commands": allow,
                            "model": model, "max_turns": max_turns, "timeout_s": timeout,
                            "sandbox": !no_sandbox, "harness": harness, "verify": verify, "retries": retries,
-                           "gpu_wait_s": gpu_wait});
+                           "gpu_wait_s": gpu_wait, "tools": tools});
             Ok(println!("{}", delegate::task(&cfg, &a, None)?))
         }
         Cmd::Claude { model, proxy, think_off, args } => {
@@ -337,6 +353,7 @@ fn main() -> Result<()> {
                 }
                 BatchCmd::Run { dir } => batch::run(&cfg, &dir).map(|_| String::new()),
                 BatchCmd::Status { id, task, cwd } => batch::status(&cwd, id.as_deref(), task.as_deref()),
+                BatchCmd::Wait { id, cwd, hours } => batch::wait(&cwd, id.as_deref(), std::time::Duration::from_secs(hours * 3600)),
                 BatchCmd::Merge { id, tasks, cwd } => batch::merge(&cwd, id.as_deref(), &tasks),
                 BatchCmd::Stop { id, cwd } => batch::stop(&cwd, id.as_deref()),
                 BatchCmd::Done { id, delete_branches, cwd } => batch::done(&cwd, id.as_deref(), delete_branches),
@@ -352,6 +369,7 @@ fn main() -> Result<()> {
                     plan_text: std::fs::read_to_string(&plan)?, cwd: &cwd, model, in_place, foreground }),
                 HandoffCmd::Run { run_dir } => handoff::run_plan(&cfg, &run_dir).map(|_| String::new()),
                 HandoffCmd::Status { id, cwd } => handoff::status(&cwd, id.as_deref()),
+                HandoffCmd::Wait { id, cwd, hours } => handoff::wait(&cwd, id.as_deref(), std::time::Duration::from_secs(hours * 3600)),
                 HandoffCmd::List { cwd } => handoff::list(&cwd),
                 HandoffCmd::Stop { id, cwd } => handoff::stop(&cwd, id.as_deref()),
                 HandoffCmd::Done { id, cwd, delete_branch } => handoff::done(&cwd, id.as_deref(), delete_branch),
@@ -391,10 +409,6 @@ fn main() -> Result<()> {
                 PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/settings.json")
             });
             Ok(println!("{}", hooks::uninstall(&settings)?))
-        }
-        Cmd::Render { svg, png, max_px } => {
-            files::render_svg(&svg, &png, max_px)?;
-            Ok(println!("{}", png.display()))
         }
         Cmd::Gpu => {
             let gate = gpu::Gate::machine()?;

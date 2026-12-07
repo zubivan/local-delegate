@@ -17,6 +17,13 @@ description: Resume after a local-model handoff run: review what the local model
 3. **Fix:** for failed or stopped tasks, read the journal entry (the worker's report plus verification
    output). Either fix it yourself in the worktree, or, if a lot remains, write a new plan for the rest
    and hand off again (skill `handoff`).
+   A failed task's changes are on `ldg/<id>-failed-<task>`, not on the run branch: look there to salvage them.
+   The `ended` column shows how each attempt stopped. Review "done" tasks with `max turns`, `timeout` or `stuck`
+   first: in earlier runs these were often wrong although their checks passed.
+   A journal line "Restored the files as they were at turn N" means the task passed only after ldg rolled the
+   worker's later, broken edits back. Review the restored version; the discarded one is at
+   `refs/ldg/discarded/<run>-<task>` (`git diff <commit> refs/ldg/discarded/<run>-<task>`) if it was closer to the
+   goal. Delete those refs when done: `git for-each-ref --format='%(refname)' refs/ldg/discarded | xargs -n1 git update-ref -d`.
 4. **Integrate** into the user's branch, choosing with the user if unclear:
    - `git merge --squash ldg/<id>` and commit with a message describing the change. The default.
    - or `git cherry-pick` individual task commits.

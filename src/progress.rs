@@ -45,6 +45,9 @@ struct State {
     recent_errors: Vec<(u64, String)>,
     last_edit_step: u64,
     stuck: Option<String>,
+    /// worktree snapshots (turn, git tree), taken when the worker runs a command after editing (crate::checkpoint)
+    checkpoints: Vec<(u64, String)>,
+    edited_since_checkpoint: bool,
 }
 
 const STUCK_WINDOW: usize = 10;
@@ -73,6 +76,50 @@ fn signature(name: &str, args: &Value) -> String {
     }
 }
 
+/// The file a shell command writes, if its first line is a file write: `cat > f <<EOF`, `echo x >> f`, `tee f`,
+/// `sed -i`/`perl -i` on f. Workers often write and edit files through the shell; stuck detection must count those
+/// as edits (handoff 20261206-211837 T19: a worker writing prototype files with `cat > … <<EOF` and `sed -i` was
+/// stopped as stuck). Redirections inside quotes, to /dev/null and of fds (`2>&1`) don't count.
+fn shell_write_target(cmd: &str) -> Option<String> {
+    let line = cmd.lines().next().unwrap_or("");
+    let line = match line.find(" && ") { Some(i) if line.starts_with("cd ") => &line[i + 4..], _ => line };
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if let [prog, flag, ..] = words[..] {
+        if matches!(prog, "node" | "python" | "python3" | "ruby" | "perl" | "deno" | "bun")
+            && matches!(flag, "-e" | "-c" | "--eval" | "-p") {
+            return None; // inline code: its `>` are comparisons
+        }
+    }
+    let last_arg = |ws: &[&str]| ws.iter().rev().find(|w| !w.starts_with('-') && !w.starts_with('<')).map(|w| w.to_string());
+    for (i, w) in words.iter().enumerate() {
+        let in_place = matches!(*w, "sed" | "perl") && words.get(i + 1).is_some_and(|f| f.starts_with("-i") || f.starts_with("-pi"));
+        if in_place || *w == "tee" {
+            let end = words[i..].iter().position(|x| matches!(*x, "|" | "&&" | ";")).map_or(words.len(), |p| i + p);
+            return last_arg(&words[i + 1..end]).filter(|p| !p.starts_with('\'') && !p.starts_with('"'));
+        }
+    }
+    // an unquoted `>`/`>>` that is not an fd redirection
+    let (mut quote, mut prev) = (None::<char>, ' ');
+    let chars: Vec<char> = line.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '>') if !prev.is_ascii_digit() && prev != '>' && chars.get(i + 1) != Some(&'&') => {
+                let rest: String = chars[i + 1..].iter().collect();
+                let target = rest.trim_start_matches('>').split_whitespace().next()?.to_string();
+                if target != "/dev/null" && !target.starts_with('&') {
+                    return Some(target);
+                }
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    None
+}
+
 pub struct Tracker {
     pub log_path: PathBuf,
     status_path: PathBuf,
@@ -85,12 +132,16 @@ pub struct Tracker {
     log: Mutex<Option<std::fs::File>>,
     pub transcript_path: PathBuf,
     transcript: Mutex<Option<std::fs::File>>,
+    /// Some(excludes file, if any) when snapshots are on: setup `"checkpoint": true` (handoff and batch tasks)
+    checkpoint: Option<Option<PathBuf>>,
 }
 
 impl Tracker {
     /// `setup`: what the worker was given besides the task (guidance, mode, limits, source), for the transcript.
     pub fn new(harness: &str, model: &str, cwd: &Path, task: &str, setup: Value) -> Tracker {
         let source = setup["source"].clone();
+        let checkpoint = (setup["checkpoint"] == true)
+            .then(|| setup["checkpoint_excludes"].as_str().map(PathBuf::from));
         let dir = tasks_dir();
         let _ = std::fs::create_dir_all(&dir);
         prune(&dir, 200);
@@ -129,6 +180,7 @@ impl Tracker {
             log: Mutex::new(log),
             transcript_path,
             transcript: Mutex::new(transcript),
+            checkpoint,
         };
         t.write_log(&format!("start {harness}:{model} in {}\n        task: {task_short}", cwd.display()));
         t.write_status("running", None);
@@ -212,6 +264,7 @@ impl Tracker {
         match name.to_lowercase().as_str() {
             "bash" => {
                 // workers often prefix `cd <task dir> && `; drop it and show paths relative to the task dir
+                let written = shell_write_target(&s("command")).map(|p| self.rel(&p));
                 let mut c = s("command").lines().next().unwrap_or("").trim().to_string();
                 if c.starts_with("cd ") {
                     if let Some(i) = c.find("&& ") {
@@ -220,7 +273,7 @@ impl Tracker {
                 }
                 let cwd = self.cwd.to_string_lossy();
                 c = c.replace(&format!("{cwd}/"), "").replace(cwd.as_ref(), ".");
-                (format!("bash: {}", cut(c, 90)), None)
+                (format!("bash: {}", cut(c, 90)), written)
             }
             "read" => (format!("read {}", path(if a["path"].is_string() { "path" } else { "file_path" })), None),
             "edit" | "multiedit" | "write" => {
@@ -236,11 +289,22 @@ impl Tracker {
 
     fn step(&self, name: &str, args: &Value) {
         let (desc, edited) = self.describe(name, args);
+        // a command after edits is the worker testing them: snapshot the files as they are now
+        if let Some(ex) = &self.checkpoint {
+            let take = name.eq_ignore_ascii_case("bash") && self.st.lock().unwrap().edited_since_checkpoint;
+            if let Some(tree) = take.then(|| crate::checkpoint::capture(&self.cwd, ex.as_deref())).flatten() {
+                let mut s = self.st.lock().unwrap();
+                let turn = s.turns;
+                s.checkpoints.push((turn, tree));
+                s.edited_since_checkpoint = false;
+            }
+        }
         {
             let mut s = self.st.lock().unwrap();
             s.steps += 1;
             s.action = desc.clone();
             let is_edit = edited.is_some();
+            s.edited_since_checkpoint |= is_edit;
             if let Some(p) = edited {
                 s.edited.insert(p);
                 s.last_edit_step = s.steps;
@@ -399,6 +463,11 @@ edits: {line}", same.len()));
         }
     }
 
+    /// Snapshots taken during the run, oldest first (empty unless setup had `"checkpoint": true`).
+    pub fn checkpoints(&self) -> Vec<(u64, String)> {
+        self.st.lock().unwrap().checkpoints.clone()
+    }
+
     pub fn finish(&self, status: &str, turns: u64, in_tokens: u64, out_tokens: u64, result: &str, changes: &str) {
         if let Some(f) = self.transcript.lock().unwrap().as_mut() {
             let _ = writeln!(f, "{}", json!({"type": "ldg_end", "status": status, "turns": turns, "secs": self.el(),
@@ -541,6 +610,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shell_file_writes_are_recognised() {
+        let t = |c: &str| shell_write_target(c);
+        assert_eq!(t("cd /w && cat > a/b.js <<'EOF'\nx > y\nEOF").as_deref(), Some("a/b.js"));
+        assert_eq!(t("echo hi >> log.txt").as_deref(), Some("log.txt"));
+        assert_eq!(t("echo hi >out.txt").as_deref(), Some("out.txt"));
+        assert_eq!(t("sed -i '' 's/a/b/' src/x.js").as_deref(), Some("src/x.js"));
+        assert_eq!(t("node gen.mjs | tee out.svg").as_deref(), Some("out.svg"));
+        for c in ["node check.mjs 2>&1 | tail", "cargo test > /dev/null", "node -e \"if (a > b) 1\"",
+                  "grep -n 'a > b' x.js", "ls -la", "make 2> err.txt >&2"] {
+            assert_eq!(t(c), None, "{c}");
+        }
+    }
+
+    #[test]
     fn tracks_pi_and_claude_events() {
         let t = Tracker::new("pi", "m", Path::new("/w"), "fix the parser", json!({"source": "test"}));
         t.on_line(r#"{"type":"turn_start"}"#);
@@ -572,6 +655,14 @@ mod tests {
         assert!(k.stuck().is_some_and(|r| r.contains("near-identical")), "{:?}", k.stuck());
         k.finish("stuck", 0, 0, 0, "r", "");
 
+        // writing files through the shell is progress (handoff 20261206-211837 T19 was stopped for this)
+        let w = Tracker::new("pi", "m", Path::new("/w"), "x", json!({}));
+        for i in 0..10 {
+            w.on_line(&json!({"type":"tool_execution_start","toolName":"bash","args":{"command":format!("cd /w && cat > webui/generators/.check/proto{i}.mjs <<'EOF'\nif (a > b) x();\nEOF")}}).to_string());
+        }
+        assert!(w.stuck().is_none(), "{:?}", w.stuck());
+        w.finish("success", 0, 0, 0, "r", "");
+
         // the same environment error four times without edits: stuck
         let e = Tracker::new("pi", "m", Path::new("/w"), "x", json!({}));
         for c in ["cargo build", "cargo build --offline", "cargo fetch", "cargo build -q"] {
@@ -580,7 +671,7 @@ mod tests {
         }
         assert!(e.stuck().is_some_and(|r| r.contains("same error 4 times")), "{:?}", e.stuck());
         e.finish("stuck", 0, 0, 0, "r", "");
-        for t in [&k, &e] {
+        for t in [&k, &e, &w] {
             let _ = std::fs::remove_file(&t.log_path);
             let _ = std::fs::remove_file(&t.status_path);
             let _ = std::fs::remove_file(&t.transcript_path);
@@ -642,13 +733,13 @@ pub fn list_transcripts(last: usize, failed: bool, source: Option<&str>) -> Stri
     let skip = items.len().saturating_sub(last);
     let mut out = format!("{} transcripts in {} (showing {}){}\n", items.len(), transcripts_dir().display(),
                           items.len() - skip, if failed { ", failed only" } else { "" });
-    out += "id                       status          grade turns   secs  source                     harness:model         task\n";
+    out += "id                       status          grade turns   secs  source                               harness:model         task\n";
     for s in items.iter().skip(skip) {
         let task: String = s.head["task"].as_str().unwrap_or("").lines().next().unwrap_or("").chars().take(60).collect();
-        out += &format!("{:24} {:15} {:5} {:>5} {:>6}  {:26} {:21} {}\n", s.id,
+        out += &format!("{:24} {:15} {:5} {:>5} {:>6}  {:36} {:21} {}\n", s.id,
                         s.end["status"].as_str().unwrap_or("?"), grade_label(&s.grades),
                         s.end["turns"].as_u64().unwrap_or(0), s.end["secs"].as_u64().unwrap_or(0),
-                        s.head["source"].as_str().unwrap_or("?").chars().take(26).collect::<String>(),
+                        s.head["source"].as_str().unwrap_or("?").chars().take(36).collect::<String>(), // "handoff <run id> T38 attempt 2"
                         format!("{}:{}", s.head["harness"].as_str().unwrap_or("?"), s.head["model"].as_str().unwrap_or("?")),
                         task);
     }

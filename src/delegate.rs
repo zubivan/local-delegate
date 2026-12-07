@@ -104,30 +104,19 @@ pub fn ask(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
         Some(c) => PathBuf::from(c),
         None => std::env::current_dir()?,
     };
-    // image files go to the (vision) model as pictures; everything else is inlined as text
+    // image files go to the (vision) model as pictures; everything else is inlined as text. ldg converts nothing:
+    // other formats (SVG, PDF) reach the model as their text, and the note says so.
     let vision = crate::harness::model_has_vision(cfg, &model);
-    let (imgs, texts): (Vec<String>, Vec<String>) = strs(&a["files"]).into_iter()
-        .partition(|f| crate::files::is_image(f) || (vision && f.to_ascii_lowercase().ends_with(".svg")));
+    let (imgs, texts): (Vec<String>, Vec<String>) = strs(&a["files"]).into_iter().partition(|f| crate::files::is_image(f));
     let (blob, mut notes) = read_files(&texts, &base, MAX_FILE_CHARS);
+    for f in texts.iter().filter(|f| crate::files::is_visual_non_image(f)) {
+        notes.push(format!("{f} was sent as text: the model sees only {}; convert it to one of those with your own \
+tools to show the picture", crate::files::IMAGE_EXTS.join("/")));
+    }
     let mut images = vec![];
     for f in &imgs {
         let p = if Path::new(f).is_absolute() { PathBuf::from(f) } else { base.join(f) };
-        let rendered = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-        let p = if rendered {
-            let png = std::env::temp_dir().join(format!("ldg-ask-{}-{}.png", std::process::id(), images.len()));
-            if let Err(e) = crate::files::render_svg(&p, &png, 1600) {
-                notes.push(format!("{e:#}"));
-                continue;
-            }
-            png
-        } else {
-            p
-        };
-        let data = std::fs::read(&p);
-        if rendered {
-            let _ = std::fs::remove_file(&p);
-        }
-        match data {
+        match std::fs::read(&p) {
             Ok(b) => images.push(crate::files::base64(&b)),
             Err(e) => notes.push(format!("unreadable {}: {e}", p.display())),
         }
@@ -195,6 +184,8 @@ pub struct TaskOutcome {
     pub log: String,
     /// the task's full transcript (progress::transcripts_dir)
     pub transcript: String,
+    /// worktree snapshots (turn, git tree) when args had `"checkpoint": true`: see crate::checkpoint
+    pub checkpoints: Vec<(u64, String)>,
 }
 
 impl TaskOutcome {
@@ -230,12 +221,19 @@ pub fn task(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
         return Ok(task_run(cfg, a, progress)?.render());
     }
     let cwd = PathBuf::from(a["cwd"].as_str().context("`cwd` is required")?);
+    let tools = crate::tools::Tools::for_task(&a["tools"], &cwd)?;
+    let missing = missing_programs(&cwd, &checks, &tools);
+    if !missing.is_empty() {
+        bail!("the verify commands need programs that are not installed: {}. No worker was started: install them, \
+or use checks this machine can run.", missing.join(", "));
+    }
     let retries = a["retries"].as_u64().unwrap_or(1).min(3);
     let base = format!("{}\n\nACCEPTANCE: these commands must pass when you are done (run them):\n{}",
                        a["task"].as_str().context("`task` is required")?.trim(),
                        checks.iter().map(|c| format!("  {c}")).collect::<Vec<_>>().join("\n"));
     let mut a = a.clone();
     a["task"] = base.clone().into();
+    a["checkpoint"] = (a["mode"].as_str() != Some("read")).into();
     let (mut turns, mut secs, mut tin, mut tout) = (0, 0.0, 0, 0);
     for attempt in 1..=retries + 1 {
         if attempt > 1 {
@@ -249,14 +247,30 @@ pub fn task(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
         if let Some(p) = progress {
             p(format!("local_task attempt {attempt} finished ({}); running verification", o.status));
         }
-        let (ok, out) = crate::handoff::verify(&cwd, &checks);
+        let (mut ok, mut out) = crate::handoff::verify(&cwd, &checks, &tools);
         crate::progress::annotate(&o.transcript, json!({"type": "ldg_grade", "source": "local_task verify",
                                                         "passed": ok, "output": out.chars().take(4000).collect::<String>()}));
-        if ok || attempt > retries {
+        // passed earlier and broke it later: keep the newest snapshot that passes (crate::checkpoint)
+        if !ok && !o.checkpoints.is_empty() {
+            let name = format!("task-{}", crate::handoff::now());
+            if let Some((turn, vout)) = crate::checkpoint::recover(&cwd, &o.checkpoints, None, &name, Duration::from_secs(600),
+                                                                   &mut || crate::handoff::verify(&cwd, &checks, &tools)) {
+                (ok, out) = (true, format!("{vout}\n[files restored to the worker's state at turn {turn}: its later edits \
+failed verification; they are kept at refs/ldg/discarded/{name}]"));
+            }
+        }
+        // a worker stopped by max_turns, timeout or stuck fails the same way again with the same task
+        let worker_status = o.status.clone();
+        let hopeless = worker_status != "success";
+        if ok || attempt > retries || hopeless {
             (o.turns, o.secs, o.in_tokens, o.out_tokens) = (turns, secs, tin, tout);
             o.status = if ok { "success".into() } else { "verify_failed".into() };
-            o.result = format!("{}\n\n[verification by ldg: {} after {attempt} attempt{}]\n{}", o.result.trim(),
-                               if ok { "passed" } else { "FAILED" }, if attempt == 1 { "" } else { "s" }, out.trim());
+            o.result = format!("{}\n\n[verification by ldg: {} after {attempt} attempt{}{}]\n{}", o.result.trim(),
+                               if ok { "passed" } else { "FAILED" }, if attempt == 1 { "" } else { "s" },
+                               if !ok && hopeless && attempt <= retries {
+                                   format!("; not retried: the worker ended with {}, so a retry with the same task \
+would likely fail the same way. Give it the missing information (exact algorithm, command) or do it yourself", worker_status.replace('_', " "))
+                               } else { String::new() }, out.trim());
             return Ok(o.render());
         }
         if let Some(p) = progress {
@@ -308,6 +322,12 @@ pub fn task_run(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutco
     if !cwd.is_dir() {
         bail!("cwd is not a directory: {}", cwd.display());
     }
+    // tooling the caller provides (crate::tools): a directory that isn't there is the caller's mistake, said at once
+    let tools = crate::tools::Tools::for_task(&a["tools"], &cwd)?;
+    let tool_problems: Vec<String> = tools.assess().into_iter().filter(|l| l.starts_with("missing")).collect();
+    if !tool_problems.is_empty() {
+        bail!("provided tools are not usable: {}. No worker was started.", tool_problems.join("; "));
+    }
     let edit = a["mode"].as_str() == Some("edit");
     let max_turns = a["max_turns"].as_u64().unwrap_or(if edit { 50 } else { 30 });
     // Edit mode: any shell command, but inside Claude Code's OS sandbox (Seatbelt on macOS):
@@ -340,8 +360,8 @@ numbers), how you verified it, and anything you could not do. Stay strictly with
 ask questions, make reasonable assumptions and state them. This machine runs macOS: command-line tools are \
 the BSD versions (no GNU-only flags such as `cat -A`, `sed -i` needs `''`, `grep -P` is missing). {}{}{}",
         if edit {
-            "You may edit files under the working directory. Verify your changes (run the tests / build) \
-before finishing. Shell commands run in a sandbox: writes outside the working directory and network \
+            "You may edit files under the working directory. Check your work before finishing: run the task's \
+acceptance commands, or the project's tests or build, or inspect the result. Shell commands run in a sandbox: writes outside the working directory and network \
 access fail; put scratch files under the working directory or $TMPDIR, never /tmp. Prefer the \
 Edit/Write tools over shell redirection for changing files. If a command fails because of the environment \
 rather than the code (no network, a dependency that is not downloaded, a missing tool, permission denied), do \
@@ -354,11 +374,15 @@ actually showed (quote their output), not what you intended to build. "
             "You are read-only: never attempt to modify anything. "
         },
         if crate::harness::model_has_vision(cfg, &model) {
-            "You can see images: open png, jpg, gif or webp files with the read tool to look at them. To look at an \
-SVG, render it first with `ldg render <file.svg> $TMPDIR/<name>.png` (white background), then read the PNG. \
-Judge visual output by looking at it, not only from the code. "
-        } else { "" },
-        a["system"].as_str().unwrap_or("")
+            "You can see images: open png, jpg, gif, webp or bmp files with the read tool to look at them. Other \
+formats (SVG, PDF) show only as text: convert them with a tool the task or project provides, and if there is none, \
+say in your report that you could not look at the result. Transparent areas may look black: put the picture on a \
+white background before judging it. Judge visual output by looking at it, not only from the code. "
+        } else {
+            "You cannot see images: if the task needs you to judge a picture, say so in your report instead of \
+guessing from the code. "
+        },
+        tools.guidance() + a["system"].as_str().unwrap_or("")
     );
     // Rules learned from reviewing earlier runs' transcripts (skill analyze-delegations).
     let rules = worker_rules();
@@ -367,7 +391,8 @@ Judge visual output by looking at it, not only from the code. "
     };
     let setup = json!({"guidance": guidance, "mode": if edit { "edit" } else { "read" }, "max_turns": max_turns,
                        "timeout_s": timeout, "spec": spec,
-                       "source": a["_source"].as_str().unwrap_or("cli")});
+                       "source": a["_source"].as_str().unwrap_or("cli"), "tools": tools.assess(), /* no env values */
+                       "checkpoint": a["checkpoint"], "checkpoint_excludes": a["checkpoint_excludes"]});
 
     // Preflight: a worker in the sandbox has no network, so dependencies that are not downloaded can't be fixed
     // from inside. Check them as the worker will see them and fail in seconds with the exact error.
@@ -405,7 +430,7 @@ not build or test this project. No worker was started.\n\n$ {} (in {}, worker sa
 
     if harness != "claude" {
         return other_harness(cfg, &harness, opts.contains(&"guards"), native_off, &model, prompt, &guidance, &cwd, edit,
-                             !strs(&a["allow_commands"]).is_empty(), max_turns, timeout, setup, progress);
+                             !strs(&a["allow_commands"]).is_empty(), max_turns, timeout, setup, progress, &tools);
     }
     let mut cmd = Command::new(&cfg.claude);
     cmd.current_dir(&cwd)
@@ -433,6 +458,7 @@ not build or test this project. No worker was started.\n\n$ {} (in {}, worker sa
         }
     }
     cmd.envs(cfg.claude_env(&model));
+    tools.apply(&mut cmd); // PATH and env; `writable` needs ldg's own sandbox (the other harnesses)
 
     let before = git(&cwd, &["status", "--porcelain"]);
     let t0 = Instant::now();
@@ -496,6 +522,7 @@ not build or test this project. No worker was started.\n\n$ {} (in {}, worker sa
     tracker.finish(&o.status, o.turns, o.in_tokens, o.out_tokens, &o.result, &o.changes);
     o.log = tracker.log_path.to_string_lossy().into();
     o.transcript = tracker.transcript_path.to_string_lossy().into();
+    o.checkpoints = tracker.checkpoints();
     cfg.log(json!({"tool": "local_task", "model": o.model, "mode": o.mode, "turns": o.turns,
                    "secs": o.secs, "status": o.status, "denials": o.denials.len(), "task_log": o.log}));
     Ok(o)
@@ -517,8 +544,9 @@ Re-delegate with the missing information (e.g. the exact algorithm or command), 
 
 #[allow(clippy::too_many_arguments)]
 fn other_harness(cfg: &Config, harness: &str, guards: bool, think_off: bool, model: &str, prompt: &str, guidance: &str, cwd: &Path, edit: bool,
-                 shell: bool, max_turns: u64, timeout: u64, setup: Value, progress: Progress) -> Result<TaskOutcome> {
-    let spec = crate::harness::Spec { model, prompt, guidance, cwd, edit, shell, max_turns, guards, think_off };
+                 shell: bool, max_turns: u64, timeout: u64, setup: Value, progress: Progress,
+                 tools: &crate::tools::Tools) -> Result<TaskOutcome> {
+    let spec = crate::harness::Spec { model, prompt, guidance, cwd, edit, shell, max_turns, guards, think_off, tools };
     let (cmd, home) = crate::harness::command(cfg, harness, &spec)?;
     let before = git(cwd, &["status", "--porcelain"]);
     let t0 = Instant::now();
@@ -560,6 +588,7 @@ fn other_harness(cfg: &Config, harness: &str, guards: bool, think_off: bool, mod
     tracker.finish(&o.status, o.turns, o.in_tokens, o.out_tokens, &o.result, &o.changes);
     o.log = tracker.log_path.to_string_lossy().into();
     o.transcript = tracker.transcript_path.to_string_lossy().into();
+    o.checkpoints = tracker.checkpoints();
     cfg.log(json!({"tool": "local_task", "harness": harness, "model": o.model, "mode": o.mode, "turns": o.turns,
                    "secs": o.secs, "status": o.status, "task_log": o.log}));
     Ok(o)
@@ -634,6 +663,65 @@ fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::prog
 }
 
 // ------------------------------------------------------------------ status
+/// What delegated workers can and cannot do on this machine. ldg adds no tools of its own: whatever a task needs
+/// beyond this (converters, renderers, test runners) must already be installed or come from the project.
+fn limits(cfg: &Config) -> String {
+    let sees = |m: &str| if crate::harness::model_has_vision(cfg, &cfg.resolve(Some(m))) {
+        format!("sees {}", crate::files::IMAGE_EXTS.join("/"))
+    } else { "no images".into() };
+    format!("limits of delegated work:\n  images: smart {} · fast {} · handoff {}; other formats (SVG, PDF) only as text: convert them with your own tools\n  edit tasks run sandboxed: writes only under cwd and temp dirs, no network (fetch dependencies first; edit tasks \
+check this before starting)\n  tools: what is installed on this Mac (BSD command-line tools) plus what you provide: `tools` on local_task / \
+batch_start, `## Tools` in a handoff plan, or {} for every task (path, env, writable). ldg checks that verify \
+commands' programs exist before starting.\n{}",
+            sees(&cfg.model), sees(&cfg.fast_model), sees(&cfg.handoff_model), crate::tools::config_path().display(),
+            match crate::tools::Tools::for_task(&Value::Null, Path::new("/")) {
+                Err(e) => format!("  provided for every task: unreadable: {e:#}\n"),
+                Ok(t) if t.is_empty() => String::new(),
+                Ok(t) => t.assess().iter().map(|l| format!("  provided for every task: {l}\n")).collect(),
+            })
+}
+
+/// Programs that `cmds` start and that cannot be found from `cwd` (first word after `VAR=x` assignments and `!`;
+/// shell builtins count as found). A check that can't run would fail only after the whole task.
+pub(crate) fn missing_programs(cwd: &Path, cmds: &[String], tools: &crate::tools::Tools) -> Vec<String> {
+    let mut missing = vec![];
+    for c in cmds {
+        for part in shell_parts(c) {
+            let Some(prog) = part.split_whitespace().find(|w| *w != "!" && !(w.contains('=') && !w.starts_with('='))) else { continue };
+            let prog = prog.trim_matches(['(', ')', '"', '\'']);
+            if prog.is_empty() || missing.iter().any(|m: &String| m.starts_with(&format!("{prog} "))) { continue; }
+            let found = if prog.contains('/') { cwd.join(prog).exists() } else {
+                let mut c = Command::new("sh");
+                c.arg("-c").arg(format!("command -v {prog}")).current_dir(cwd).stdout(Stdio::null()).stderr(Stdio::null());
+                tools.apply(&mut c);
+                c.status().is_ok_and(|s| s.success())
+            };
+            if !found { missing.push(format!("{prog} (in `{c}`)")); }
+        }
+    }
+    missing
+}
+
+/// The simple commands of a shell line: split at unquoted `|`, `;`, `&` (so `&&`, `||` too) and newlines.
+fn shell_parts(c: &str) -> Vec<String> {
+    let (mut parts, mut cur, mut quote) = (vec![], String::new(), None::<char>);
+    let chars: Vec<char> = c.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        // `2>&1`, `&>f`, `<&3` are redirections, not command separators
+        let redirect = ch == '&' && (i > 0 && matches!(chars[i - 1], '>' | '<') || chars.get(i + 1) == Some(&'>'));
+        match (quote, ch) {
+            (Some(q), _) if ch == q => { quote = None; cur.push(ch); }
+            (Some(_), _) => cur.push(ch),
+            (None, '\'' | '"') => { quote = Some(ch); cur.push(ch); }
+            (None, '&') if redirect => cur.push(ch),
+            (None, '|' | ';' | '&' | '\n') => parts.push(std::mem::take(&mut cur)),
+            _ => cur.push(ch),
+        }
+    }
+    parts.push(cur);
+    parts.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()
+}
+
 pub fn status(cfg: &Config) -> Result<String> {
     let ol = Ollama::new(&cfg.ollama, Duration::from_secs(5));
     let ver = ol.get("/api/version").map_err(|e| {
@@ -674,6 +762,7 @@ pub fn status(cfg: &Config) -> Result<String> {
     if let Ok(gate) = gpu::Gate::machine() {
         out += &format!("{}\n", gpu::describe(&gate, &gate.snapshot()));
     }
+    out += &limits(cfg);
     let tasks = crate::progress::list(3600);
     out += "local tasks (running, or finished in the last hour; live step log: tail -f <log>):\n";
     if tasks.is_empty() {
@@ -683,4 +772,19 @@ pub fn status(cfg: &Config) -> Result<String> {
         out += &format!("  {t}\n");
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_programs_missing_from_check_commands() {
+        let d = std::env::temp_dir();
+        let ok = |c: &str| missing_programs(&d, &[c.to_string()], &crate::tools::Tools::default());
+        assert!(ok("cargo test -q && grep -q \"a|b; c\" out.txt 2>&1 | tail -3").is_empty());
+        assert!(ok("RUST_LOG=1 ! false; [ -f x ] || echo no; for f in a; do test -n $f; done").is_empty());
+        assert_eq!(ok("ls && no-such-tool-xyz --check"), vec!["no-such-tool-xyz (in `ls && no-such-tool-xyz --check`)"]);
+        assert_eq!(ok("./missing.sh").len(), 1);
+    }
 }

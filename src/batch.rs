@@ -79,17 +79,18 @@ pub fn start(cfg: &Config, spec: &Value) -> Result<String> {
     if handoff::pending(&repo).iter().any(|(_, st, _)| st == "running") {
         bail!("a handoff run is in progress in this repo: they would share one GPU");
     }
+    handoff::check_tools(&spec["tools"], &repo)?;
     let id = chrono_id();
     let dir = batches_dir(&repo).join(&id);
     std::fs::create_dir_all(&dir)?;
-    let (head, snap) = snapshot(&repo, &artifact_excludes(&dir))?;
+    let (head, snap, skipped) = snapshot(&repo, &artifact_excludes(&dir))?;
     let model = cfg.resolve(spec["model"].as_str().filter(|m| !m.is_empty()));
     let concurrency = spec["concurrency"].as_u64().unwrap_or(1).clamp(1, MAX_CONCURRENCY);
     let st = json!({
         "id": id, "kind": "batch", "repo": repo, "base": head, "snapshot": snap, "model": model,
-        "harness": spec["harness"], "concurrency": concurrency, "context": spec["context"].as_str().unwrap_or(""),
+        "harness": spec["harness"], "tools": spec["tools"], "concurrency": concurrency, "context": spec["context"].as_str().unwrap_or(""),
         "prepare": strs(&spec["prepare"]), "verify": strs(&spec["verify"]), "protect": strs(&spec["protect"]),
-        "timeout_s": spec["timeout_s"].as_u64().unwrap_or(900), "max_turns": spec["max_turns"].as_u64().unwrap_or(50),
+        "timeout_s": spec["timeout_s"].as_u64().unwrap_or(900), "max_turns": spec["max_turns"].as_u64().unwrap_or(40),
         "state": "starting", "started": now(), "pid": 0, "tasks": norm,
     });
     save_state(&dir, &st)?;
@@ -113,7 +114,9 @@ pub fn start(cfg: &Config, spec: &Value) -> Result<String> {
     Ok(format!(
         "Batch {id} started in the background: {} tasks, model {model}, {concurrency} at a time.\n\
 Each task starts from {} on its own branch ldg/b{id}/<task>.\n\
-Track it with batch_status (ldg batch status {id}); it keeps running after this session ends.{}{}",
+Track it with batch_status (ldg batch status {id}); it keeps running after this session ends.\n\
+To be woken when it ends, run `ldg batch wait {id}` as a background shell command (in Claude Code: Bash with \
+run_in_background) instead of polling.{}{}{}{}",
         norm.len(), &snap[..12.min(snap.len())],
         if strs(&spec["verify"]).is_empty() && norm.iter().any(|t| t["mode"] == "edit") {
             "\nNote: no batch-wide `verify` was given, so each task is checked only by its own commands; a worker that \
@@ -121,7 +124,10 @@ breaks unrelated code would still pass. Review diffs before merging."
         } else { "" },
         if concurrency > slots {
             format!("\nNote: concurrency {concurrency} is more than the GPU gate's {slots} slot(s) (LDG_GPU_SLOTS): extra workers only wait in the queue.")
-        } else { String::new() }))
+        } else { String::new() },
+        handoff::skipped_note(&skipped),
+        handoff::missing_note(&repo, &strs(&spec["verify"]).into_iter()
+            .chain(norm.iter().flat_map(|t| strs(&t["verify"]))).collect::<Vec<_>>(), &spec["tools"])))
 }
 
 fn chrono_id() -> String {
@@ -210,6 +216,7 @@ fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Resu
     let snap = st["snapshot"].as_str().unwrap_or("");
     // fresh start from the snapshot; ignored build caches stay
     git(wt, &["checkout", "-q", "-f", "-B", &branch, snap])?;
+    let tools = crate::tools::Tools::for_run(&st["tools"], wt, st["repo"].as_str().map(Path::new))?;
     git(wt, &["clean", "-fdq"])?;
     sh.update(|s| {
         s["tasks"][i]["status"] = "running".into();
@@ -218,7 +225,7 @@ fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Resu
         s["tasks"][i]["branch"] = branch.clone().into();
     });
     for c in strs(&st["prepare"]) {
-        let (ok, out) = run_cmd(wt, &c, Duration::from_secs(1800));
+        let (ok, out) = run_cmd(wt, &c, Duration::from_secs(1800), &tools);
         if !ok {
             sh.update(|s| {
                 s["tasks"][i]["status"] = "error".into();
@@ -244,16 +251,20 @@ fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Resu
     let (mut turns, mut secs, mut attempts) = (0u64, 0f64, 0u64);
     let mut transcripts = vec![];
     let mut last_status = String::new();
-    while attempts < 2 && !ok {
+    let mut restored: Option<u64> = None;
+    // retry only a worker that finished on its own: after max_turns, timeout or stuck the same task fails the same
+    // way (handoff 20261206-211837: 1 of 7 such retries passed)
+    while attempts < 2 && !ok && (attempts == 0 || last_status == "success") {
         attempts += 1;
         let prompt = if attempts == 1 { base.clone() } else {
             format!("{base}\n\nA PREVIOUS ATTEMPT DID NOT PASS. Its report:\n{report}\n\nVerification output:\n{vout}\n\n\
 Its edits are still in place: inspect the files, find the root cause and fix it.")
         };
-        let mut a = json!({"task": prompt, "cwd": wt, "mode": mode, "model": st["model"],
+        let mut a = json!({"task": prompt, "cwd": wt, "mode": mode, "model": st["model"], "tools": tools.to_value(),
                            "timeout_s": st["timeout_s"].as_u64().unwrap_or(900) / attempts,
-                           "max_turns": st["max_turns"].as_u64().unwrap_or(50) / attempts,
-                           "gpu_wait_s": 86400, /* unattended: wait out other GPU work */ "_source": format!("batch {bid} {tid} attempt {attempts}")});
+                           "max_turns": st["max_turns"].as_u64().unwrap_or(40).div_ceil(attempts),
+                           "gpu_wait_s": 86400, /* unattended: wait out other GPU work */ "_source": format!("batch {bid} {tid} attempt {attempts}"),
+                           "checkpoint": mode == "edit" && !checks.is_empty(), "checkpoint_excludes": artifact_excludes(&sh.dir)});
         if let Some(h) = st["harness"].as_str() {
             a["harness"] = h.into();
         }
@@ -270,17 +281,32 @@ Restore them and make the change in the code instead.", touched.join(", ")))
         } else if mode == "read" || checks.is_empty() {
             (o.status == "success", String::new())
         } else {
-            verify(wt, &checks)
+            verify(wt, &checks, &tools)
         };
         progress::annotate(&o.transcript, json!({"type": "ldg_grade", "source": "batch verify", "passed": ok,
                                                  "output": vout.chars().take(4000).collect::<String>()}));
+        // the worker may have passed the checks earlier and broken them later: keep that earlier state
+        if !ok && !o.checkpoints.is_empty() {
+            let name = format!("b{bid}-{tid}");
+            let mut check = || {
+                let touched = protected_changes(wt, &protect);
+                if touched.is_empty() { verify(wt, &checks, &tools) } else { (false, String::new()) }
+            };
+            if let Some((turn, out)) = crate::checkpoint::recover(wt, &o.checkpoints, Some(&artifact_excludes(&sh.dir)), &name,
+                                                                  std::time::Duration::from_secs(600), &mut check) {
+                (ok, vout, restored) = (true, out, Some(turn));
+                progress::annotate(&o.transcript, json!({"type": "ldg_restored", "turn": turn,
+                                                         "ref": format!("refs/ldg/discarded/{name}")}));
+            }
+        }
     }
     let mut commit = String::new();
     if mode == "edit" && git(wt, &["status", "--porcelain"]).map(|s| !s.is_empty()).unwrap_or(false) {
         let first = t["task"].as_str().unwrap_or("").lines().next().unwrap_or("").chars().take(60).collect::<String>();
-        let msg = format!("ldg {tid}: {first}{}\n\nBatch {bid} (local model {}). Verification: {}.",
+        let msg = format!("ldg {tid}: {first}{}\n\nBatch {bid} (local model {}). Verification: {}.{}",
                           if ok { "" } else { " [verification FAILED]" }, st["model"].as_str().unwrap_or(""),
-                          if checks.is_empty() { "none given" } else if ok { "passed" } else { "failed" });
+                          if checks.is_empty() { "none given" } else if ok { "passed" } else { "failed" },
+                          restored.map(|n| format!(" Files restored to the worker's state at turn {n}; later edits failed verification.")).unwrap_or_default());
         let ex = artifact_excludes(&sh.dir);
         let _ = git(wt, &["-c", &format!("core.excludesFile={}", ex.display()), "add", "-A"]);
         if git(wt, &["-c", "user.name=ldg (local model)", "-c", "user.email=ldg@localhost",
@@ -295,6 +321,7 @@ Restore them and make the change in the code instead.", touched.join(", ")))
         let x = &mut s["tasks"][i];
         x["status"] = if ok { "passed" } else { "failed" }.into();
         x["worker_status"] = last_status.into();
+        x["restored_turn"] = restored.into();
         x["attempts"] = attempts.into();
         x["turns"] = turns.into();
         x["secs"] = secs.round().into();
@@ -388,6 +415,24 @@ fn gpu_wait_line(bid: &str, tid: &str) -> Option<String> {
 }
 
 /// Compact status; with `task`, that task's details.
+/// Block until the batch (default latest) is no longer running, then print its status. See handoff::wait.
+pub fn wait(cwd: &Path, id: Option<&str>, max: std::time::Duration) -> Result<String> {
+    let dir = find(cwd, id)?;
+    let bid = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let t0 = std::time::Instant::now();
+    loop {
+        let state = handoff::effective_state(&handoff::load_state(&dir)?);
+        if state != "running" && state != "starting" {
+            return status(cwd, Some(&bid), None);
+        }
+        if t0.elapsed() > max {
+            return Ok(format!("batch {bid} is still running after {}; wait again or check `ldg batch status {bid}`.",
+                              progress::fmt_secs(t0.elapsed().as_secs())));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(20));
+    }
+}
+
 pub fn status(cwd: &Path, id: Option<&str>, task: Option<&str>) -> Result<String> {
     let dir = find(cwd, id)?;
     let st = handoff::load_state(&dir)?;

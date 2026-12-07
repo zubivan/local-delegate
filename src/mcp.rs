@@ -63,7 +63,8 @@ afterwards. Takes from tens of seconds to several minutes. Prefer a clean git tr
                 "system": {"type": "string", "description": "Extra instructions appended to the worker's system prompt."},
                 "gpu_wait_s": {"type": "integer", "description": "Max seconds to wait for the machine-wide GPU queue (default 3600)."},
                 "verify": {"type": "array", "items": {"type": "string"}, "description": "Commands ldg runs itself in cwd after the worker stops (not sandboxed). The result says whether they passed and quotes their output; status=success then means verified, verify_failed otherwise. Recommended for every edit task. (Other statuses: max_turns, timeout, stuck = stopped by ldg after near-identical commands or the same error repeating without edits, preflight_failed, gpu_busy.)"},
-                "retries": {"type": "integer", "description": "With verify: fresh attempts after a failed verification, each given the failure output (default 1, max 3)."}
+                "tools": {"type": "object", "description": "Tooling you provide to the sandboxed worker (ldg ships none): {\"path\": [dirs put first on PATH, relative to cwd], \"env\": {\"KEY\": \"value\"}, \"writable\": [extra dirs the worker may write]}. Applies to verify commands too. Merged with ~/.config/ldg/tools.json. local_status lists the limits."},
+                "retries": {"type": "integer", "description": "With verify: fresh attempts after a failed verification, each given the failure output (default 1, max 3). Only a worker that finished on its own is retried: after max_turns, timeout or stuck the same task would fail the same way. If the worker passed the checks earlier and broke them later, ldg restores that passing state."}
             }, "required": ["task", "cwd"]}
         },
         {
@@ -118,10 +119,11 @@ Each task text must be self-contained: the worker sees nothing of this conversat
                 "protect": {"type": "array", "items": {"type": "string"}, "description": "Globs of files workers must not change (e.g. tests you wrote: [\"tests/**\", \"test_*.py\"]); a task that changes one fails. Stops workers from making checks pass by editing them."},
                 "prepare": {"type": "array", "items": {"type": "string"}, "description": "Commands run in each fresh worktree before its task (unsandboxed, e.g. npm ci)."},
                 "model": {"type": "string", "description": "'smart' (default), 'fast', 'handoff', or an Ollama tag."},
+                "tools": {"type": "object", "description": "Tooling you provide to the sandboxed worker (ldg ships none): {\"path\": [dirs put first on PATH, relative to cwd], \"env\": {\"KEY\": \"value\"}, \"writable\": [extra dirs the worker may write]}. Applies to verify commands too. Merged with ~/.config/ldg/tools.json. local_status lists the limits. Same for every task."},
                 "harness": {"type": "string", "description": "Worker harness; omit for the default."},
                 "concurrency": {"type": "integer", "description": "Tasks run at once. Default 1 (one GPU; more is not yet shown to be faster). Max 4."},
                 "timeout_s": {"type": "integer", "description": "Per task, default 900."},
-                "max_turns": {"type": "integer", "description": "Per task, default 50."}
+                "max_turns": {"type": "integer", "description": "Per task, default 40 (a retry gets half)."}
             }, "required": ["cwd", "tasks"]}
         },
         {

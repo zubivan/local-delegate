@@ -46,6 +46,8 @@ pub struct Spec<'a> {
     pub guards: bool,
     /// pi only: switch thinking off natively (`--thinking off` → `reasoning_effort: "none"`), no proxy needed
     pub think_off: bool,
+    /// tooling the caller provides (crate::tools)
+    pub tools: &'a crate::tools::Tools,
 }
 
 /// Result-oriented guards from the `pi-little-coder` package (scripts/setup-harnesses.sh --guards):
@@ -97,8 +99,8 @@ fn sbpl_str(p: &Path) -> String {
 }
 
 /// The Seatbelt profile shared by all non-Claude harnesses.
-/// ImageIO (`sips`, used to rasterise SVG) writes a scratch file directly in the per-user system temp dir, which
-/// TMPDIR does not redirect. Allow files at its top level only: its subdirectories hold other apps' state.
+/// macOS frameworks some tools use (e.g. ImageIO behind `sips`) write scratch files directly in the per-user
+/// system temp dir, which TMPDIR does not redirect. Allow files at its top level only: its subdirectories hold other apps' state.
 fn user_tmp_rule() -> String {
     let t = Command::new("getconf").arg("DARWIN_USER_TEMP_DIR").output().ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_end_matches('/').to_string()).unwrap_or_default();
@@ -110,7 +112,7 @@ fn user_tmp_rule() -> String {
     format!("\n  (regex #\"^{rx}/[^/]+$\")")
 }
 
-pub fn profile(cwd: &Path, home: &Path, edit: bool) -> String {
+pub fn profile(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf]) -> String {
     let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let secrets = [".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", ".docker", ".kube", "Library/Keychains",
                    ".claude", ".claude.json", ".cargo/credentials", ".cargo/credentials.toml", ".codex", ".pi", ".qwen", ".config/opencode", ".local/share/opencode"];
@@ -127,7 +129,7 @@ pub fn profile(cwd: &Path, home: &Path, edit: bool) -> String {
 (deny file-write*)
 (allow file-write*
   {cwd_rule}
-  (subpath "{home}")
+  (subpath "{home}"){extra}
   (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper")
   (regex #"^/dev/tty") (regex #"^/dev/fd/"){user_tmp})
 (deny network*)
@@ -136,6 +138,8 @@ pub fn profile(cwd: &Path, home: &Path, edit: bool) -> String {
 "#,
         cwd_rule = if edit { format!("(subpath \"{}\")", sbpl_str(cwd)) } else { String::new() },
         home = sbpl_str(home),
+        extra = writable.iter().map(|p| format!("\n  (subpath \"{}\")", sbpl_str(&std::fs::canonicalize(p).unwrap_or(p.clone()))))
+            .collect::<String>(),
         user_tmp = user_tmp_rule(),
     )
 }
@@ -263,7 +267,7 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
     };
 
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
-    cmd.arg("-p").arg(profile(s.cwd, &home, s.edit)).arg(&bin).args(&args)
+    cmd.arg("-p").arg(profile(s.cwd, &home, s.edit, &s.tools.writable)).arg(&bin).args(&args)
         .current_dir(s.cwd)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     worker_env(&mut cmd, &home, &tmp);
@@ -275,8 +279,12 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
         .env("PI_OFFLINE", "1").env("PI_TELEMETRY", "0").env("PI_SKIP_VERSION_CHECK", "1")
         .env("LDG_MAX_TURNS", s.max_turns.to_string()).env("LDG_BASH_TIMEOUT", "120");
     // the private bin dir first, so `qwen`/`codex` resolve even when they are not on the user's PATH
-    let path = format!("{}:{}", private_bin().display(), std::env::var("PATH").unwrap_or_default());
+    // then the caller's tools (crate::tools), then the user's PATH
+    let path = format!("{}:{}", private_bin().display(), s.tools.path_var(&std::env::var("PATH").unwrap_or_default()));
     cmd.env("PATH", path);
+    for (k, v) in &s.tools.env {
+        cmd.env(k, v);
+    }
     Ok((cmd, home))
 }
 
@@ -337,9 +345,14 @@ pub fn sandboxed(home_name: &str, cwd: &Path, edit: bool, argv: &[String]) -> Re
     let home = home.canonicalize()?;
     let cwd = cwd.canonicalize()?;
     let (prog, rest) = argv.split_first().context("no command given")?;
+    let tools = crate::tools::Tools::for_task(&Value::Null, &cwd)?; // the machine-wide tools.json
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
-    cmd.arg("-p").arg(profile(&cwd, &home, edit)).arg(prog).args(rest).current_dir(&cwd);
+    cmd.arg("-p").arg(profile(&cwd, &home, edit, &tools.writable)).arg(prog).args(rest).current_dir(&cwd);
     worker_env(&mut cmd, &home, &home.join("tmp")); // exactly what workers get
+    cmd.env("PATH", tools.path_var(&std::env::var("PATH").unwrap_or_default()));
+    for (k, v) in &tools.env {
+        cmd.env(k, v);
+    }
     Ok(cmd)
 }
 
@@ -506,10 +519,10 @@ mod tests {
 
     #[test]
     fn profile_confines_writes() {
-        let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), true);
+        let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), true, &[PathBuf::from("/c/cache")]);
         assert!(p.contains("(deny file-write*)") && p.contains("(subpath \"/w/repo\")") && p.contains("(subpath \"/h/pi\")"));
         assert!(p.contains("(deny network*)") && p.contains("localhost:*"));
-        let r = profile(Path::new("/w/repo"), Path::new("/h/pi"), false);
+        let r = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[]);
         assert!(!r.contains("(subpath \"/w/repo\")"));
     }
 

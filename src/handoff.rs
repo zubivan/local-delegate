@@ -17,9 +17,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Turn limit of a task's first attempt. Handoff 20261206-211837: every run that hit 60 turns and passed had first
+/// passed its checks by turn 36, and a run that reaches the limit is a warning sign (3 of 8 such were wrong).
+/// Checkpoints (crate::checkpoint) keep a passing state reached before the limit.
+const DEFAULT_TURNS: u64 = 40;
+
 pub const PLAN_FORMAT: &str = r#"# Handoff: <one-line goal>
 
 Policy: stop        <- optional: stop (default) or continue after a failed task
+Turns: 40           <- optional: turn limit per task (default 40)
 
 ## Context
 Everything a fresh engineer needs: what the project is, what was decided, conventions,
@@ -34,6 +40,11 @@ cargo fetch          <- optional; run once, unsandboxed, before tasks (fetch dep
 ```sh
 cargo test -q        <- run after every task; all lines must exit 0
 ```
+
+## Tools
+path: scripts        <- optional: a directory put first on PATH for workers and checks (repo-relative or absolute)
+env: KEY=value       <- optional: set for workers and checks
+writable: .cache/x   <- optional: a directory workers may also write to (they can write only under the worktree)
 
 ## Tasks
 
@@ -77,9 +88,13 @@ pub struct Task {
 pub struct Plan {
     pub goal: String,
     pub keep_going: bool,
+    /// turn limit of a task's first attempt (`Turns: N` under the title)
+    pub max_turns: u64,
     pub context: String,
     pub prepare: Vec<String>,
     pub verify: Vec<String>,
+    /// `## Tools` (crate::tools shape): `path: <dir>`, `env: KEY=value`, `writable: <dir>` lines
+    pub tools: Value,
     pub tasks: Vec<Task>,
 }
 
@@ -109,8 +124,8 @@ fn section_cmd(t: &str, fenced: bool) -> Option<String> {
 }
 
 pub fn parse_plan(text: &str) -> Result<Plan> {
-    let mut p = Plan { goal: String::new(), keep_going: false, context: String::new(), prepare: vec![],
-                       verify: vec![], tasks: vec![] };
+    let mut p = Plan { goal: String::new(), keep_going: false, max_turns: DEFAULT_TURNS, context: String::new(), prepare: vec![],
+                       verify: vec![], tools: Value::Null, tasks: vec![] };
     let mut section = String::new();
     let mut fence = false;
     for (n, line) in text.lines().enumerate() {
@@ -160,6 +175,9 @@ pub fn parse_plan(text: &str) -> Result<Plan> {
                 if let Some(v) = t.trim().strip_prefix("Policy:") {
                     p.keep_going = v.trim().starts_with("continue");
                 }
+                if let Some(v) = t.trim().strip_prefix("Turns:") {
+                    p.max_turns = v.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(DEFAULT_TURNS).clamp(5, 200);
+                }
             }
             "context" => {
                 p.context.push_str(t);
@@ -167,6 +185,23 @@ pub fn parse_plan(text: &str) -> Result<Plan> {
             }
             "prepare" => p.prepare.extend(section_cmd(t, fence)),
             "verify" => p.verify.extend(section_cmd(t, fence)),
+            "tools" => {
+                let line = t.split(" <-").next().unwrap_or("").trim().trim_start_matches(['-', '*']).trim();
+                if let Some((k, v)) = line.split_once(':').map(|(k, v)| (k.trim().to_lowercase(), v.trim().trim_matches('`'))) {
+                    if p.tools.is_null() { p.tools = json!({}); }
+                    match k.as_str() {
+                        "path" | "writable" => {
+                            if !p.tools[&k].is_array() { p.tools[&k] = json!([]); }
+                            p.tools[&k].as_array_mut().unwrap().push(v.into());
+                        }
+                        "env" => if let Some((ek, ev)) = v.split_once('=') {
+                            if !p.tools["env"].is_object() { p.tools["env"] = json!({}); }
+                            p.tools["env"][ek.trim()] = ev.trim().into();
+                        },
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -258,7 +293,13 @@ pub(crate) fn effective_state(st: &Value) -> String {
 
 /// Commit everything in `repo` (incl. untracked, honouring ignores) into a snapshot commit without
 /// touching the user's index or working tree. Returns HEAD itself if the tree is clean.
-pub(crate) fn snapshot(repo: &Path, excludes: &Path) -> Result<(String, String)> {
+/// Untracked files at least this big stay out of the snapshot: they are almost never inputs to the task, and a
+/// squash merge of the run would commit them (handoff 20261206-211837: a 980 KB photo landed on the branch).
+const SNAPSHOT_MAX_UNTRACKED: u64 = 256 * 1024;
+
+/// Commit of HEAD plus the uncommitted work, for runs to start from: (head, snapshot commit, untracked files
+/// left out because of their size).
+pub(crate) fn snapshot(repo: &Path, excludes: &Path) -> Result<(String, String, Vec<String>)> {
     let head = git(repo, &["rev-parse", "HEAD"]).context("repository has no commits yet")?;
     let idx = std::env::temp_dir().join(format!("ldg-index-{}", std::process::id()));
     let _ = std::fs::remove_file(&idx);
@@ -272,15 +313,48 @@ pub(crate) fn snapshot(repo: &Path, excludes: &Path) -> Result<(String, String)>
     run(&["read-tree", "HEAD"])?;
     // build artifacts (and .ldg/) stay out, as they do in task commits
     run(&["-c", &format!("core.excludesFile={}", excludes.display()), "add", "-A"])?;
+    let mut skipped = vec![];
+    for f in run(&["diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "HEAD"])?.lines() {
+        let size = std::fs::metadata(repo.join(f)).map(|m| m.len()).unwrap_or(0);
+        if size >= SNAPSHOT_MAX_UNTRACKED && run(&["rm", "--cached", "-q", "--", f]).is_ok() {
+            skipped.push(format!("{f} ({} KB)", size / 1024));
+        }
+    }
     let tree = run(&["write-tree"])?;
     let _ = std::fs::remove_file(&idx);
     let head_tree = git(repo, &["rev-parse", "HEAD^{tree}"])?;
     if tree == head_tree {
-        return Ok((head.clone(), head));
+        return Ok((head.clone(), head, skipped));
     }
     let c = sh_out(repo, "git", &["-c", "user.name=ldg", "-c", "user.email=ldg@localhost", "commit-tree", &tree,
                                   "-p", &head, "-m", "ldg: snapshot of uncommitted work at handoff"])?;
-    Ok((head, c))
+    Ok((head, c, skipped))
+}
+
+/// The start message's warning about check commands whose programs are not installed (a `Prepare` step may still
+/// provide them).
+pub(crate) fn missing_note(repo: &Path, checks: &[String], tools: &Value) -> String {
+    let m = crate::delegate::missing_programs(repo, checks, &crate::tools::Tools::for_task(tools, repo).unwrap_or_default());
+    if m.is_empty() { return String::new(); }
+    format!("\nWarning: verify commands use programs not found now: {}. Unless a prepare step installs them, \
+those checks will fail.", m.join(", "))
+}
+
+/// Refuse to start with provided tools that are not there (crate::tools), instead of failing every task.
+pub(crate) fn check_tools(tools: &Value, repo: &Path) -> Result<()> {
+    let bad: Vec<String> = crate::tools::Tools::for_task(tools, repo)?.assess().into_iter()
+        .filter(|l| l.starts_with("missing")).collect();
+    if !bad.is_empty() {
+        bail!("provided tools are not usable: {}", bad.join("; "));
+    }
+    Ok(())
+}
+
+/// The start message's note about untracked files `snapshot` left out.
+pub(crate) fn skipped_note(skipped: &[String]) -> String {
+    if skipped.is_empty() { return String::new(); }
+    format!("\nNot copied into the run (untracked and over {} KB; commit them first if the tasks need them): {}",
+            SNAPSHOT_MAX_UNTRACKED / 1024, skipped.join(", "))
 }
 
 // ------------------------------------------------------------------ start
@@ -295,6 +369,7 @@ pub struct StartOpts<'a> {
 pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
     let plan = parse_plan(&o.plan_text)?;
     let repo = repo_root(o.cwd)?;
+    check_tools(&plan.tools, &repo)?;
     exclude_ldg(&repo);
     // one active run per repo: they would fight over the GPU anyway
     if let Ok(rd) = std::fs::read_dir(runs_dir(&repo)) {
@@ -316,7 +391,7 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
     std::fs::write(run.join("journal.md"), format!("# Journal: {}\n\nRun {id}\n", plan.goal))?;
 
     let branch = format!("ldg/{id}");
-    let (head, snap) = snapshot(&repo, &artifact_excludes(&run))?;
+    let (head, snap, skipped) = snapshot(&repo, &artifact_excludes(&run))?;
     let wt = if o.in_place {
         git(&repo, &["switch", "-c", &branch])?; // note: dirty changes stay in the working tree
         repo.clone()
@@ -367,15 +442,20 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
     Ok(format!(
         "Handoff {id} started in the background (pid {}), {} tasks, model {model}.\n\
 worktree: {}\nbranch:   {branch} (from {})\nplan:     {}\n\
-It keeps running after this session ends. Resume later with `ldg handoff status` (or the handoff_status tool).",
-        pid, plan.tasks.len(), wt.display(), &snap[..12.min(snap.len())], run.join("plan.md").display()))
+It keeps running after this session ends. Resume later with `ldg handoff status` (or the handoff_status tool).\n\
+If this session stays open: run `ldg handoff wait {id}` as a background shell command now (in Claude Code: Bash with \
+run_in_background); it exits when the run ends, which wakes this session.{}{}",
+        pid, plan.tasks.len(), wt.display(), &snap[..12.min(snap.len())], run.join("plan.md").display(), skipped_note(&skipped),
+        missing_note(&repo, &plan.verify.iter().chain(plan.tasks.iter().flat_map(|t| &t.verify)).cloned().collect::<Vec<_>>(), &plan.tools)))
 }
 
 // ------------------------------------------------------------------ runner
-pub(crate) fn run_cmd(cwd: &Path, cmd: &str, timeout: Duration) -> (bool, String) {
+pub(crate) fn run_cmd(cwd: &Path, cmd: &str, timeout: Duration, tools: &crate::tools::Tools) -> (bool, String) {
     use std::io::Read;
-    let child = Command::new("sh").args(["-c", cmd]).current_dir(cwd)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let mut c = Command::new("sh");
+    c.args(["-c", cmd]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    tools.apply(&mut c); // checks see the same provided tools as the worker
+    let child = c.spawn();
     let Ok(mut child) = child else { return (false, format!("could not run: {cmd}")) };
     let (mut so, mut se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let h1 = std::thread::spawn(move || { let mut s = String::new(); let _ = so.read_to_string(&mut s); s });
@@ -391,11 +471,11 @@ pub(crate) fn run_cmd(cwd: &Path, cmd: &str, timeout: Duration) -> (bool, String
     (ok, format!("$ {cmd}\n{tail}"))
 }
 
-pub(crate) fn verify(wt: &Path, cmds: &[String]) -> (bool, String) {
+pub(crate) fn verify(wt: &Path, cmds: &[String], tools: &crate::tools::Tools) -> (bool, String) {
     let mut all = true;
     let mut out = String::new();
     for c in cmds {
-        let (ok, o) = run_cmd(wt, c, Duration::from_secs(900));
+        let (ok, o) = run_cmd(wt, c, Duration::from_secs(900), tools);
         all &= ok;
         let _ = writeln!(out, "{o}\n[{}]", if ok { "ok" } else { "FAILED" });
         if !ok { break; }
@@ -443,8 +523,11 @@ pub fn run_plan(cfg: &Config, run: &Path) -> Result<()> {
     st["pid"] = std::process::id().into(); // the runner itself (caffeinate is its parent, same group)
     save_state(run, &st)?;
 
+    // the plan's ## Tools plus ~/.config/ldg/tools.json, for workers and for prepare/verify commands
+    let tools = crate::tools::Tools::for_run(&plan.tools, &wt, st["repo"].as_str().map(Path::new))?;
+    let tools_value = tools.to_value(); // absolute paths for the workers
     for c in &plan.prepare {
-        let (ok, out) = run_cmd(&wt, c, Duration::from_secs(1800));
+        let (ok, out) = run_cmd(&wt, c, Duration::from_secs(1800), &tools);
         journal(run, &format!("\n## Prepare\n```\n{out}\n```"));
         if !ok {
             st["state"] = "stopped".into();
@@ -483,7 +566,12 @@ YOUR TASK — {}: {}\n{}\n\nACCEPTANCE: {}\nDo only this task; later tasks will 
         let mut last_report = String::new();
         let mut vout = String::new();
         let (mut turns, mut secs) = (0u64, 0f64);
-        while attempts < 2 && !ok {
+        let mut restored: Option<u64> = None;
+        let mut ended: Vec<String> = vec![];
+        // Retry only a worker that finished on its own and was wrong: then the quoted failure is new information.
+        // After max_turns, timeout or stuck the same spec fails the same way (handoff 20261206-211837: 1 of 7 such
+        // retries passed, ~1.5 h of GPU); the frontier model has to change the spec or do it.
+        while attempts < 2 && !ok && ended.last().is_none_or(|e| e == "success") {
             attempts += 1;
             let prompt = if attempts == 1 { base_prompt.clone() } else {
                 format!("{base_prompt}\n\nA PREVIOUS ATTEMPT AT THIS TASK DID NOT PASS. Its report:\n{last_report}\n\n\
@@ -491,20 +579,34 @@ Verification output:\n{vout}\n\nInspect the current state of the files (the prev
 find the root cause and fix it.")
             };
             // the retry gets a smaller budget: if one focused fix doesn't do it, the frontier model should look
-            let (timeout_s, max_turns) = if attempts == 1 { (1200, 60) } else { (900, 30) };
+            let (timeout_s, max_turns) = if attempts == 1 { (1200, plan.max_turns) } else { (900, plan.max_turns.div_ceil(2)) };
             let a = json!({"task": prompt, "cwd": wt, "mode": t.mode, "model": model,
                            "timeout_s": timeout_s, "max_turns": max_turns,
-                           "gpu_wait_s": 86400, /* unattended: wait out other GPU work */ "_source": format!("handoff {} {} attempt {attempts}", st["id"].as_str().unwrap_or(""), t.id)});
+                           "gpu_wait_s": 86400, /* unattended: wait out other GPU work */ "_source": format!("handoff {} {} attempt {attempts}", st["id"].as_str().unwrap_or(""), t.id),
+                           "checkpoint": t.mode != "read", "checkpoint_excludes": artifact_excludes(run), "tools": tools_value});
             let o = delegate::task_run(cfg, &a, None)?;
             turns += o.turns;
             secs += o.secs;
+            ended.push(o.status.clone());
             last_report = o.result.clone();
             let quoted: String = o.result.trim().lines().map(|l| format!("> {l}\n")).collect();
             journal(run, &format!("\n## {} {} — attempt {attempts} ({} turns, {:.0}s, {})\n\n{quoted}",
                                   t.id, t.title, o.turns, o.secs, o.status));
-            (ok, vout) = if t.mode == "read" { (o.status == "success", String::new()) } else { verify(&wt, &checks) };
+            (ok, vout) = if t.mode == "read" { (o.status == "success", String::new()) } else { verify(&wt, &checks, &tools) };
             crate::progress::annotate(&o.transcript, json!({"type": "ldg_grade", "source": "handoff verify",
                                                             "passed": ok, "output": vout.chars().take(4000).collect::<String>()}));
+            // the worker may have passed the checks earlier and broken them later: keep that earlier state
+            if !ok && t.mode != "read" && !o.checkpoints.is_empty() {
+                let name = format!("{}-{}", st["id"].as_str().unwrap_or(""), t.id);
+                if let Some((turn, out)) = crate::checkpoint::recover(&wt, &o.checkpoints, Some(&artifact_excludes(run)), &name,
+                                                                      Duration::from_secs(600), &mut || verify(&wt, &checks, &tools)) {
+                    (ok, vout, restored) = (true, out, Some(turn));
+                    journal(run, &format!("\nRestored the files as they were at turn {turn}: the newest snapshot that passes \
+verification (the worker's later edits broke it). Its final state is kept at `refs/ldg/discarded/{name}`."));
+                    crate::progress::annotate(&o.transcript, json!({"type": "ldg_restored", "turn": turn,
+                                                                    "ref": format!("refs/ldg/discarded/{name}")}));
+                }
+            }
             if !vout.is_empty() {
                 journal(run, &format!("\nVerification ({}):\n```\n{}\n```", if ok { "passed" } else { "FAILED" }, vout.trim()));
             }
@@ -512,9 +614,10 @@ find the root cause and fix it.")
         // commit whatever the task produced, pass or fail, so it's reviewable
         let mut commit = String::new();
         if git(&wt, &["status", "--porcelain"]).map(|s| !s.is_empty()).unwrap_or(false) {
-            let msg = format!("ldg {}: {}{}\n\nHandoff run {} (local model {model}). Verification: {}.",
+            let msg = format!("ldg {}: {}{}\n\nHandoff run {} (local model {model}). Verification: {}.{}",
                               t.id, t.title, if ok { "" } else { " [verification FAILED]" },
-                              st["id"].as_str().unwrap_or(""), if ok { "passed" } else { "failed" });
+                              st["id"].as_str().unwrap_or(""), if ok { "passed" } else { "failed" },
+                              restored.map(|n| format!(" Files restored to the worker's state at turn {n}; later edits failed verification.")).unwrap_or_default());
             let ex = artifact_excludes(run);
             let _ = git(&wt, &["-c", &format!("core.excludesFile={}", ex.display()), "add", "-A"]);
             if git(&wt, &["-c", "user.name=ldg (local model)", "-c", "user.email=ldg@localhost",
@@ -522,13 +625,31 @@ find the root cause and fix it.")
                 commit = git(&wt, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
             }
         }
+        // Failed work goes to a side branch and off the run branch, so later tasks start from working code and a
+        // squash merge of the run is safe (handoff 20261206-211837: a failed retune committed a metaballs.js that
+        // drew nothing, over a working one).
+        let mut failed_branch = String::new();
+        if !ok && !commit.is_empty() {
+            let b = format!("{}-failed-{}", st["branch"].as_str().unwrap_or("ldg/run"), t.id);
+            let undo = if wt == Path::new(st["repo"].as_str().unwrap_or("")) {
+                git(&wt, &["revert", "--no-edit", "HEAD"]).map(|_| ()) // in place: never reset the user's checkout
+            } else {
+                git(&wt, &["reset", "-q", "--hard", "HEAD~1"]).map(|_| ())
+            };
+            if git(&wt, &["branch", "-f", &b, &commit]).is_ok() && undo.is_ok() {
+                journal(run, &format!("\nThe failed work is on branch `{b}` ({commit}), not on the run branch."));
+                failed_branch = b;
+            }
+        }
         statuses[i] = if ok { 'x' } else { '!' };
         text = set_statuses(&text, &statuses);
         std::fs::write(run.join("plan.md"), &text)?;
         st["tasks"][i] = json!({"id": t.id, "title": t.title, "status": if ok { "done" } else { "failed" },
-                                "attempts": attempts, "turns": turns, "secs": secs.round(), "commit": commit});
+                                "attempts": attempts, "turns": turns, "secs": secs.round(), "commit": commit,
+                                "restored_turn": restored, "ended": ended, "failed_branch": failed_branch});
         let summary: String = last_report.lines().take(6).collect::<Vec<_>>().join(" ");
-        let _ = writeln!(progress, "- {} {}: {} — {}", t.id, t.title, if ok { "done" } else { "FAILED" },
+        let _ = writeln!(progress, "- {} {}: {} — {}", t.id, t.title,
+                         if ok { "done" } else { "FAILED (its changes were removed from your files; do not rely on them)" },
                          &summary[..summary.len().min(400)]);
         save_state(run, &st)?;
         if !ok && !plan.keep_going {
@@ -541,7 +662,7 @@ find the root cause and fix it.")
         }
     }
     if st["state"] == "running" {
-        let (ok, out) = verify(&wt, &plan.verify);
+        let (ok, out) = verify(&wt, &plan.verify, &tools);
         st["final_verify"] = json!({"ok": ok, "output": out});
         st["state"] = "finished".into();
     }
@@ -608,6 +729,35 @@ pub fn pending(cwd: &Path) -> Vec<(String, String, String)> {
     v
 }
 
+/// Block until the run (default latest) is no longer running, then print its status without the journal.
+/// Meant to be started by the supervising session as a background shell command: Claude Code wakes a session when
+/// a background command it started exits, so the session learns the run finished without the user prompting it.
+pub fn wait(cwd: &Path, id: Option<&str>, max: Duration) -> Result<String> {
+    let repo = repo_root(cwd)?;
+    let run = find_run(&repo, id)?; // fixed now: a run started later must not be waited on instead
+    let rid = run.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let t0 = Instant::now();
+    loop {
+        let state = effective_state(&load_state(&run)?);
+        if state != "running" && state != "starting" {
+            return Ok(without_journal(&status(&repo, Some(&rid))?));
+        }
+        if t0.elapsed() > max {
+            return Ok(format!("handoff {rid} is still running after {}; wait again or check `ldg handoff status {rid}`.",
+                              crate::progress::fmt_secs(t0.elapsed().as_secs())));
+        }
+        std::thread::sleep(Duration::from_secs(20));
+    }
+}
+
+/// A status report cut before its journal (the waiting session reads that with `status` when it reviews).
+pub(crate) fn without_journal(s: &str) -> String {
+    match s.find("\n## Journal") {
+        Some(i) => format!("{}\n\n(Full report with the workers' journal: `ldg handoff status`.)", s[..i].trim_end()),
+        None => s.to_string(),
+    }
+}
+
 pub fn status(cwd: &Path, id: Option<&str>) -> Result<String> {
     let repo = repo_root(cwd)?;
     let run = find_run(&repo, id)?;
@@ -626,10 +776,29 @@ pub fn status(cwd: &Path, id: Option<&str>) -> Result<String> {
     }
     if let Some(e) = st["error"].as_str() { let _ = writeln!(o, "Stopped because: {e}"); }
     if state == "crashed" { let _ = writeln!(o, "The runner died unexpectedly: see {}", run.join("run.log").display()); }
-    let _ = writeln!(o, "\n| task | status | attempts | turns | secs | commit |\n|---|---|---|---|---|---|");
+    let _ = writeln!(o, "\n| task | status | attempts | turns | secs | ended | commit |\n|---|---|---|---|---|---|---|");
+    let mut warn_limit = false;
     for t in st["tasks"].as_array().into_iter().flatten() {
-        let _ = writeln!(o, "| {} {} | {} | {} | {} | {} | {} |", t["id"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or(""),
-                         t["status"].as_str().unwrap_or(""), t["attempts"], t["turns"], t["secs"], t["commit"].as_str().unwrap_or(""));
+        let n = |k: &str| t[k].as_f64().map(|v| format!("{v:.0}")).unwrap_or_default(); // secs is stored as 888.0
+        // how each attempt ended: a turn limit or stuck stop is a cheap warning sign even when the checks passed
+        let mut ended: Vec<String> = t["ended"].as_array().into_iter().flatten()
+            .map(|e| match e.as_str().unwrap_or("") { "success" => "ok".to_string(), x => x.replace('_', " ") }).collect();
+        warn_limit |= t["status"] == "done" && ended.iter().any(|e| e != "ok");
+        if let Some(r) = t["restored_turn"].as_u64() { ended.push(format!("restored turn {r}")); }
+        let commit = match t["failed_branch"].as_str().filter(|b| !b.is_empty()) {
+            Some(b) => format!("{} on `{b}`", t["commit"].as_str().unwrap_or("")),
+            None => t["commit"].as_str().unwrap_or("").to_string(),
+        };
+        let _ = writeln!(o, "| {} {} | {} | {} | {} | {} | {} | {} |", t["id"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or(""),
+                         t["status"].as_str().unwrap_or(""), n("attempts"), n("turns"), n("secs"), ended.join(", "), commit);
+    }
+    if warn_limit {
+        let _ = writeln!(o, "\nTasks marked done whose worker hit max turns, a timeout or was stopped as stuck: review them \
+first; in earlier runs these were often wrong although their checks passed.");
+    }
+    if st["tasks"].as_array().into_iter().flatten().any(|t| t["failed_branch"].as_str().is_some_and(|b| !b.is_empty())) {
+        let _ = writeln!(o, "Failed tasks' changes are on their own `-failed-` branches, not on the run branch: a squash \
+merge of the run leaves them out.");
     }
     if let Some(fv) = st.get("final_verify") {
         let _ = writeln!(o, "\nFinal verification: {}", if fv["ok"] == true { "PASSED" } else { "FAILED" });
@@ -713,6 +882,34 @@ mod tests {
         let t2 = set_statuses(&text, &['x', '!']);
         assert!(t2.contains("### [x] T1:") && t2.contains("### [!] T2:"));
         assert_eq!(parse_plan(&t2).unwrap().tasks[0].status, 'x');
+        assert_eq!(p.max_turns, 40);
+        assert_eq!(p.tools, json!({"path": ["scripts"], "env": {"KEY": "value"}, "writable": [".cache/x"]}));
+        assert_eq!(parse_plan(&text.replace("Turns: 40", "Turns: 25")).unwrap().max_turns, 25);
+        assert_eq!(parse_plan(&text.replace("Turns: 40", "")).unwrap().max_turns, DEFAULT_TURNS);
+    }
+
+    #[test]
+    fn snapshot_leaves_out_big_untracked_files() {
+        let d = std::env::temp_dir().join(format!("ldg-snap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |a: &[&str]| git(&d, a).unwrap();
+        g(&["init", "-q"]);
+        std::fs::write(d.join("big.bin"), vec![1u8; 300 * 1024]).unwrap();
+        g(&["add", "big.bin"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]);
+        std::fs::write(d.join("big.bin"), vec![2u8; 300 * 1024]).unwrap(); // tracked: kept whatever its size
+        std::fs::write(d.join("photo.jpg"), vec![0u8; 980 * 1024]).unwrap(); // untracked and big: left out
+        std::fs::write(d.join("new.js"), "x").unwrap();
+        let ex = d.join("excludes");
+        std::fs::write(&ex, "excludes\n").unwrap();
+        let (_, snap, skipped) = snapshot(&d, &ex).unwrap();
+        let files = g(&["ls-tree", "--name-only", &snap]);
+        assert!(files.contains("new.js") && files.contains("big.bin") && !files.contains("photo.jpg"), "{files}");
+        assert_eq!(skipped, vec!["photo.jpg (980 KB)"]);
+        assert!(skipped_note(&skipped).contains("photo.jpg"));
+        assert!(d.join("photo.jpg").exists(), "the user's file is untouched");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

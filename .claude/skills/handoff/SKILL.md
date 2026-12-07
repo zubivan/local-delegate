@@ -27,7 +27,9 @@ it gets. Include:
    the worker's starting tree).
 3. **`## Prepare`**: commands that need the network (`cargo fetch`, `npm ci`, `uv sync`). Workers run
    sandboxed without network. Leave it out if not needed.
-4. **`## Verify`**: fast commands that must pass after *every* task (tests, typecheck, lint). Commands go in
+   **`## Tools`** (optional): what the worker needs beyond the installed system, one per line:
+   `path: <dir>` (first on PATH), `env: KEY=value`, `writable: <dir>`. Prepare and verify commands get them too.
+4. **`## Verify`**: fast commands that must pass after *every* task (tests, typecheck, lint, a check script). Commands go in
    the fenced block, or as `` `backticked` `` lines. Any other line is treated as prose and never run.
 5. **`## Tasks`**: `### [ ] T1: Title` sections, in dependency order. Each task should:
    - be one coherent, verifiable change, sized for 5–25 agent turns;
@@ -38,15 +40,17 @@ it gets. Include:
    - leave genuinely hard judgement calls to the frontier model. Add a final task such as
      "write NOTES-handoff.md listing open questions" instead of letting the worker guess.
    - Use `Mode: read` for investigation tasks whose report the next session needs.
-   - **Check behaviour, not just the build.** A `Verify:` of "it builds and the old tests pass" passes code that
-     does the wrong thing. For integration tasks, specify a test of the new behaviour (in the GPU-gate run, a
-     timeout message that lost its details passed build and tests).
-   - **Name shared helpers.** If two places need the same logic, say "one helper `fn x(..)` used by both A and B".
-     Otherwise the worker copies the code into each.
-   - **Give exact text for edits in escaped strings** (Rust/JSON string literals with `\` continuations, generated
-     code): quote the sentence and where it goes. Workers burn turns failing to match the escaping.
-   - Hand the worker the hard core when it is subtle (concurrency, locking, parsing): write it, with its tests,
-     yourself and delegate the wiring around it. A delegated lock-queue implementation never compiled in 40 turns.
+   - **Check the result, not just that nothing broke.** A `Verify:` that only checks "it still builds / the old
+     checks pass" passes work that does the wrong thing. Add a check of the new behaviour or content itself.
+   - **Name shared pieces.** If two places need the same logic or text, say where the one shared version lives
+     and who uses it. Otherwise the worker copies it into each.
+   - **Give exact text where exactness is hard** (text inside quoted or escaped strings, generated files, fixed
+     wording): quote it and say where it goes. Workers burn turns failing to match escaping.
+   - **Keep the subtle core yourself** (concurrency, tricky logic, anything where a plausible mistake is hard to
+     spot): write it, with its checks, and delegate the routine work around it.
+   - **Precise or tuning-heavy work needs the method, the expected result and a number.** Give the method step
+     by step instead of naming it, describe what a correct result looks like, and add a measurable bar the check
+     can test. A short description of the goal is not enough: workers then pass weak checks with wrong results.
 6. `Policy: continue` (under the title) only if tasks are independent; the default stops at the first failure.
 
 ## Launch
@@ -54,11 +58,16 @@ it gets. Include:
 1. Validate: `ldg handoff validate .ldg/plan.md`.
 2. Launch: call the `handoff_start` MCP tool (`plan_path: ".ldg/plan.md"`, `cwd`: repo root), or run
    `ldg handoff start .ldg/plan.md`.
-3. Tell the user the run id, the branch `ldg/<id>`, and that the next session will pick it up automatically
-   (a SessionStart hook surfaces unreviewed runs), or that they can run `ldg handoff status`.
-4. Stop working on the handed-off tasks in this session. Editing the same files would conflict.
+3. If this session stays open (the user stepped away rather than running out of budget), start
+   `ldg handoff wait <id>` as a **background** shell command (Bash with `run_in_background`, `cwd` the repo). It
+   exits when the run ends, and that wakes this session with the result: then review it (skill
+   `resume-handoff`). Nothing else wakes an idle session: don't poll in a loop.
+4. Tell the user the run id, the branch `ldg/<id>`, and that this session will be woken when it ends (step 3) or
+   the next session will pick it up (a SessionStart hook surfaces unreviewed runs); `ldg handoff status` shows it.
+5. Stop working on the handed-off tasks in this session. Editing the same files would conflict.
 
 The run uses the `ld-handoff` model (the most reliable local model, which is slower) when it is installed, and `ld-coder`
-otherwise. The run snapshots the current tree, including uncommitted and untracked files, onto branch `ldg/<id>` in
+otherwise. The run snapshots the current tree, including uncommitted and untracked files (except untracked files of 256 KB or
+more), onto branch `ldg/<id>` in
 `~/.local/state/ldg/worktrees/`. Your checkout is never modified. It survives this session ending (detached,
 with `caffeinate`) and sends a macOS notification when done.

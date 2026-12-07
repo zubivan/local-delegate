@@ -43,7 +43,7 @@ Count how often each pattern occurs, and note the transcript ids as evidence.
 ## 3. Choose the fix: tool first, prompt second
 
 * **Fix it in ldg when the cause is the environment or the harness** (missing caches, limits, status reporting,
-  preflight checks). The cargo incident of 2026-12-06 (empty `CARGO_HOME`) was fixed this way. No prompt rule could have helped.
+  preflight checks). A missing dependency cache, for example, is fixed in the tool: no prompt rule can help.
 * **Fix the delegation when the supervisor's task was unclear**: the `delegate-local` and `handoff` skills.
 * **Otherwise add a worker rule.** Rules go in `~/.config/ldg/worker-rules.md` (or the file `LOCAL_DELEGATE_RULES`
   names). ldg appends it to every worker's instructions. Lines starting with `#` or `<!--` are notes for humans and are

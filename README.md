@@ -72,7 +72,7 @@ session, try: *"use local_task to find where we parse config and list every key"
                                                                                │ detached, caffeinated
                                                                                ▼
    worktree ~/.local/state/ldg/worktrees/<repo>-<id>, branch ldg/<id> (snapshot incl. uncommitted work)
-   for each task: sandboxed local_task → verify → (retry once with failure output) → commit → journal
+   for each task: sandboxed local_task → verify → (restore last passing snapshot | retry once) → commit → journal
                                                                                │ macOS notification
  next Opus session ◄──(SessionStart hook: "handoff awaits review")─────────────┘
    handoff_status → review diff → fix → git merge --squash ldg/<id> → handoff_done
@@ -109,8 +109,9 @@ batch_start  cwd="/abs/repo"  context="shared project notes"
 * **Isolation:** every task starts from the same snapshot of the repo (uncommitted work included, build artifacts
   excluded), in a reused worktree reset between tasks, and is committed on its own branch `ldg/b<id>/<task>`, passed or
   not. Tasks never see each other's edits.
-* **Checks:** the task's `verify`, then the batch `verify`. One retry is made with the failure output. A change to a
-  `protect` file fails the task. Grades go into the task transcripts.
+* **Checks:** the task's `verify`, then the batch `verify`. A worker that finished on its own but failed gets one retry
+  with the failure output; one stopped by the turn limit, a timeout or as stuck does not (the same task fails the same
+  way). A change to a `protect` file fails the task. Grades go into the task transcripts.
 * **Tracking:** `batch_status` gives one line (`12/50 done: 11 passed, 1 failed · 1 running, 37 queued · 24m · about 1h40m left`),
   the live step of the running task, and the ids of passed and failed tasks. `task=<id>` adds the branch, diffstat,
   worker report, verification output and transcript ids. The status line, SessionStart and PreCompact hooks mention
@@ -180,12 +181,44 @@ Either way there is no home-grown agent loop to maintain.
 
 **Verified results.** `local_task verify=[...]` (CLI `--verify`, repeatable): ldg runs the commands itself after the
 worker stops, quotes their output in the result, and on failure starts a fresh worker with the failure (`retries`,
-default 1). `status=success` then means verified; otherwise `verify_failed`.
+default 1). `status=success` then means verified; otherwise `verify_failed`. A worker that ended with `max_turns`,
+`timeout` or `stuck` is not retried: in a 42-task run only 1 of 7 such retries passed. Give it what it lacked instead.
 
 **Stuck workers are stopped.** If 8 of the last 10 tool calls are near-identical with no file edits (inline-code
 experiments such as `node -e` count as one command), or the same error repeats 4 times in 8 calls with no edit, ldg
 stops the worker: `status=stuck`, with the reason. Replayed over 49 stored runs it fired twice, both real loops (a
 15-minute hilbert run would have stopped at 7 minutes). `LDG_STUCK=off` disables it.
+
+**A passing state is not lost.** Handoff and batch workers often pass their checks partway through, keep
+"improving", break the code and run out of turns (4 of the 6 failures in a 42-task overnight run). ldg snapshots the
+worktree (a git tree via a temporary index, nothing touched) each time the worker runs a command after editing. When
+an attempt fails verification, ldg tries the snapshots newest first and keeps the newest that passes. The task then
+counts as passed, its commit message and the journal say from which turn, and the worker's final state is kept at
+`refs/ldg/discarded/<run>-<task>`. File writes through the shell (`cat > f`, `sed -i`, `tee`) count as edits for
+both snapshots and stuck detection.
+
+**Handoff runs keep the run branch mergeable.** A failed task's commit is moved to `ldg/<id>-failed-<task>` and off
+the run branch, so later tasks start from working code and `git merge --squash ldg/<id>` never brings in broken
+files. Untracked files of 256 KB or more are left out of the starting snapshot (the start message lists them). The
+default turn limit is 40 (`Turns: N` under the plan title). `handoff_status` shows how each attempt ended; review
+"done" tasks whose worker hit a limit first.
+
+**ldg adds no tools; it states the limits.** Workers have only what is installed on the machine and what the project
+provides (renderers, converters, test runners). `local_status` lists the limits: which models see images and which
+formats (png/jpg/gif/webp/bmp; SVG or PDF only as text), the sandbox, no network. Before a task with `verify` starts,
+ldg checks that the programs those commands need exist, and fails at once if not; handoff and batch starts warn.
+
+**Providing tools to the sandbox.** The caller hands workers what they need, as
+`{"path": [dirs], "env": {"KEY": "value"}, "writable": [dirs]}`: `tools` on `local_task` / `batch_start` (CLI
+`ldg task --tools '<json>'`), a `## Tools` section in a handoff plan (`path: <dir>`, `env: KEY=value`,
+`writable: <dir>` lines), or `~/.config/ldg/tools.json` for every task. `path` directories go first on the worker's
+PATH, `env` is set for it, and `writable` directories join what the sandbox lets it write (otherwise only its working
+directory and temp dirs). ldg's own verify and prepare commands get the same PATH and env. Relative paths are
+relative to the task's directory; in handoff and batch runs a directory missing from the worktree (ignored, such as
+`node_modules/.bin`) is taken from your checkout. A missing directory stops the task before a worker starts. The
+worker is told which programs it was given; transcripts record env names, not values (a worker that prints a value
+still shows it in its own output, so don't pass secrets). `writable` needs ldg's sandbox (all harnesses but
+`claude`).
 
 **Before an edit task starts**, ldg checks that the project's dependencies resolve offline in the worker's sandbox
 (Rust: `cargo metadata --offline` for this machine's target). If they don't, it fails within a second with the exact
