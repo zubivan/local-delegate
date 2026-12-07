@@ -1,6 +1,3 @@
-| `docs/benchmarks.md` | Measurements and the model decision |
-| `docs/harnesses.md`, `scripts/setup-harnesses.sh` | Worker harness comparison (Claude Code, pi, opencode, qwen-code, Codex) and the pi setup || `ldg task "…" --cwd repo [--edit] [--harness spec]` | Agentic task: a sandboxed worker agent (pi by default, or headless Claude Code) driven by the local model |
-
 # local-delegate
 
 [![CI](https://github.com/local-delegate/local-delegate/actions/workflows/ci.yml/badge.svg)](https://github.com/local-delegate/local-delegate/actions/workflows/ci.yml)
@@ -154,7 +151,7 @@ session, try: *"use local_task to find where we parse config and list every key"
 | `src/` | **`ldg`**, a single Rust binary (no runtime deps besides Ollama and `claude`) |
 | `ldg mcp` | MCP server exposing `local_ask`, `local_task`, `local_status` |
 | `ldg ask "…" -f 'src/**/*.rs'` | One-shot prompt with server-side file attachment (also handy in shell scripts) |
-| `ldg task "…" --cwd repo [--edit]` | Agentic task: headless Claude Code driven by the local model |
+| `ldg task "…" --cwd repo [--edit] [--harness spec]` | Agentic task: a sandboxed worker agent (pi by default, or headless Claude Code) driven by the local model |
 | `ldg claude [--proxy]` | Interactive Claude Code fully on the local model (every tier mapped to local aliases) |
 | `ldg proxy run -- <cmd>` | Run any tool with its model traffic through `ldg proxy` (prefix reuse, first-byte time, tokens) |
 | `ldg status` | Models, aliases, what's loaded |
@@ -167,6 +164,7 @@ session, try: *"use local_task to find where we parse config and list every key"
 | `modelfiles/`, `scripts/setup.sh` | Alias definitions and installer |
 | `docs/landscape.md` | Survey: delegation patterns, runtimes, candidate models |
 | `docs/benchmarks.md` | Measurements and the model decision |
+| `docs/harnesses.md`, `scripts/setup-harnesses.sh` | Worker harness comparison (Claude Code, pi, opencode, qwen-code, Codex) and the pi setup |
 
 ## Never lose work to an exhausted session: handoff → local run → frontier resume
 
