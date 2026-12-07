@@ -50,7 +50,6 @@ Count how often each pattern occurs, and note the transcript ids as evidence.
   not sent. Format:
 
   ```markdown
-  <!-- 2026-12-07: looping on failing test command; 1796580005344-93494, 1796580269245-95258 -->
   - If the same command fails twice with the same error, stop and report the command and the error.
   ```
 

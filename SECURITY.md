@@ -22,9 +22,7 @@ ever started — the task stops with an error rather than running the worker uns
   `~/.pi`, `~/.qwen`, and equivalent harness config dirs.
 - **Environment** is cleared: the worker inherits only `PATH`, locale, and user variables,
   so no API keys or secrets leak from the parent process.
-- **Claude Code** (the fallback harness, run as `claude --bare`; the default is pi) skips its own hooks, plugins, and
-  `CLAUDE.md`, and never reads the keychain, so no Anthropic credentials are sent to the
-  local server. Web tools and nested subagents are disabled.
+- **Claude Code** (the fallback harness; the default is pi) runs as `claude --bare`. It skips its own hooks, plugins, and `CLAUDE.md`, and never reads the keychain, so it cannot send Anthropic credentials to the local server. Web tools and nested subagents are disabled.
 
 **Linux (bubblewrap, via `bwrap`):**
 

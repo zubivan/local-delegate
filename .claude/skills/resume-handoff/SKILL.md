@@ -14,7 +14,7 @@ description: Resume after a local-model handoff run: review what the local model
    - `git log --oneline <base>..ldg/<id>`, then `git diff <base>..ldg/<id>`, or per commit. One commit per task.
    - Re-run the verify commands yourself in the worktree.
    - Check scope creep, weakened or deleted tests, hard-coded special cases that make tests
-     pass, swallowed errors, missed edge cases. Local models fail exactly here.
+     pass, swallowed errors, missed edge cases.
 4. **Fix** failed or stopped tasks: read the journal entry (worker report plus verification output);
    fix it yourself in the worktree or, if much remains, plan the rest and hand off again (skill `handoff`).
    A failed task's changes live on `ldg/<id>-failed-<task>`, not the run branch: look there to salvage them.
@@ -31,4 +31,4 @@ description: Resume after a local-model handoff run: review what the local model
      `git status` first to avoid conflicts.
 6. **Close:** `handoff_done` (or `ldg handoff done <id>`) marks the run reviewed and removes the worktree;
    the branch stays unless `delete_branch` is set.
-6. Tell the user what was integrated, what you changed during review, and anything left open.
+7. Tell the user what was integrated, what you changed during review, and anything left open.

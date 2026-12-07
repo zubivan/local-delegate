@@ -2,7 +2,7 @@
 
 Status: steps 1-4 implemented (2026-12-07). `src/question.rs`; `local_task` `continue`/`answer`; batch parking and
 `batch_answer`; handoff waiting and `handoff_answer`; `wait` returns on a new question. Open: step 5 measurements
-(do local models ask too rarely? A first live run: a worker picked a config format itself instead of asking).
+(do local models ask too rarely?).
 
 ## Problem
 
@@ -21,7 +21,7 @@ silently (the work may be wasted, the guess buried in a diff) or fail (retry the
   - `batch` runs detached; the parent may be watching (`ldg batch wait`) or may have gone.
   - `handoff` exists for when the parent is gone.
 - One GPU slot: an idle worker blocks all other local work.
-- ldg adds no domain tools (commit 83aeed6). This is a protocol between ldg and its worker; the design needs
+- ldg adds no domain tools. This is a protocol between ldg and its worker; the design needs
   no new worker tool.
 
 ## Design: a question ends the attempt, and an answer resumes the task
@@ -46,7 +46,7 @@ Add a worker rule (delegate.rs `worker_rules`):
 - No tool or harness changes needed; works on every harness because ldg already extracts the final text in
   `harness::parse`.
 - `DEFAULT` makes every question safe to leave unanswered.
-- `ASSUMED:` lines are the cheap, non-blocking variant (the common case). They are lifted into reports so the
+- `ASSUMED:` lines are the cheap, non-blocking variant. They are lifted into reports so the
   parent reviews guesses without reading diffs.
 - When `max_questions` is reached (default 2 per task; 0 turns asking off), the rule becomes "decide, and list
   it as ASSUMED".
@@ -78,9 +78,7 @@ Your earlier edits are in the working tree (see `git status` / `git diff`); cont
 <previous attempt's report, clipped>
 ```
 
-Cost: one re-prefill of a short prompt. Turn and time budgets restart, but the total is still capped by
-`max_questions`. Native session resume (`claude --resume`, pi `--session`) may come later as an optimisation
-for supported harnesses; correctness does not depend on it.
+Resume costs one re-prefill of a short prompt; turn and time budgets restart, but `max_questions` still caps the total. Native session resume (`claude --resume`, pi `--session`) is a future optimisation; correctness does not depend on it.
 
 ### 4. Routing, by caller
 
@@ -112,10 +110,7 @@ for supported harnesses; correctness does not depend on it.
 - Defaults used are listed in the journal and in `handoff_status` under **Answered by default**. The resuming
   frontier session checks these first (resume-handoff skill).
 
-**Attended.** A run is attended if a `wait` process for it holds a lease file
-(`<run>/attended`, timestamp refreshed every 20 s, valid for 10 minutes). The lease outlives a waiter that
-just returned with a question, giving the parent time to answer. Nothing to configure: a watching session gets
-asked; one that has left does not hold the work up.
+**Attended.** A run is attended if a `wait` process holds a lease file (`<run>/attended`, timestamp refreshed every 20 s, valid for 10 minutes). The lease outlives a waiter that just returned with a question, giving the parent time to answer.
 
 ### 5. Storage
 

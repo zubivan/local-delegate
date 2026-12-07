@@ -5,11 +5,7 @@ description: Offload work to the local model on this Mac via the local-delegate 
 
 # Delegating to the local model
 
-A local model (default alias `ld-coder`, see `local_status`) runs on this Mac's GPU: free, private, fast
-(~2,400 tok/s prefill, ~100 tok/s decode), solving about 4 in 5 of this repo's hidden-test coding tasks, most
-in 10 s to 2 min (worker harness: pi without thinking, see docs/harnesses.md; leave `harness` unset). It is **not**
-as good as you at ambiguous design, subtle debugging, or judgement calls — a capable junior engineer: crisp
-instructions in, verified output out.
+A local model (alias `ld-coder`, see `local_status`) runs on this Mac's GPU and handles well-specified coding tasks in ~10 s to 2 min (worker harness: pi without thinking, see docs/harnesses.md; leave `harness` unset). It is not as good as you at ambiguous design, subtle debugging, or judgement calls: give crisp instructions and verify the output.
 
 ## Choose the tool
 
@@ -28,9 +24,7 @@ instructions in, verified output out.
 
 ## The worker can see images
 
-The local models have vision (`ld-coder`, `ld-handoff`): in `local_task` a worker opens png, jpg, gif, webp or bmp files
-with its read tool and sees the picture; use it for visual output: plots, drawings, rendered pages.
-* The task must say how to get a picture: a command that renders the output to PNG and works offline in the sandbox. ldg converts nothing: SVG, PDF and other formats need the project's own tool (the model sees them only as text); pass it with `tools` (below), after checking the command works — `local_status` lists what workers can and cannot do.
+The local models have vision (`ld-coder`, `ld-handoff`): a `local_task` worker opens image files (png, jpg, gif, webp, bmp) with its read tool. Use it for visual output: plots, drawings, rendered pages. The task must say how to get a picture: a command that renders the output to PNG and works offline in the sandbox. ldg converts nothing: SVG, PDF and other formats are visible only as text and need the project's own tool, passed with `tools` (below) after you check it works — `local_status` lists what workers can and cannot do.
 * Ask for an explicit look-and-compare step: "render to out.png, open it, check that <concrete expectation>; if not, fix and re-render".
 * Vision is coarse: wrong shapes, empty or clipped output, broken layout, wrong colours, no judgement of taste or fine detail — so do the final visual review yourself.
 * `local_ask` takes images too: put png/jpg paths in `files` ("does this plot show X?", "what is wrong with this layout?"); the cheapest visual check, one request, no agent loop.
@@ -38,10 +32,10 @@ with its read tool and sees the picture; use it for visual output: plots, drawin
 
 ## Is it worth delegating? (measured)
 
-In a long session most of your cost is re-reading your own context: at ~250k tokens, 70–80% of a turn is the re-read, and every tool call costs about 25k input-equivalent before it does anything. Delegation pays only when it **saves you turns**, not writing.
+In a long session, most of your cost is re-reading your own context, so delegation pays only when it saves you turns, not writing.
 * **Small edits (under ~5 turns inline): do them yourself** — delegating costs about as many turns (launch, wait, review, re-test) plus a failure to investigate.
 * **Delegate big, checkable work:** multi-file features, many similar files, bulk reading. One `batch_start` for many tasks, poll rarely, review in groups, not one at a time.
-* **Coordinate big delegations from a small context:** with the specs on disk, a fresh session does the same orchestration for a fraction of the cost of a 250k-token one.
+* Coordinate big delegations from a fresh, small session (specs on disk); it costs far less than orchestrating from a huge context.
 * **Spend tokens up front on what raises the first-pass rate:** a check the worker can run, shared pieces ready-made instead of "implement X", the exact method for anything that must be precise, a pilot of 1–2 tasks before the rest; every failure that comes back costs several turns at full context price.
 * Local tokens cost GPU time, never your usage limits (large "tok in" numbers are mostly cached context).
 

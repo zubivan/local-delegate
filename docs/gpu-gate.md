@@ -1,9 +1,6 @@
 # GPU gate: one queue for all local work on this Mac
 
-**Problem (measured 2026-12-06).** Ollama serves 2 requests at once (`OLLAMA_NUM_PARALLEL=2`), and nothing coordinates
-the clients. While one session's local tasks ran alongside another's batch, every worker turn went from 1–3 s to
-20–40 s, and a third client queued invisibly inside Ollama. A 50-task batch next to an active session takes several
-times longer, and benchmarks run while anything else is active are worthless.
+Ollama serves 2 requests at once (`OLLAMA_NUM_PARALLEL=2`) with no coordination, so concurrent sessions contend for the GPU: worker turns go from 1–3 s to 20–40 s, and a third client queues invisibly. This makes benchmarks run while anything else is active worthless.
 
 **Goal.** Every piece of local GPU work started by ldg takes a slot from a machine-wide gate first. Waiting work is
 visible: who waits, behind whom, and for how long.
@@ -19,9 +16,7 @@ visible: who waits, behind whom, and for how long.
   pids are deleted by whoever sees them. The holder deletes its ticket once it has its slot(s).
 * **Shared vs exclusive:** a normal task needs one slot. `ldg bench` needs **all** slots (exclusive). Because only
   the queue head takes slots, the head may hold some slots while it waits for the rest without deadlock.
-* **Waiting:** poll every 250 ms. Every 5 s, call `on_wait(&WaitInfo { position, holders })` so callers can send
-  progress like `queued for the GPU: 2nd in line, behind "batch 2026… T3" (running 3m)`. After `max_wait`, remove the
-  ticket and return `GateError::Timeout`.
+* **Waiting:** poll every 250 ms. Every 5 s call `on_wait(&WaitInfo { position, holders })` so callers can report progress (e.g. "2nd in line, behind the holder, running 3m"). After `max_wait`, delete the ticket and return `GateError::Timeout`.
 * **Re-entrancy:** a process holding the gate exclusively (bench) sets a process-wide flag, so `acquire` then returns
   a no-op guard (bench calls `task_run` in-process). `LDG_GPU_GATE=off` turns the gate off.
 * **Release:** dropping the `Guard` deletes the slot json and unlocks.

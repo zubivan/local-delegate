@@ -27,10 +27,6 @@ docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/tmp/target \
   rust:latest cargo test --release
 ```
 
-### No warnings
-
-CI enforces **zero** warnings.
-
 ## Project rules
 
 - **Rust only.** All tooling is in `src/` (Rust). No Python tooling.

@@ -181,8 +181,7 @@ pub fn bwrap_args(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf], sec
     v
 }
 
-/// Whether a `bwrap` binary is on PATH. A pure PATH lookup, so the platform choice in
-/// `sandboxed`/`command` can be reasoned about without spawning on every OS.
+/// Whether `bwrap` is on PATH (a pure lookup, so no spawn in the platform choice).
 fn bwrap_available() -> bool {
     let path = match std::env::var_os("PATH") { Some(p) => p, None => return false };
     std::env::split_paths(&path).any(|d| d.join("bwrap").is_file())

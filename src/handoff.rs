@@ -387,7 +387,7 @@ pub(crate) fn snapshot(repo: &Path, excludes: &Path) -> Result<(String, String, 
         Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
     run(&["read-tree", "HEAD"])?;
-    // keep build artifacts (and .ldg/) out, as in task commits
+    // keep build artifacts (and .ldg/) out
     run(&["-c", &format!("core.excludesFile={}", excludes.display()), "add", "-A"])?;
     let mut skipped = vec![];
     for f in run(&["diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "HEAD"])?.lines() {
@@ -554,7 +554,7 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
     let log = std::fs::File::create(run.join("run.log"))?;
     use std::os::unix::process::CommandExt;
     let argv = crate::platform::keep_awake(&exe, &["handoff".into(), "run".into(), run.to_string_lossy().into_owned()], "handoff");
-    // argv is the full keep-awake argv (`caffeinate -i …` on macOS, `systemd-inhibit …` on Linux).
+    // argv may be wrapped (caffeinate/systemd-inhibit); argv[0] is what we spawn.
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..])
         .current_dir(&repo)

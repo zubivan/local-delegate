@@ -19,10 +19,6 @@ Pattern B has two shapes, both in `ldg`:
   Code's real harness (Read/Grep/Glob/Edit/Bash, sandboxing, permissions, compaction), so we skip writing an agent
   loop. Its final message plus a git diffstat go back to the supervisor.
 
-Community MCP servers in the same space (unverified): `mcp-local-llm`, `claude-ollama-delegate-mcp`,
-`claude-code-delegate-local`, `local-vibes`, `helix-agents`. Most are one-shot wrappers or custom agent loops;
-reusing headless Claude Code as the worker harness is the main difference here.
-
 ## 2. Serving runtime on Apple Silicon
 
 | Runtime | Notes |
@@ -36,18 +32,14 @@ reusing headless Claude Code as the worker harness is the main difference here.
 Ollama facts that matter:
 * `ANTHROPIC_AUTH_TOKEN=ollama` is required by Claude Code but ignored. With `--bare`, Claude Code never reads
   the keychain/OAuth, so **your Anthropic credentials never reach the local server**.
-* Claude Code assumes a 1M context window for unknown models; `ldg` sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
-  so it compacts before Ollama truncates.
+* Claude Code assumes a 1M context for unknown models; ldg sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` so it compacts before Ollama truncates.
 * Changing `num_ctx` between requests reloads the model. Fix it in a Modelfile alias instead (`ld-coder`).
-* Some generic tags ship `presence_penalty 1.5` (e.g. `qwen3.6:35b-a3b`), which hurts code. The `-coding`
-  variants and our aliases set it to 0.
+* Some generic tags ship `presence_penalty 1.5` (e.g. `qwen3.6:35b-a3b`), which degrades code; the `-coding` tags and ldg aliases set it to 0.
 * Default `OLLAMA_KEEP_ALIVE` is 5 min, after which the next request pays a cold load (3–6 s for MLX here).
 
 ## 3. Model candidates for 48 GB
 
-A dense 27–32B model decodes at ~30–35 tok/s here, while a 3–5B-active MoE at ~90 tok/s. For agentic loops (many
-turns, lots of re-reading), **MoE wins decisively** unless the dense model is much smarter. Models considered (Ollama
-library, Dec 2026):
+Dense 27–32B decodes ~30–35 tok/s here vs ~90 for a 3–5B-active MoE, so for agentic loops MoE usually wins unless the dense model is much smarter. Models considered (Ollama library, Dec 2026):
 
 | Model | Type | Size (nvfp4) | Notes |
 |---|---|---|---|

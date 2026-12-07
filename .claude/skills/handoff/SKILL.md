@@ -35,8 +35,7 @@ it gets. Include:
    - be one coherent, verifiable change, sized for 5–25 agent turns;
    - name files and functions, give acceptance criteria, and add `Verify:` for a task-specific check;
    - **own the acceptance tests.** If they do not exist yet, make the first task "add these test cases"
-     and spell the cases out (inputs and expected results, including edge cases); in the benchmark, plans that let
-     the worker invent its own tests "passed" while failing the real spec.
+     and spell the cases out (inputs and expected results, including edge cases).
    - leave genuinely hard judgement calls to the frontier model: add a final task such as
      "write NOTES-handoff.md listing open questions" rather than letting the worker guess.
    - Use `Mode: read` for investigation tasks the next session needs reported.
@@ -52,8 +51,7 @@ it gets. Include:
      by step, describe a correct result, add a measurable bar the check can test; a short goal is not enough,
      so workers pass weak checks with wrong results.
    - **Size it to one worker.** One function or one coherent change plus its tests per task. Split wiring
-     (an MCP tool, a CLI subcommand, docs) into separate tasks. Tasks touching more than about three source
-     files or listing several deliverables run out of turns; `ldg handoff validate` warns when a task
+     (an MCP tool, a CLI subcommand, docs) into separate tasks. `ldg handoff validate` warns when a task
      mentions more than three distinct `src/...` paths or is over ~2500 characters. Use `Depends:` for tasks
      that build on another, and `Protect:` for tests the worker must keep.
 6. `Policy: continue` (under the title) only if tasks are independent; the default stops at the first failure.

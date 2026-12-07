@@ -36,9 +36,9 @@ Run `ldg status` (or the `local_status` MCP tool) first.
 | Memory pressure / swap | One ~25 GB model plus 64K context is the budget on 48 GB. Don't run two big models; lower `num_ctx` in modelfiles/ld-coder.Modelfile. |
 
 Call log: `~/.local/state/local-delegate.jsonl` (when `LOCAL_DELEGATE_LOG` is set) records the model, seconds,
-turns and status of every delegation so you can see what delegation is actually saving.
+turns and status of every delegation.
 
 ## Run Claude Code fully locally
 
 `ldg claude` launches interactive Claude Code with every model tier (opus/sonnet/haiku/subagents) mapped
-to local aliases. It's useful offline or for private code; expect noticeably weaker judgement than Opus.
+to local aliases; expect noticeably weaker judgement than Opus.

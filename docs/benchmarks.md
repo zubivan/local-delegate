@@ -12,7 +12,7 @@ Hardware: **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26, Ollama 0.40.21
 
 `ldg handoff` / `handoff_start` default to `ld-handoff` when installed, `ld-coder` otherwise. Override with `LD_SMART`, `LD_FAST` and `LD_HANDOFF` in `scripts/setup.sh`.
 
-Worker harness for `local_task` and handoff: **pi with thinking off** (`pi+think-off`). See [harnesses.md](harnesses.md). On it, `ld-handoff` ran the delegated plan in 296 s instead of 731 s.
+Worker harness for `local_task` and handoff: **pi with thinking off** (`pi+think-off`). See [harnesses.md](harnesses.md).
 
 ## Results (2026-12-05, `bench/results/2026-12-05-full.json`)
 
@@ -47,11 +47,11 @@ Per-task wall time in seconds (✗ = hidden tests failed, T = timed out: 600 s f
 * **Speed vs quality is mostly about prefill.** Agent loops re-send a growing context every turn. qwen3.8 27B and muse-glimmer prefill at ~400 tok/s, vs ~2,400 for the 3B-active MoE, so each turn on 24k context waits ~65 s before the first token vs 12 s. Decode speed matters less.
 * **MLX coding tag beats GGUF of the same model**: 2.4× faster total, one more task passed (1.6× prefill, 1.1× decode). Prefer `nvfp4`/`-mlx` tags on M5.
 * **py-feature (INI parser from a docstring spec) is the discriminating task.** Only 3 of 8 pass it; the rest time out or miss an edge case.
-* **Fast model misses are cheap.** qwen3.6 coding failed only py-bugfix: missed nearest-rank percentile at `p=0`, in 36 s. A supervisor with a test catches and retries it, well within the time slower models need for their first attempt.
+* **Fast model misses are cheap.** qwen3.6 coding failed only py-bugfix: missed nearest-rank percentile at `p=0`, in 36 s.
 
 ## Re-run after the harness fixes (2026-12-06, `bench/results/2026-12-06-rerun.json`)
 
-This re-run used the agent and delegate suites only, after the prose-in-Verify fix and with Bash allowed under the sandbox. gemma4 was stopped early to free the GPU.
+This re-run used the agent and delegate suites only, after the prose-in-Verify fix and with Bash allowed under the sandbox.
 
 | Model | Agentic tasks | Agent time (s) | Delegation: tool choice | Delegation: plan run |
 |---|---:|---:|---:|---:|
@@ -59,7 +59,6 @@ This re-run used the agent and delegate suites only, after the prose-in-Verify f
 | qwen3.8:27b-dflash2-nvfp4 | **7/7** again | 1,873 | 2/5 | **1/1** (731 s) |
 
 * **Run-to-run variance is large.** Same model, same task: py-feature passed in run 1, failed in run 2; py-debug took 122 s in one run and 558 s in the other. Single runs can't separate models 1 task apart. `ldg bench --repeat N` handles that. The qwen3.8 result (14/14 across two runs) is the most robust signal.
-* With harness bugs fixed, both picks now pass the plan run.
 
 ## The suites
 
@@ -73,7 +72,7 @@ This re-run used the agent and delegate suites only, after the prose-in-Verify f
 
 ## Delegation (plan-writing) findings
 
-Every model produced a well-formed plan. Differences were in what the plans made the executor do:
+Differences were in what the plans made the executor do:
 
 | Model | What happened |
 |---|---|
@@ -83,12 +82,76 @@ Every model produced a well-formed plan. Differences were in what the plans made
 | gemma4 † | Wrote prose in `## Prepare` ("(No preparation required…)"), which the harness executed as a command. |
 | gpt-oss † | Wrote prose after the `## Verify` fence ("All tests should exit with status 0."), which was executed as well, so every task "failed" verification and was retried. That took 2.7 h even though the code was right. |
 
-† **Harness bug, fixed in 6bd8b4b:** only fenced lines and `` `backticked` `` lines in Prepare/Verify are commands now; an inline `Verify:` takes the first backticked span. Real supervisors (Opus) write prose there too, so this mattered beyond the benchmark.
+† **Harness bug, fixed in 6bd8b4b:** only fenced lines and `` `backticked` `` lines in Prepare/Verify are commands now; an inline `Verify:` takes the first backticked span.
 
 ## Other harness findings from this run
 
-* In sandboxed edit mode, Claude Code still required approval for some shell shapes (`RUSTFLAGS=… cargo …`, redirects to absolute paths). Headless, that is a denial; workers wasted turns retrying. The OS sandbox is the real boundary, so `Bash` is now allowed outright under the sandbox. Writes outside `cwd` and network access are still blocked.
-* `ld-coder` had `num_ctx 65536` while workers compact at 131072 (`LOCAL_DELEGATE_COMPACT`). Ollama would silently truncate long tasks. The aliases now use 131072.
+* In sandboxed edit mode, Claude Code still required approval for some shell shapes (`RUSTFLAGS=… cargo …`, redirects to absolute paths). Headless, that is a denial. The OS sandbox is the real boundary, so `Bash` is now allowed outright under the sandbox. Writes outside `cwd` and network access are still blocked.
+* `ld-coder` uses 131072 (`LOCAL_DELEGATE_COMPACT`). Ollama would silently truncate long tasks.
+
+## Harness variant benchmark (2026-12-06)
+
+### Screen: dropped harnesses
+
+| Harness | Result | Decision |
+|---|---|---|
+| opencode | 5/7 in one run (its times were inflated by overlapping GPU use), 5× the fixed prompt of claude or pi | not pursued |
+| qwen-code | 1/3 before it was stopped: a timeout and a failed read-only task | dropped |
+| Codex `exec --oss` | 11.5k-token fixed prompt, Responses API, no advantage in the screen | dropped |
+
+### Claude Code vs pi, and the settings experiments
+
+| Variant | Runs | Passed | Mean per run | Timeouts | Source |
+|---|---:|---:|---:|---:|---|
+| claude (thinking on, as shipped) | 21 + 14 | **28/35** (80%) | 187 s | 0 | harness, experiments |
+| claude + think-off | 14 | 8/14 | 80 s | 0 (+1 out of turns) | experiments |
+| claude + out32k | 14 | 11/14 | 232 s | 3 | experiments |
+| pi (thinking on, uncapped †) | 21 + 14 | 22/35 | 230 s | 7 | harness, experiments |
+| pi (thinking on, capped) | 21 | 13/21 | 134 s ‡ | 0 | confirm |
+| pi + guards | 14 | 8/14 | 154 s | 1 (+1 aborted) | experiments |
+| **pi + think-off** (`rg`/`fd` missing §) | 14 + 21 | 27/35 (77%) | **76 s** | 1 | experiments, confirm |
+| **pi + think-off** (with `rg`/`fd`) | 21 | **17/21** (81%) | 106 s (66 s without the hang ¶) | 1 ¶ | tools |
+
+† pi sends its output cap as `max_completion_tokens`, which Ollama ignores (measured: `max_tokens: 20` → 20 tokens,
+`max_completion_tokens: 20` → 691), so pi ran **without any output cap**. Its "timeouts" were single generations that
+never ended. ldg now sets `maxTokensField: "max_tokens"`.
+‡ includes one run that spanned 8 minutes of system sleep.
+§ pi's `grep` and `find` tools need `rg` and `fd`. In ldg's sandbox (offline, private home) pi couldn't download them,
+so those tools returned an error, and the model either fell back to `bash` or retried. That hit the search-heavy
+py-rename hardest (1/5, against 5/5 for claude). `scripts/setup-harnesses.sh` now installs them.
+¶ the worker's code hung inside its own `cargo test`, and pi's bash has no default timeout, so it waited out the
+900 s limit (the grader then hung on the same tests). ldg now loads a small pi extension (`src/assets/pi-ldg.ts`)
+that gives bash calls a 120 s default timeout, like Claude Code's, and the grader stops after 300 s.
+
+With the tools installed, py-rename went from 1/5 to 2/3, and pi + think-off passed 17/21, level with claude's 80%.
+Per task, the two are level everywhere. py-bugfix, the percentile edge case, is missed by every variant most of the
+time (claude 1/5 there).
+
+### What the numbers say
+
+* **With thinking on, a single response can run away.** Ollama ignores `budget_tokens`, so a thinking model may think
+  until it hits the output cap: 16k tokens take about 3 minutes and 32k about 6.5. The proxy logged 4 responses at the
+  16k cap for claude and 3 at the 32k cap for `out32k`. **Raising the cap made things worse**: the doug.sh fix (32k
+  against truncated writes, Sep 2026) solves a problem we don't have, since no response *without* thinking came near 16k.
+* **Thinking off helps pi and hurts Claude Code.** pi + think-off is as accurate as claude with thinking, and 2.5×
+  faster. Claude Code without thinking lost 4 of 14 and once looped for 51 turns. Claude
+  Code's prompt and tools are tuned for a model that reasons first, while pi's short prompt and plain tools suit a
+  non-thinking coder.
+* **little-coder's guards did not help** (8/14), and they cost time. No per-guard ablations are published upstream either.
+* **Repeat runs matter.** Single runs flipped pass/fail and varied 4× in time. Two to three repeats were enough to see
+  the large gaps here, not to rank variants a task apart (arXiv 2609.33812 needs dozens of runs per arm for that).
+
+### The handoff model under pi + think-off
+
+`ld-handoff` (qwen3.8:27b, dense) on `pi+think-off`, one run (`2026-12-06-handoff-{pi,plan}.json`):
+
+| | Agent tasks | Agent time | Delegation plan run |
+|---|---:|---:|---:|
+| claude (2026-12-05, 06) | 7/7, 7/7 | 1,764 s, 1,873 s | 1/1 in 731 s |
+| pi + think-off | 6/7 (rs-feature failed, 58 turns) | 1,146 s | **1/1 in 296 s** |
+
+The unattended plan run, which is what `ld-handoff` is for, passed 2.5× faster. Unattended handoffs use the same
+default harness as `local_task`.
 
 ## Reproduce
 

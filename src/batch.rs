@@ -523,8 +523,7 @@ pub(crate) fn protected_changes(wt: &Path, protect: &[String]) -> Vec<String> {
         return vec![];
     }
     let pats: Vec<glob::Pattern> = protect.iter().filter_map(|g| glob::Pattern::new(g).ok()).collect();
-    // -z: paths verbatim (no quoting of spaces or non-ASCII) and output untrimmed. The `git` helper trims, which
-    // cut the first entry's leading status space (" M f" -> "M f") and so the first letter of its path.
+    // -z keeps paths verbatim and untrimmed: the git helper trims, which would corrupt each path's first character.
     let out = Command::new("git").args(["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"])
         .current_dir(wt).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     out.split('\0').filter_map(|e| e.get(3..)).filter(|p| !p.is_empty()).map(str::to_string)
@@ -576,8 +575,7 @@ pub fn find(cwd: &Path, id: Option<&str>) -> Result<PathBuf> {
 }
 
 use progress::fmt_secs;
-/// Look up a batch task's GPU queue entry by matching label prefix.
-/// Returns (position (1-based), since-unix-secs) if found.
+/// Returns the GPU queue entry (1-based position, since-unix-secs) for a batch task, or None.
 fn find_wait(queue: &[crate::gpu::Holder], bid: &str, tid: &str) -> Option<(usize, u64)> {
     let prefix = format!("batch {bid} {tid} ");
     for (i, h) in queue.iter().enumerate() {
@@ -602,7 +600,7 @@ fn gpu_wait_line(bid: &str, tid: &str) -> Option<String> {
 }
 
 /// Compact status; with `task`, that task's details.
-/// Block until the batch (default latest) is no longer running, then print its status. See handoff::wait.
+/// Block until the batch (default: latest) stops running, then print its status. See handoff::wait.
 pub fn wait(cwd: &Path, id: Option<&str>, max: std::time::Duration) -> Result<String> {
     let dir = find(cwd, id)?;
     let bid = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
