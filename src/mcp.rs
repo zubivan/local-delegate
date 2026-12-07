@@ -152,6 +152,24 @@ first conflict and says which task it was. Review the diffs first (git diff <bas
             }, "required": ["cwd"]}
         },
         {
+            "name": "batch_answer",
+            "description": "Answer the question of a batch task that stopped to ask (batch_status and batch wait show open questions). The task goes back to the front of the queue and a fresh worker continues on its own work with the answer. Unanswered questions go on with the worker's default after the answer timeout, or at once when nobody watches the batch.",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": {"type": "string"}, "batch": {"type": "string", "description": "Batch id (default: latest)."},
+                "task": {"type": "string", "description": "Task id (optional when only one question is open)."},
+                "answer": {"type": "string", "description": "The answer, in a sentence; \"default\" = go on with the worker's default."},
+                "add_to_context": {"type": "boolean", "description": "Also add the question and answer to the context of tasks that have not started yet."}
+            }, "required": ["cwd", "answer"]}
+        },
+        {
+            "name": "handoff_answer",
+            "description": "Answer the question a handoff run waits on (handoff_status and handoff wait show it). The task continues with the answer. Unanswered, it goes on with the worker's default after the answer timeout, or at once when nobody watches the run.",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": {"type": "string"}, "run": {"type": "string", "description": "Run id (default: latest)."},
+                "answer": {"type": "string", "description": "The answer; \"default\" = go on with the worker's default."}
+            }, "required": ["cwd", "answer"]}
+        },
+        {
             "name": "batch_stop",
             "description": "Stop a running batch; unfinished tasks are marked as errors. Finished tasks keep their branches.",
             "inputSchema": {"type": "object", "properties": {"cwd": {"type": "string"}, "batch": {"type": "string"}}, "required": ["cwd"]}
@@ -241,6 +259,9 @@ fn call_tool(cfg: &Config, name: &str, args: &Value, progress: delegate::Progres
         "batch_status" => cwd(args).and_then(|c| batch::status(&c, args["batch"].as_str(), args["task"].as_str())),
         "batch_merge" => cwd(args).and_then(|c| batch::merge(&c, args["batch"].as_str(),
             &args["tasks"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect::<Vec<_>>())),
+        "batch_answer" => cwd(args).and_then(|c| batch::answer(&c, args["batch"].as_str(), args["task"].as_str(),
+            args["answer"].as_str().unwrap_or(""), args["add_to_context"].as_bool().unwrap_or(false))),
+        "handoff_answer" => cwd(args).and_then(|c| handoff::answer(&c, args["run"].as_str(), args["answer"].as_str().unwrap_or(""))),
         "batch_stop" => cwd(args).and_then(|c| batch::stop(&c, args["batch"].as_str())),
         "batch_done" => cwd(args).and_then(|c| batch::done(&c, args["batch"].as_str(), args["delete_branches"].as_bool().unwrap_or(false))),
         "handoff_done" => cwd(args).and_then(|c| handoff::done(&c, args["run"].as_str(), args["delete_branch"].as_bool().unwrap_or(false))),
@@ -331,7 +352,7 @@ mod tests {
         let t = tools();
         // Count: local_ask, local_task, local_status, handoff_start, handoff_status,
         // batch_start, batch_status, batch_merge, batch_stop, batch_done, handoff_done
-        assert_eq!(t.as_array().unwrap().len(), 11);
+        assert_eq!(t.as_array().unwrap().len(), 13);
     }
 
     #[test]
@@ -801,7 +822,7 @@ mod tests {
         let tools_arr = &reply["result"]["tools"];
         assert!(tools_arr.is_array());
         let tools = tools_arr.as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 13);
     }
 
     #[test]

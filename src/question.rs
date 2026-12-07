@@ -164,6 +164,150 @@ pub fn repeated(history: &[Value], q: &Question) -> bool {
     history.iter().any(|h| !h["answer"].is_null() && h["question"].as_str().is_some_and(|x| norm(x) == n))
 }
 
+// ------------------------------------------------------------------ questions in batch and handoff runs
+//
+// A runner (batch or handoff) records a question as `<run dir>/questions/<task>-<n>.json`. The parent answers by
+// writing into that file (`answer`), `wait` returns as soon as a new question appears, and the runner picks the
+// answer up by polling. If nobody is watching the run (no `wait` or status call within LEASE_SECS), or nobody
+// answers within the run's answer timeout, the runner answers with the worker's default and says so.
+
+/// How long a `wait` or status call counts as someone watching the run.
+pub const LEASE_SECS: u64 = 600;
+/// Default time a watched run waits for an answer before going on with the worker's default.
+pub const ANSWER_TIMEOUT_S: u64 = 1800;
+
+fn qdir(run: &Path) -> PathBuf {
+    run.join("questions")
+}
+
+fn write_atomic(p: &Path, v: &Value) -> Result<()> {
+    let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(v)?)?;
+    std::fs::rename(&tmp, p)?;
+    Ok(())
+}
+
+/// All question files of a run, oldest first (by task, then number).
+pub fn all(run: &Path) -> Vec<(PathBuf, Value)> {
+    let mut v: Vec<(PathBuf, Value)> = std::fs::read_dir(qdir(run)).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| Some((p.clone(), serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?))).collect();
+    v.sort_by_key(|(_, q)| (q["asked_at"].as_u64().unwrap_or(0), q["task"].as_str().unwrap_or("").to_string(), q["n"].as_u64().unwrap_or(0)));
+    v
+}
+
+/// The task's questions so far as a history for resume_prompt (oldest first).
+pub fn history(run: &Path, task: &str) -> Vec<Value> {
+    let mut v: Vec<Value> = all(run).into_iter().map(|(_, q)| q).filter(|q| q["task"] == task).collect();
+    v.sort_by_key(|q| q["n"].as_u64().unwrap_or(0));
+    v
+}
+
+/// Record a worker's question (the task's question number `n`, from 1).
+pub fn post(run: &Path, task: &str, n: usize, q: &Question, report: &str, verify: &str) -> Result<()> {
+    std::fs::create_dir_all(qdir(run))?;
+    write_atomic(&qdir(run).join(format!("{task}-{n}.json")), &json!({
+        "task": task, "n": n, "question": q.question, "default": q.default, "report": report, "verify": verify,
+        "asked_at": crate::handoff::now(), "answer": null, "by": null, "announced": false}))
+}
+
+/// The answer to question `n` of `task`, once given: a string, or {"default": true}.
+pub fn answer_of(run: &Path, task: &str, n: usize) -> Option<Value> {
+    let q: Value = serde_json::from_str(&std::fs::read_to_string(qdir(run).join(format!("{task}-{n}.json"))).ok()?).ok()?;
+    (!q["answer"].is_null()).then(|| q["answer"].clone())
+}
+
+/// Answer the open question of `task` (or the only open question when `task` is None). `answer` "default" (or
+/// empty) means: go on with the worker's default. `add_to_context`: the runner also adds the question and answer
+/// to the shared context of tasks that have not started yet (batch only). Returns a confirmation line.
+pub fn give(run: &Path, task: Option<&str>, answer: &str, by: &str, add_to_context: bool) -> Result<String> {
+    let open: Vec<(PathBuf, Value)> = all(run).into_iter().filter(|(_, q)| q["answer"].is_null())
+        .filter(|(_, q)| task.is_none_or(|t| q["task"] == t)).collect();
+    let (p, mut q) = match (open.len(), task) {
+        (1, _) => open.into_iter().next().unwrap(),
+        (0, Some(t)) => bail!("task {t} has no open question"),
+        (0, None) => bail!("no open question in this run"),
+        (_, _) => bail!("several open questions: name the task ({})",
+                        open.iter().map(|(_, q)| q["task"].as_str().unwrap_or("?")).collect::<Vec<_>>().join(", ")),
+    };
+    let a = answer.trim();
+    q["answer"] = if a.is_empty() || a.eq_ignore_ascii_case("default") { json!({"default": true}) } else { json!(a) };
+    q["by"] = by.into();
+    q["answered_at"] = crate::handoff::now().into();
+    q["add_to_context"] = add_to_context.into();
+    write_atomic(&p, &q)?;
+    Ok(format!("answered {} question {}: {}", q["task"].as_str().unwrap_or("?"), q["n"],
+               if q["answer"].is_string() { a.to_string() } else { format!("go on with the default ({})", q["default"].as_str().unwrap_or("")) }))
+}
+
+/// Questions not yet shown to a waiting parent; marks them shown, so the next `wait` blocks again instead of
+/// returning at once for a question the parent chose to leave to the default.
+pub fn announce(run: &Path) -> Vec<Value> {
+    let mut out = vec![];
+    for (p, mut q) in all(run) {
+        if q["answer"].is_null() && q["announced"] != true {
+            q["announced"] = true.into();
+            let _ = write_atomic(&p, &q);
+            out.push(q);
+        }
+    }
+    out
+}
+
+/// Someone is watching the run: called by `wait` (each poll) and by status calls.
+pub fn touch_lease(run: &Path) {
+    let _ = std::fs::write(run.join("attended"), crate::handoff::now().to_string());
+}
+
+/// Whether someone watched the run within LEASE_SECS.
+pub fn attended(run: &Path) -> bool {
+    std::fs::read_to_string(run.join("attended")).ok().and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|t| crate::handoff::now().saturating_sub(t) < LEASE_SECS)
+}
+
+/// The runner's decision about an open question: Some(answer) to go on with, None to keep waiting. Answers with
+/// the default (and records that) when nobody watches the run or the timeout has passed.
+pub fn poll(run: &Path, task: &str, n: usize, timeout_s: u64) -> Option<Value> {
+    if let Some(a) = answer_of(run, task, n) {
+        return Some(a);
+    }
+    let asked = history(run, task).iter().find(|q| q["n"] == n).and_then(|q| q["asked_at"].as_u64()).unwrap_or(0);
+    if !attended(run) || crate::handoff::now().saturating_sub(asked) >= timeout_s {
+        let _ = give(run, Some(task), "default", "default", false);
+        return answer_of(run, task, n);
+    }
+    None
+}
+
+/// One line per question, for wait and status output.
+pub fn describe(q: &Value) -> String {
+    format!("{} asks: {} (default: {})", q["task"].as_str().unwrap_or("?"), q["question"].as_str().unwrap_or(""),
+            q["default"].as_str().filter(|d| !d.is_empty()).unwrap_or("none given"))
+}
+
+/// The status section on questions: open ones first, then those that went on with the default.
+pub fn status_section(run: &Path, answer_cmd: &str, timeout_s: u64) -> String {
+    let qs = all(run);
+    let mut o = String::new();
+    let open: Vec<&Value> = qs.iter().map(|(_, q)| q).filter(|q| q["answer"].is_null()).collect();
+    if !open.is_empty() {
+        o += "Questions waiting for an answer:\n";
+        for q in &open {
+            let left = (q["asked_at"].as_u64().unwrap_or(0) + timeout_s).saturating_sub(crate::handoff::now());
+            o += &format!("- {}; goes on with the default in {}\n", describe(q), crate::progress::fmt_secs(left));
+        }
+        o += &format!("Answer: {answer_cmd} (\"default\" = go on with the worker's default).\n");
+    }
+    let by_default: Vec<&Value> = qs.iter().map(|(_, q)| q).filter(|q| q["by"] == "default").collect();
+    if !by_default.is_empty() {
+        o += "Answered by default (nobody answered; check these first):\n";
+        for q in by_default {
+            o += &format!("- {}\n", describe(q));
+        }
+    }
+    o
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +424,44 @@ mod tests {
     fn task_id_is_the_log_stem() {
         assert_eq!(task_id("/h/.local/state/ldg/tasks/1796642372963-2767.log"), "1796642372963-2767");
         assert_eq!(task_id(""), "");
+    }
+
+    #[test]
+    fn run_questions_are_announced_once_answered_by_parent_or_default() {
+        let run = crate::test_dir("question-run");
+        let qq = Question { question: "port?".into(), default: "8080".into() };
+        post(&run, "T1", 1, &qq, "report", "").unwrap();
+        assert_eq!(history(&run, "T1").len(), 1);
+        // a new question is announced once
+        let a = announce(&run);
+        assert_eq!(a.len(), 1);
+        assert!(describe(&a[0]).contains("T1 asks: port? (default: 8080)"));
+        assert!(announce(&run).is_empty());
+        // watched: the runner keeps waiting until the parent answers
+        touch_lease(&run);
+        assert!(attended(&run));
+        assert_eq!(poll(&run, "T1", 1, 3600), None);
+        assert!(status_section(&run, "ANSWER-CMD", 3600).contains("Questions waiting for an answer:\n- T1 asks: port?"));
+        assert!(give(&run, Some("T2"), "x", "parent", false).is_err());
+        give(&run, None, "9443", "parent", true).unwrap();
+        assert_eq!(poll(&run, "T1", 1, 3600), Some(json!("9443")));
+        assert!(give(&run, None, "again", "parent", false).is_err()); // nothing open any more
+        // timeout passed: the default, recorded as such
+        post(&run, "T2", 1, &qq, "", "").unwrap();
+        assert_eq!(poll(&run, "T2", 1, 0), Some(json!({"default": true})));
+        assert!(status_section(&run, "", 3600).contains("Answered by default"));
+        // several open questions need the task named
+        post(&run, "T3", 1, &qq, "", "").unwrap();
+        post(&run, "T4", 1, &qq, "", "").unwrap();
+        assert!(give(&run, None, "x", "parent", false).unwrap_err().to_string().contains("T3, T4"));
+    }
+
+    #[test]
+    fn nobody_watching_means_the_default_at_once() {
+        let run = crate::test_dir("question-unattended");
+        assert!(!attended(&run));
+        post(&run, "T1", 1, &Question { question: "q?".into(), default: "d".into() }, "", "").unwrap();
+        assert_eq!(poll(&run, "T1", 1, 3600), Some(json!({"default": true})));
+        assert_eq!(history(&run, "T1")[0]["by"], "default");
     }
 }

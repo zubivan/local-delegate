@@ -559,7 +559,7 @@ pub fn run_plan(cfg: &Config, run: &Path) -> Result<()> {
         save_state(run, &st)?;
 
         let checks: Vec<String> = t.verify.iter().chain(plan.verify.iter()).cloned().collect();
-        let base_prompt = format!(
+        let mut base_prompt = format!(
             "OVERALL GOAL: {}\n\nPROJECT CONTEXT:\n{}\n\nPROGRESS SO FAR (earlier tasks, already committed):\n{}\n\
 YOUR TASK — {}: {}\n{}\n\nACCEPTANCE: {}\nDo only this task; later tasks will be handled separately.",
             plan.goal, plan.context, if progress.is_empty() { "(none yet)\n".into() } else { progress.clone() },
@@ -574,6 +574,8 @@ YOUR TASK — {}: {}\n{}\n\nACCEPTANCE: {}\nDo only this task; later tasks will 
         let (mut turns, mut secs) = (0u64, 0f64);
         let mut restored: Option<u64> = None;
         let mut ended: Vec<String> = vec![];
+        let task_prompt = base_prompt.clone();
+        let mut history = crate::question::history(run, &t.id);
         let baseline = if t.mode == "read" { None } else { crate::checkpoint::capture(&wt, Some(&artifact_excludes(run))) };
         // Retry only a worker that finished on its own and was wrong: then the quoted failure is new information.
         // After max_turns, timeout or stuck the same spec fails the same way (handoff 20261206-211837: 1 of 7 such
@@ -590,7 +592,8 @@ find the root cause and fix it.")
             let a = json!({"task": prompt, "cwd": wt, "mode": t.mode, "model": model,
                            "timeout_s": timeout_s, "max_turns": max_turns,
                            "gpu_wait_s": 86400, /* unattended: wait out other GPU work */ "_source": format!("handoff {} {} attempt {attempts}", st["id"].as_str().unwrap_or(""), t.id),
-                           "checkpoint": t.mode != "read", "checkpoint_excludes": artifact_excludes(run), "tools": tools_value});
+                           "checkpoint": t.mode != "read", "checkpoint_excludes": artifact_excludes(run), "tools": tools_value,
+                           "questions": history.len() < crate::question::MAX_QUESTIONS});
             let o = delegate::task_run(cfg, &a, None)?;
             turns += o.turns;
             secs += o.secs;
@@ -599,6 +602,40 @@ find the root cause and fix it.")
             let quoted: String = o.result.trim().lines().map(|l| format!("> {l}\n")).collect();
             journal(run, &format!("\n## {} {} — attempt {attempts} ({} turns, {:.0}s, {})\n\n{quoted}",
                                   t.id, t.title, o.turns, o.secs, o.status));
+            if let Some(q) = o.question.clone() {
+                if crate::question::repeated(&history, &q) {
+                    *ended.last_mut().unwrap() = "stuck".into();
+                    (ok, vout) = (false, format!("STOPPED: the worker asked again a question that was already answered: {}", q.question));
+                    break;
+                }
+                // Tasks build on each other, so the run waits here: for an answer if someone watches it, else (or
+                // after the timeout) it goes on with the worker's default. The worker's edits stay in place.
+                let n = history.len() + 1;
+                let state_so_far = if checks.is_empty() || t.mode == "read" { String::new() } else {
+                    let (ok, out) = verify(&wt, &checks, &tools);
+                    format!("{}\n{}", if ok { "passed" } else { "FAILED" }, out.trim())
+                };
+                crate::question::post(run, &t.id, n, &q, &o.result, &state_so_far)?;
+                st["tasks"][i]["status"] = "asked".into();
+                save_state(run, &st)?;
+                let answer = loop {
+                    if let Some(a) = crate::question::poll(run, &t.id, n, crate::question::ANSWER_TIMEOUT_S) {
+                        break a;
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                };
+                history = crate::question::history(run, &t.id);
+                let by = history.last().and_then(|h| h["by"].as_str()).unwrap_or("").to_string();
+                journal(run, &format!("\n**Question:** {}\n**Answer** ({by}): {}\n", q.question,
+                                      answer.as_str().map(String::from).unwrap_or_else(|| format!("go on with the default ({})", q.default))));
+                st["tasks"][i]["status"] = "running".into();
+                save_state(run, &st)?;
+                // continue with the answer: not a retry, so the attempt doesn't count
+                base_prompt = crate::question::resume_prompt(&task_prompt, &history, &o.result);
+                ended.pop();
+                attempts -= 1;
+                continue;
+            }
             (ok, vout) = if t.mode == "read" { (o.status == "success", String::new()) }
                 else if baseline.is_some() && crate::checkpoint::capture(&wt, Some(&artifact_excludes(run))) == baseline {
                     (false, NO_CHANGES.to_string())
@@ -752,6 +789,15 @@ pub fn wait(cwd: &Path, id: Option<&str>, max: Duration) -> Result<String> {
         if state != "running" && state != "starting" {
             return Ok(without_journal(&status(&repo, Some(&rid))?));
         }
+        crate::question::touch_lease(&run);
+        let new = crate::question::announce(&run);
+        if !new.is_empty() {
+            return Ok(format!("handoff {rid}: a worker stopped to ask; the run waits for the answer:\n{}\n\n\
+Answer with handoff_answer {{run: \"{rid}\", answer}} (CLI: ldg handoff answer --run {rid} <answer>), or \"default\" to \
+let it go on with its default; unanswered, it goes on with the default after {}. Then wait again.",
+                new.iter().map(|q| format!("- {}", crate::question::describe(q))).collect::<Vec<_>>().join("\n"),
+                crate::progress::fmt_secs(crate::question::ANSWER_TIMEOUT_S)));
+        }
         if t0.elapsed() > max {
             return Ok(format!("handoff {rid} is still running after {}; wait again or check `ldg handoff status {rid}`.",
                               crate::progress::fmt_secs(t0.elapsed().as_secs())));
@@ -761,6 +807,17 @@ pub fn wait(cwd: &Path, id: Option<&str>, max: Duration) -> Result<String> {
 }
 
 /// A status report cut before its journal (the waiting session reads that with `status` when it reviews).
+/// The parent answers the question the run waits on.
+pub fn answer(cwd: &Path, id: Option<&str>, text: &str) -> Result<String> {
+    let run = find_run(&repo_root(cwd)?, id)?;
+    let state = effective_state(&load_state(&run)?);
+    if state != "running" {
+        bail!("the run is {state}: nothing would pick the answer up");
+    }
+    crate::question::touch_lease(&run);
+    Ok(format!("{}. The task continues with it.", crate::question::give(&run, None, text, "parent", false)?))
+}
+
 pub(crate) fn without_journal(s: &str) -> String {
     match s.find("\n## Journal") {
         Some(i) => format!("{}\n\n(Full report with the workers' journal: `ldg handoff status`.)", s[..i].trim_end()),
@@ -785,6 +842,13 @@ pub fn status(cwd: &Path, id: Option<&str>) -> Result<String> {
         let _ = writeln!(o, "Note: the branch starts from a snapshot commit of your uncommitted changes at handoff time.");
     }
     if let Some(e) = st["error"].as_str() { let _ = writeln!(o, "Stopped because: {e}"); }
+    if state == "running" {
+        crate::question::touch_lease(&run); // someone is looking: a question will wait for an answer
+    }
+    let rid = st["id"].as_str().unwrap_or("");
+    let qs = crate::question::status_section(&run, &format!("handoff_answer {{run: \"{rid}\", answer}} or \
+`ldg handoff answer --run {rid} <answer>`"), crate::question::ANSWER_TIMEOUT_S);
+    if !qs.is_empty() { let _ = write!(o, "\n{qs}"); }
     if state == "crashed" { let _ = writeln!(o, "The runner died unexpectedly: see {}", run.join("run.log").display()); }
     let _ = writeln!(o, "\n| task | status | attempts | turns | secs | ended | commit |\n|---|---|---|---|---|---|---|");
     let mut warn_limit = false;
@@ -877,6 +941,7 @@ pub fn done(cwd: &Path, id: Option<&str>, delete_branch: bool) -> Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir;
 
     #[test]
     fn parses_template_and_updates_status() {
@@ -940,5 +1005,377 @@ mod tests {
         assert!(parse_plan("no title").is_err());
         assert!(parse_plan("# Handoff: x\n## Tasks\n### T1 missing box\n").is_err());
         assert!(parse_plan("# Handoff: x\n## Tasks\n### [ ] T1: empty\n").is_err());
+    }
+
+    // ---- strip_cmd / inline_cmd / section_cmd ----
+
+    #[test]
+    fn strip_cmd_works() {
+        assert_eq!(strip_cmd("cargo test"), Some("cargo test".into()));
+        assert_eq!(strip_cmd("  cargo test  "), Some("cargo test".into()));
+        assert_eq!(strip_cmd("`cargo test`").map(|s| s.trim().to_string()), Some("cargo test".into()));
+        assert_eq!(strip_cmd("cargo test  <- do this"), Some("cargo test".into()));
+        assert_eq!(strip_cmd("# comment"), None);
+        assert_eq!(strip_cmd(""), None);
+        assert_eq!(strip_cmd("   "), None);
+        assert_eq!(strip_cmd("  <- annotation only"), None);
+    }
+
+    #[test]
+    fn inline_cmd_works() {
+        // backticked span is extracted
+        assert_eq!(inline_cmd("run `cargo test` now"), Some("cargo test".into()));
+        // no backticks: whole line
+        assert_eq!(inline_cmd("cargo test"), Some("cargo test".into()));
+        // annotation after backtick block
+        assert_eq!(inline_cmd("`cargo test`  <- do it"), Some("cargo test".into()));
+    }
+
+    #[test]
+    fn section_cmd_works() {
+        // fenced: strip_cmd on the line
+        assert_eq!(section_cmd("cargo test", true), Some("cargo test".into()));
+        // fenced: comment lines excluded
+        assert_eq!(section_cmd("# comment", true), None);
+        // unfenced: only backticked lines are commands
+        assert_eq!(section_cmd("cargo test", false), None);
+        assert_eq!(section_cmd("`cargo test`", false), Some("cargo test".into()));
+        assert_eq!(section_cmd("No prep needed", false), None);
+    }
+
+    // ---- parse_plan edge cases ----
+
+    #[test]
+    fn parse_plan_crlf_line_endings() {
+        // CRLF should be handled the same as LF
+        let text = "# Handoff: do it\r\n\r\n## Tasks\r\n### [ ] T1: a\r\ndo it\r\n";
+        let p = parse_plan(text).unwrap();
+        assert_eq!(p.goal, "do it");
+        assert_eq!(p.tasks.len(), 1);
+        assert_eq!(p.tasks[0].body.trim(), "do it");
+    }
+
+    #[test]
+    fn parse_plan_code_fence_in_tools() {
+        // A code fence in the tools section should be ignored (tools is not fenced)
+        let text = "# Handoff: x\n\n## Tools\n```\nnot a real tool\n```\npath: scripts\n\n## Tasks\n### [ ] T1: a\ndo it\n";
+        let p = parse_plan(text).unwrap();
+        assert_eq!(p.tools["path"], json!(["scripts"]));
+    }
+
+    #[test]
+    fn parse_plan_missing_goal() {
+        assert!(parse_plan("## Tasks\n### [ ] T1: a\ndo it\n").is_err());
+    }
+
+    #[test]
+    fn parse_plan_empty_task_list() {
+        assert!(parse_plan("# Handoff: x\n\n## Tasks\n").is_err());
+    }
+
+    #[test]
+    fn parse_plan_duplicate_task_ids() {
+        // Duplicate IDs are not explicitly rejected by the parser
+        let text = "# Handoff: x\n\n## Tasks\n### [ ] T1: a\ndo it\n### [ ] T1: b\ndo it too\n";
+        let p = parse_plan(text).unwrap();
+        assert_eq!(p.tasks.len(), 2);
+        assert_eq!(p.tasks[0].id, "T1");
+        assert_eq!(p.tasks[1].id, "T1");
+    }
+
+    // ---- set_statuses ----
+
+    #[test]
+    fn set_statuses_idempotent() {
+        let text = PLAN_FORMAT.replace("<one-line goal>", "Do it");
+        let statuses = vec!['x', '!'];
+        let first = set_statuses(&text, &statuses);
+        let second = set_statuses(&first, &statuses);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn set_statuses_only_touches_named_tasks() {
+        let text = PLAN_FORMAT.replace("<one-line goal>", "Do it");
+        let statuses = vec!['x']; // only one status for one task
+        let result = set_statuses(&text, &statuses);
+        // First task is x, second task should remain unchanged
+        assert!(result.contains("### [x] T1:"));
+        assert!(result.contains("### [ ] T2:"));
+    }
+
+    // ---- effective_state ----
+
+    #[test]
+    fn effective_state_dead_pid_counts_as_crashed() {
+        // pid 0 is always dead
+        let st = json!({"state": "running", "pid": 0});
+        assert_eq!(effective_state(&st), "crashed");
+        // a huge pid that certainly doesn't exist
+        let st = json!({"state": "running", "pid": 999999999});
+        assert_eq!(effective_state(&st), "crashed");
+    }
+
+    #[test]
+    fn effective_state_running_with_live_pid() {
+        // our own pid should be alive
+        let my_pid = std::process::id() as u64;
+        let st = json!({"state": "running", "pid": my_pid});
+        assert_eq!(effective_state(&st), "running");
+    }
+
+    #[test]
+    fn effective_state_simple() {
+        let st = json!({"state": "done", "pid": 0});
+        assert_eq!(effective_state(&st), "done");
+        // "starting" with dead pid counts as crashed too
+        let st = json!({"state": "starting", "pid": 0});
+        assert_eq!(effective_state(&st), "crashed");
+    }
+
+    // ---- without_journal ----
+
+    #[test]
+    fn without_journal_strips_journal_section() {
+        let s = "# Report\nSome report text\n## Journal\nJournal content\nMore stuff";
+        let r = without_journal(s);
+        assert!(r.contains("# Report"));
+        assert!(r.contains("Some report text"));
+        assert!(!r.contains("## Journal"));
+        assert!(r.contains("(Full report with the workers' journal"));
+    }
+
+    #[test]
+    fn without_journal_no_journal_returns_same() {
+        let s = "# Report\nNo journal here";
+        assert_eq!(without_journal(s), s.to_string());
+    }
+
+    // ---- ago ----
+
+    #[test]
+    fn ago_formats_seconds() {
+        let now = crate::handoff::now();
+        let s = ago(now - 30);
+        assert!(s.contains("30s ago"));
+    }
+
+    #[test]
+    fn ago_formats_minutes() {
+        let now = crate::handoff::now();
+        let s = ago(now - 3600); // 1 hour ago
+        assert!(s.contains("60m ago"));
+    }
+
+    #[test]
+    fn ago_formats_hours() {
+        let now = crate::handoff::now();
+        let s = ago(now - 7200 - 3600); // 3 hours ago
+        assert!(s.contains("3.0h ago"));
+    }
+
+    // ---- skipped_note / missing_note / check_tools ----
+
+    #[test]
+    fn skipped_note_empty() {
+        assert!(skipped_note(&[]).is_empty());
+    }
+
+    #[test]
+    fn skipped_note_contains_info() {
+        let skipped = vec!["photo.jpg (980 KB)".to_string()];
+        let note = skipped_note(&skipped);
+        assert!(note.contains("photo.jpg"));
+        assert!(note.contains("980 KB"));
+    }
+
+    #[test]
+    fn missing_note_empty_when_all_present() {
+        let d = test_dir("missing_note");
+        let note = missing_note(&d, &vec!["sh".to_string()], &Value::Null);
+        assert!(note.is_empty());
+    }
+
+    // ---- run_cmd ----
+
+    #[test]
+    fn run_cmd_success_capture() {
+        let d = test_dir("run_cmd_success");
+        let (ok, out) = run_cmd(&d, "echo hello", Duration::from_secs(5), &crate::tools::Tools::default());
+        assert!(ok);
+        assert!(out.contains("hello"));
+    }
+
+    #[test]
+    fn run_cmd_failure_capture() {
+        let d = test_dir("run_cmd_failure");
+        let (ok, _out) = run_cmd(&d, "false", Duration::from_secs(5), &crate::tools::Tools::default());
+        assert!(!ok);
+    }
+
+    #[test]
+    fn run_cmd_stderr_capture() {
+        let d = test_dir("run_cmd_stderr");
+        let (ok, out) = run_cmd(&d, "echo err >&2", Duration::from_secs(5), &crate::tools::Tools::default());
+        assert!(ok);
+        assert!(out.contains("err"));
+    }
+
+    // ---- verify ----
+
+    #[test]
+    fn verify_all_passing() {
+        let d = test_dir("verify_passing");
+        let cmds = vec!["true".to_string(), "echo ok".to_string()];
+        let (ok, out) = verify(&d, &cmds, &crate::tools::Tools::default());
+        assert!(ok);
+        assert!(out.contains("ok"));
+    }
+
+    #[test]
+    fn verify_stops_at_first_failure() {
+        let d = test_dir("verify_failing");
+        let cmds = vec!["false".to_string(), "true".to_string()];
+        let (ok, out) = verify(&d, &cmds, &crate::tools::Tools::default());
+        assert!(!ok);
+        // Should contain FAILED marker
+        assert!(out.contains("FAILED"));
+    }
+
+    // ---- artifact_excludes ----
+
+    #[test]
+    fn artifact_excludes_creates_file() {
+        let d = test_dir("artifact_excludes");
+        let p = artifact_excludes(&d);
+        assert!(p.exists());
+        let content = std::fs::read_to_string(&p).unwrap();
+        assert!(content.contains("__pycache__"));
+        assert!(content.contains("target/"));
+        assert!(content.contains(".ldg/"));
+    }
+
+    #[test]
+    fn artifact_excludes_idempotent() {
+        let d = test_dir("artifact_excludes_idem");
+        let p1 = artifact_excludes(&d);
+        let p2 = artifact_excludes(&d);
+        assert_eq!(p1, p2);
+    }
+
+    // ---- exclude_ldg ----
+
+    #[test]
+    fn exclude_ldg_on_temp_repo() {
+        let d = test_dir("exclude_ldg");
+        git(&d, &["init", "-q"]).unwrap();
+        exclude_ldg(&d);
+        let ex = d.join(".git").join("info").join("exclude");
+        let content = std::fs::read_to_string(&ex).unwrap();
+        assert!(content.contains(".ldg/"));
+    }
+
+    // ---- sh_out / git error ----
+
+    #[test]
+    fn sh_out_error_on_failing_command() {
+        let d = test_dir("sh_out_error");
+        let r = sh_out(&d, "false", &[]);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn git_error_on_non_repo() {
+        let d = test_dir("git_error_non_repo");
+        let r = git(&d, &["rev-parse", "--show-toplevel"]);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn parse_plan_tools_section() {
+        let text = "# Handoff: x\n\n## Tools\npath: scripts\nenv: KEY=value\nwritable: .cache/x\n\n## Tasks\n### [ ] T1: a\ndo it\n";
+        let p = parse_plan(text).unwrap();
+        assert_eq!(p.tools["path"], json!(["scripts"]));
+        assert_eq!(p.tools["env"]["KEY"], "value");
+        assert_eq!(p.tools["writable"], json!([".cache/x"]));
+    }
+
+    #[test]
+    fn parse_plan_verify_section() {
+        let text = "# Handoff: x\n\n## Verify\n```sh\ncargo test -q\n```\n\n## Tasks\n### [ ] T1: a\ndo it\n";
+        let p = parse_plan(text).unwrap();
+        assert_eq!(p.verify, vec!["cargo test -q"]);
+    }
+
+    #[test]
+    fn parse_plan_prepare_section() {
+        let text = "# Handoff: x\n\n## Prepare\n```sh\ncargo fetch\n```\n\n## Tasks\n### [ ] T1: a\ndo it\n";
+        let p = parse_plan(text).unwrap();
+        assert_eq!(p.prepare, vec!["cargo fetch"]);
+    }
+
+    #[test]
+    fn parse_plan_task_headings() {
+        let text = "# Handoff: x\n\n## Tasks\n### [ ] T1: First\nbody1\n### [x] T2: Done\nbody2\n### [!] T3: Failed\nbody3\n";
+        let p = parse_plan(text).unwrap();
+        assert_eq!(p.tasks.len(), 3);
+        assert_eq!(p.tasks[0].status, ' ');
+        assert_eq!(p.tasks[1].status, 'x');
+        assert_eq!(p.tasks[2].status, '!');
+    }
+
+    // ------------------------------------------------------------------ answer / status question section
+
+    /// A minimal handoff run inside a throwaway git repo: the repo dir, and the run dir under it.
+    /// `state` is the run's `state.json` contents. base == branch so the status diff stays empty.
+    fn run_dir(id: &str, state: &Value) -> (PathBuf, PathBuf) {
+        let repo = crate::test_dir(&format!("handoff-answer-{id}"));
+        let g = |args: &[&str]| git(&repo, args).unwrap();
+        g(&["init", "-q"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
+        let head = g(&["rev-parse", "HEAD"]);
+        let st = json!({
+            "id": id, "goal": "do it", "repo": repo, "worktree": repo, "branch": "ldg/x",
+            "base": &head, "snapshot": &head, "model": "test", "state": state["state"],
+            "started": now(), "pid": state["pid"].as_u64().unwrap_or(0), "tasks": []});
+        let run = runs_dir(&repo).join(id);
+        std::fs::create_dir_all(&run).unwrap();
+        let _ = save_state(&run, &st);
+        (repo, run)
+    }
+
+    #[test]
+    fn answer_fails_when_run_not_running() {
+        // A finished run: the effective state is not running, so no answer is picked up.
+        let (repo, _run) = run_dir("answer-stopped", &json!({"state": "finished", "pid": 0}));
+        // A question is open, but nobody is running to read it.
+        crate::question::post(&_run, "T1", 1,
+            &crate::question::Question { question: "port?".into(), default: "8080".into() }, "report", "").unwrap();
+        let err = answer(&repo, Some("answer-stopped"), "9443").unwrap_err().to_string();
+        assert!(err.contains("nothing would pick the answer up"), "unexpected error: {err}");
+        // The answer was refused: the question is still open, untouched.
+        assert_eq!(crate::question::answer_of(&_run, "T1", 1), None);
+    }
+
+    #[test]
+    fn status_shows_open_question_section() {
+        let (repo, run) = run_dir("status-open", &json!({"state": "running", "pid": std::process::id()}));
+        crate::question::post(&run, "T1", 1,
+            &crate::question::Question { question: "port?".into(), default: "8080".into() }, "report", "").unwrap();
+        let out = status(&repo, Some("status-open")).unwrap();
+        assert!(out.contains("Questions waiting for an answer"), "open question not shown:\n{out}");
+        assert!(out.contains("T1 asks: port?"), "question text not shown:\n{out}");
+    }
+
+    #[test]
+    fn status_shows_answered_by_default_section() {
+        let (repo, run) = run_dir("status-default", &json!({"state": "running", "pid": std::process::id()}));
+        // No lease: nobody is watching, so the answer goes on with the default, recorded as "by default".
+        crate::question::post(&run, "T1", 1,
+            &crate::question::Question { question: "port?".into(), default: "8080".into() }, "report", "").unwrap();
+        let _ = crate::question::give(&run, Some("T1"), "default", "default", false).unwrap();
+        let out = status(&repo, Some("status-default")).unwrap();
+        assert!(out.contains("Answered by default"), "default answer not shown:\n{out}");
+        assert!(!out.contains("Questions waiting for an answer"), "a defaulted question is not open:\n{out}");
     }
 }

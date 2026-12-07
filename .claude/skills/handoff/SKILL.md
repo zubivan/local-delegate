@@ -61,7 +61,9 @@ it gets. Include:
 3. If this session stays open (the user stepped away rather than running out of budget), start
    `ldg handoff wait <id>` as a **background** shell command (Bash with `run_in_background`, `cwd` the repo). It
    exits when the run ends, and that wakes this session with the result: then review it (skill
-   `resume-handoff`). Nothing else wakes an idle session: don't poll in a loop.
+   `resume-handoff`). It also returns when a worker stops to ask a question: answer it with `handoff_answer`
+   (a sentence, or "default") and start the wait again. Nothing else wakes an idle session: don't poll in a loop.
+   Answer the questions a worker is likely to ask in the plan itself: unanswered, it goes on with its default.
 4. Tell the user the run id, the branch `ldg/<id>`, and that this session will be woken when it ends (step 3) or
    the next session will pick it up (a SessionStart hook surfaces unreviewed runs); `ldg handoff status` shows it.
 5. Stop working on the handed-off tasks in this session. Editing the same files would conflict.

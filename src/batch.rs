@@ -91,6 +91,8 @@ pub fn start(cfg: &Config, spec: &Value) -> Result<String> {
         "harness": spec["harness"], "tools": spec["tools"], "concurrency": concurrency, "context": spec["context"].as_str().unwrap_or(""),
         "prepare": strs(&spec["prepare"]), "verify": strs(&spec["verify"]), "protect": strs(&spec["protect"]),
         "timeout_s": spec["timeout_s"].as_u64().unwrap_or(900), "max_turns": spec["max_turns"].as_u64().unwrap_or(40),
+        "max_questions": spec["max_questions"].as_u64().unwrap_or(crate::question::MAX_QUESTIONS as u64),
+        "answer_timeout_s": spec["answer_timeout_s"].as_u64().unwrap_or(crate::question::ANSWER_TIMEOUT_S),
         "state": "starting", "started": now(), "pid": 0, "tasks": norm,
     });
     save_state(&dir, &st)?;
@@ -177,7 +179,15 @@ pub fn run(cfg: &Config, dir: &Path) -> Result<()> {
                     }
                 };
                 loop {
-                    let Some(i) = queue.lock().unwrap().pop_front() else { break };
+                    let asked_left = requeue_answered(shared, queue);
+                    let next = queue.lock().unwrap().pop_front();
+                    let Some(i) = next else {
+                        if asked_left {
+                            std::thread::sleep(std::time::Duration::from_secs(5)); // a task waits for an answer
+                            continue;
+                        }
+                        break;
+                    };
                     if let Err(e) = run_task(cfg, shared, &wt, slot, i) {
                         shared.update(|st| {
                             st["tasks"][i]["status"] = "error".into();
@@ -200,6 +210,38 @@ pub fn run(cfg: &Config, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Tasks parked with a question (status `asked`) whose question is answered, or decided by default because nobody
+/// watches the batch or the answer timeout passed: back to the front of the queue. Returns whether any task still
+/// waits for an answer.
+fn requeue_answered(sh: &Shared, queue: &Mutex<VecDeque<usize>>) -> bool {
+    let mut q = queue.lock().unwrap(); // held throughout: two slots must not requeue the same task
+    let st = sh.st.lock().unwrap().clone();
+    let timeout = st["answer_timeout_s"].as_u64().unwrap_or(crate::question::ANSWER_TIMEOUT_S);
+    let mut waiting = false;
+    for (i, t) in st["tasks"].as_array().into_iter().flatten().enumerate() {
+        if t["status"] != "asked" {
+            continue;
+        }
+        let tid = t["id"].as_str().unwrap_or("");
+        let n = t["questions_asked"].as_u64().unwrap_or(1) as usize;
+        let Some(answer) = crate::question::poll(&sh.dir, tid, n, timeout) else {
+            waiting = true;
+            continue;
+        };
+        let rec = crate::question::history(&sh.dir, tid).into_iter().find(|x| x["n"] == n).unwrap_or_default();
+        sh.update(|s| {
+            s["tasks"][i]["status"] = "queued".into();
+            if rec["add_to_context"] == true && answer.is_string() {
+                let c = s["context"].as_str().unwrap_or("").trim().to_string();
+                s["context"] = format!("{c}\n\nA question another task asked, with its answer (it applies to you too):\n\
+QUESTION: {}\nANSWER: {}", rec["question"].as_str().unwrap_or(""), answer.as_str().unwrap_or("")).trim().into();
+            }
+        });
+        q.push_front(i);
+    }
+    waiting
+}
+
 fn make_slot(repo: &Path, id: &str, slot: usize, snap: &str) -> Result<PathBuf> {
     let name = format!("{}-b{id}-{slot}", repo.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or("repo".into()));
     let wt = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/ldg/worktrees").join(name);
@@ -214,10 +256,21 @@ fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Resu
     let (bid, tid) = (st["id"].as_str().unwrap_or(""), t["id"].as_str().unwrap_or(""));
     let branch = format!("ldg/b{bid}/{tid}");
     let snap = st["snapshot"].as_str().unwrap_or("");
-    // fresh start from the snapshot; ignored build caches stay
-    git(wt, &["checkout", "-q", "-f", "-B", &branch, snap])?;
+    // A task that asked and got its answer goes on from its own work in progress (committed on its branch when it
+    // was parked, since this slot's worktree is reused): check that out and unstage it, so the worker sees its
+    // edits as changes. Otherwise a fresh start from the snapshot; ignored build caches stay.
+    let history = crate::question::history(&sh.dir, tid);
+    let resumed = !history.is_empty();
+    if resumed {
+        git(wt, &["checkout", "-q", "-f", &branch])?;
+        git(wt, &["reset", "-q", snap])?;
+    } else {
+        git(wt, &["checkout", "-q", "-f", "-B", &branch, snap])?;
+    }
     let tools = crate::tools::Tools::for_run(&st["tools"], wt, st["repo"].as_str().map(Path::new))?;
-    git(wt, &["clean", "-fdq"])?;
+    if !resumed {
+        git(wt, &["clean", "-fdq"])?;
+    }
     sh.update(|s| {
         s["tasks"][i]["status"] = "running".into();
         s["tasks"][i]["started"] = now().into();
@@ -237,10 +290,17 @@ fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Resu
     let checks: Vec<String> = strs(&t["verify"]).into_iter().chain(strs(&st["verify"])).collect();
     let mode = t["mode"].as_str().unwrap_or("edit");
     let protect: Vec<String> = strs(&t["protect"]).into_iter().chain(strs(&st["protect"])).collect();
+    let task_text = if resumed {
+        crate::question::resume_prompt(t["task"].as_str().unwrap_or(""), &history,
+                                       history.last().and_then(|h| h["report"].as_str()).unwrap_or(""))
+    } else {
+        t["task"].as_str().unwrap_or("").trim().to_string()
+    };
+    let may_ask = history.len() < st["max_questions"].as_u64().unwrap_or(crate::question::MAX_QUESTIONS as u64) as usize;
     let base = format!(
         "{}YOUR TASK ({tid}):\n{}\n\n{}This task is one of several independent tasks handled separately: change only what it needs.",
         match st["context"].as_str().unwrap_or("").trim() { "" => String::new(), c => format!("PROJECT CONTEXT:\n{c}\n\n") },
-        t["task"].as_str().unwrap_or("").trim(),
+        task_text,
         if checks.is_empty() { String::new() } else {
             format!("ACCEPTANCE: these commands must pass when you are done (run them):\n{}\n\n",
                     checks.iter().map(|c| format!("  {c}")).collect::<Vec<_>>().join("\n"))
@@ -252,7 +312,9 @@ fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Resu
     let mut transcripts = vec![];
     let mut last_status = String::new();
     let mut restored: Option<u64> = None;
-    let baseline = if mode == "edit" { crate::checkpoint::capture(wt, Some(&artifact_excludes(&sh.dir))) } else { None };
+    let baseline = if mode != "edit" { None }
+        else if resumed { git(wt, &["rev-parse", &format!("{snap}^{{tree}}")]).ok() } // its earlier edits count
+        else { crate::checkpoint::capture(wt, Some(&artifact_excludes(&sh.dir))) };
     // retry only a worker that finished on its own: after max_turns, timeout or stuck the same task fails the same
     // way (handoff 20261206-211837: 1 of 7 such retries passed)
     while attempts < 2 && !ok && (attempts == 0 || delegate::retryable(&last_status)) {
@@ -265,6 +327,7 @@ Its edits are still in place: inspect the files, find the root cause and fix it.
                            "timeout_s": st["timeout_s"].as_u64().unwrap_or(900) / attempts,
                            "max_turns": st["max_turns"].as_u64().unwrap_or(40).div_ceil(attempts),
                            "gpu_wait_s": 86400, /* unattended: wait out other GPU work */ "_source": format!("batch {bid} {tid} attempt {attempts}"),
+                           "questions": may_ask,
                            "checkpoint": mode == "edit" && !checks.is_empty(), "checkpoint_excludes": artifact_excludes(&sh.dir)});
         if let Some(h) = st["harness"].as_str() {
             a["harness"] = h.into();
@@ -275,6 +338,15 @@ Its edits are still in place: inspect the files, find the root cause and fix it.
         report = o.result.clone();
         last_status = o.status.clone();
         transcripts.push(o.transcript.clone());
+        if let Some(q) = o.question.clone() {
+            if crate::question::repeated(&history, &q) {
+                last_status = "stuck".into();
+                vout = format!("STOPPED: the worker asked again a question that was already answered: {}", q.question);
+                ok = false;
+                break;
+            }
+            return park(sh, wt, i, &q, &o, &checks, &tools, history.len() + 1, (turns, secs, attempts, transcripts));
+        }
         let touched = protected_changes(wt, &protect);
         (ok, vout) = if !touched.is_empty() {
             (false, format!("REJECTED: you changed protected files, which must stay exactly as given: {}\n\
@@ -326,8 +398,8 @@ Restore them and make the change in the code instead.", touched.join(", ")))
         x["worker_status"] = last_status.into();
         x["restored_turn"] = restored.into();
         x["attempts"] = attempts.into();
-        x["turns"] = turns.into();
-        x["secs"] = secs.round().into();
+        x["turns"] = (turns + t["turns"].as_u64().unwrap_or(0)).into(); // earlier runs, before a question
+        x["secs"] = (secs + t["secs"].as_f64().unwrap_or(0.0)).round().into();
         x["finished"] = now().into();
         x["commit"] = commit.into();
         x["diffstat"] = diffstat.trim().into();
@@ -335,6 +407,38 @@ Restore them and make the change in the code instead.", touched.join(", ")))
         x["report"] = report.trim().chars().take(4000).collect::<String>().into();
         x["verify_output"] = vout.chars().take(4000).collect::<String>().into();
         x["transcripts"] = json!(transcripts);
+    });
+    Ok(())
+}
+
+/// A worker stopped to ask: record the question, keep its edits as a commit on the task branch (the slot's worktree
+/// goes to the next task), and set the task aside as `asked` until requeue_answered puts it back.
+#[allow(clippy::too_many_arguments)]
+fn park(sh: &Shared, wt: &Path, i: usize, q: &crate::question::Question, o: &delegate::TaskOutcome, checks: &[String],
+        tools: &crate::tools::Tools, n: usize, (turns, secs, attempts, transcripts): (u64, f64, u64, Vec<String>)) -> Result<()> {
+    let tid = sh.get(&format!("/tasks/{i}/id")).as_str().unwrap_or("").to_string();
+    // how far the work got, for the parent deciding on an answer
+    let vout = if checks.is_empty() { String::new() } else {
+        let (ok, out) = verify(wt, checks, tools);
+        format!("{}\n{}", if ok { "passed" } else { "FAILED" }, out.trim())
+    };
+    crate::question::post(&sh.dir, &tid, n, q, &o.result, &vout)?;
+    let ex = artifact_excludes(&sh.dir);
+    let _ = git(wt, &["-c", &format!("core.excludesFile={}", ex.display()), "add", "-A"]);
+    git(wt, &["-c", "user.name=ldg (local model)", "-c", "user.email=ldg@localhost", "commit", "-q", "--no-verify",
+              "--allow-empty", "-m", &format!("ldg {tid}: work in progress, waiting for an answer")])?;
+    sh.update(|s| {
+        let x = &mut s["tasks"][i];
+        x["status"] = "asked".into();
+        x["questions_asked"] = n.into();
+        x["worker_status"] = "question".into();
+        x["turns"] = (turns + x["turns"].as_u64().unwrap_or(0)).into();
+        x["secs"] = (secs + x["secs"].as_f64().unwrap_or(0.0)).round().into();
+        x["attempts"] = attempts.into();
+        x["report"] = o.result.trim().chars().take(4000).collect::<String>().into();
+        let mut tr = x["transcripts"].as_array().cloned().unwrap_or_default();
+        tr.extend(transcripts.into_iter().map(Value::from));
+        x["transcripts"] = tr.into();
     });
     Ok(())
 }
@@ -363,6 +467,7 @@ struct Counts {
     error: usize,
     running: usize,
     queued: usize,
+    asked: usize,
 }
 
 fn counts(st: &Value) -> Counts {
@@ -374,6 +479,7 @@ fn counts(st: &Value) -> Counts {
             "failed" => c.failed += 1,
             "error" => c.error += 1,
             "running" => c.running += 1,
+            "asked" => c.asked += 1,
             _ => c.queued += 1,
         }
     }
@@ -432,6 +538,15 @@ pub fn wait(cwd: &Path, id: Option<&str>, max: std::time::Duration) -> Result<St
         if state != "running" && state != "starting" {
             return status(cwd, Some(&bid), None);
         }
+        crate::question::touch_lease(&dir);
+        let new = crate::question::announce(&dir);
+        if !new.is_empty() {
+            return Ok(format!("batch {bid}: a worker stopped to ask (its task is parked; the others go on):\n{}\n\n\
+Answer with batch_answer {{batch: \"{bid}\", task, answer}} (CLI: ldg batch answer --id {bid} <task> <answer>), or \
+\"default\" to let it go on with its default; add_to_context=true also tells the tasks not started yet. Unanswered, it \
+goes on with the default after the answer timeout. Then wait again.",
+                new.iter().map(|q| format!("- {}", crate::question::describe(q))).collect::<Vec<_>>().join("\n")));
+        }
         if t0.elapsed() > max {
             return Ok(format!("batch {bid} is still running after {}; wait again or check `ldg batch status {bid}`.",
                               progress::fmt_secs(t0.elapsed().as_secs())));
@@ -444,6 +559,9 @@ pub fn status(cwd: &Path, id: Option<&str>, task: Option<&str>) -> Result<String
     let dir = find(cwd, id)?;
     let st = handoff::load_state(&dir)?;
     let state = handoff::effective_state(&st);
+    if state == "running" {
+        crate::question::touch_lease(&dir); // someone is looking: a question will wait for an answer
+    }
     let tasks: Vec<&Value> = st["tasks"].as_array().into_iter().flatten().collect();
     if let Some(tid) = task.filter(|t| !t.is_empty()) {
         let t = tasks.iter().find(|t| t["id"] == tid).with_context(|| format!("no task {tid}"))?;
@@ -454,6 +572,12 @@ pub fn status(cwd: &Path, id: Option<&str>, task: Option<&str>) -> Result<String
             }
         }
         let _ = writeln!(o, "\ntask:\n{}", t["task"].as_str().unwrap_or("").trim());
+        for q in crate::question::history(&dir, tid) {
+            let a = match &q["answer"] { Value::String(a) => a.clone(), Value::Null => "(not answered yet)".into(),
+                                         _ => format!("(went on with the default, {})", q["by"].as_str().unwrap_or("")) };
+            let _ = writeln!(o, "\nquestion {}: {}\ndefault: {}\nanswer: {a}", q["n"], q["question"].as_str().unwrap_or(""),
+                             q["default"].as_str().unwrap_or(""));
+        }
         let assumed: Vec<&str> = t["assumed"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
         if !assumed.is_empty() {
             let _ = writeln!(o, "\ndecided by the worker (ASSUMED; check these):\n{}",
@@ -480,12 +604,16 @@ pub fn status(cwd: &Path, id: Option<&str>, task: Option<&str>) -> Result<String
         let avg = finished_secs.iter().sum::<u64>() / finished_secs.len() as u64;
         let n = st["concurrency"].as_u64().unwrap_or(1).max(1);
         let slots = crate::gpu::Gate::machine().map(|g| g.slots as u64).unwrap_or(1).max(1);
-        format!(" · about {} left", fmt_secs(avg * (c.queued + c.running) as u64 / n.min(slots)))
+        format!(" · about {} left", fmt_secs(avg * (c.queued + c.running + c.asked) as u64 / n.min(slots)))
     } else { String::new() };
-    let mut o = format!("batch {} · {state} · {done}/{} done: {} passed, {} failed{} · {} running, {} queued · {}{eta}\n",
+    let mut o = format!("batch {} · {state} · {done}/{} done: {} passed, {} failed{} · {} running, {} queued{} · {}{eta}\n",
         st["id"].as_str().unwrap_or(""), c.total, c.passed, c.failed,
         if c.error > 0 { format!(", {} errors", c.error) } else { String::new() },
-        c.running, c.queued, fmt_secs(el));
+        c.running, c.queued, if c.asked > 0 { format!(", {} waiting for an answer", c.asked) } else { String::new() },
+        fmt_secs(el));
+    let bid = st["id"].as_str().unwrap_or("");
+    o += &crate::question::status_section(&dir, &format!("batch_answer {{batch: \"{bid}\", task, answer}} or \
+`ldg batch answer --id {bid} <task> <answer>`"), st["answer_timeout_s"].as_u64().unwrap_or(crate::question::ANSWER_TIMEOUT_S));
     if let Some(e) = st["error"].as_str() {
         let _ = writeln!(o, "error: {e}");
     }
@@ -558,13 +686,25 @@ pub fn stop(cwd: &Path, id: Option<&str>) -> Result<String> {
     st["state"] = "stopped".into();
     st["finished"] = now().into();
     for t in st["tasks"].as_array_mut().into_iter().flatten() {
-        if t["status"] == "running" || t["status"] == "queued" {
+        if t["status"] == "running" || t["status"] == "queued" || t["status"] == "asked" {
             t["status"] = "error".into();
             t["error"] = "batch stopped".into();
         }
     }
     save_state(&dir, &st)?;
     Ok(format!("batch {} stopped", st["id"].as_str().unwrap_or("")))
+}
+
+/// The parent answers a parked task's question (`task` may be omitted when only one question is open).
+pub fn answer(cwd: &Path, id: Option<&str>, task: Option<&str>, text: &str, add_to_context: bool) -> Result<String> {
+    let dir = find(cwd, id)?;
+    let state = handoff::effective_state(&handoff::load_state(&dir)?);
+    if state != "running" {
+        bail!("the batch is {state}: nothing would pick the answer up");
+    }
+    crate::question::touch_lease(&dir);
+    Ok(format!("{}. The task goes back to the front of the queue.",
+               crate::question::give(&dir, task.filter(|t| !t.is_empty()), text, "parent", add_to_context)?))
 }
 
 /// Mark reviewed; remove leftover worktrees; optionally delete the task branches.
@@ -1189,6 +1329,92 @@ mod tests {
         let result = running_batch(&d);
         assert_eq!(result, Some("running".to_string()));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ------------------------------------------------------------------ requeue_answered
+
+    /// A hand-built batch state with one task parked as "asked", plus a Shared pointing at a test dir.
+    fn asked_state(dir: &Path) -> (Shared, Value) {
+        let st = json!({
+            "id": "abc123", "state": "running", "answer_timeout_s": crate::question::ANSWER_TIMEOUT_S,
+            "context": "base context",
+            "tasks": [
+                {"id": "A", "status": "asked", "questions_asked": 1},
+                {"id": "B", "status": "queued", "questions_asked": 0},
+            ],
+        });
+        let _ = handoff::save_state(dir, &st);
+        (Shared { dir: dir.to_path_buf(), st: Mutex::new(st.clone()) }, st)
+    }
+
+    #[test]
+    fn requeue_answered_leases_and_no_answer_keeps_task_asked() {
+        let dir = crate::test_dir("batch-requeue-leased");
+        let sh = asked_state(&dir).0;
+        // Someone is watching: the lease is fresh, so an unanswered question keeps the task parked.
+        crate::question::touch_lease(&dir);
+        crate::question::post(&dir, "A", 1, &crate::question::Question { question: "port?".into(), default: "8080".into() }, "report", "").unwrap();
+        let queue: Mutex<VecDeque<usize>> = Mutex::new(VecDeque::new());
+        let waiting = requeue_answered(&sh, &queue);
+        assert!(waiting, "a task still waits for its answer");
+        // Not requeued: the queue is empty and the task is still "asked".
+        assert!(queue.lock().unwrap().is_empty());
+        assert_eq!(sh.get("/tasks/0/status").as_str().unwrap(), "asked");
+    }
+
+    #[test]
+    fn requeue_answered_answered_requeues_to_front_and_updates_context() {
+        let dir = crate::test_dir("batch-requeue-answered");
+        let sh = asked_state(&dir).0;
+        crate::question::touch_lease(&dir);
+        crate::question::post(&dir, "A", 1, &crate::question::Question { question: "port?".into(), default: "8080".into() }, "report", "").unwrap();
+        // The parent answers, with add_to_context so the shared context grows.
+        crate::question::give(&dir, Some("A"), "9443", "parent", true).unwrap();
+        // A task later in the queue: requeue_answered must put A in front of it.
+        let queue: Mutex<VecDeque<usize>> = Mutex::new(VecDeque::new());
+        queue.lock().unwrap().push_back(1);
+        let waiting = requeue_answered(&sh, &queue);
+        assert!(!waiting, "every asked task is answered: none still waiting");
+        // A went back to queued and to the front of the queue.
+        assert_eq!(sh.get("/tasks/0/status").as_str().unwrap(), "queued");
+        let got = queue.lock().unwrap().clone();
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), vec![0, 1]);
+        // The batch context gained the question and its answer.
+        let ctx = sh.get("/context").as_str().unwrap().to_string();
+        assert!(ctx.starts_with("base context"), "old context kept: {ctx}");
+        assert!(ctx.contains("QUESTION: port?"), "question added to context: {ctx}");
+        assert!(ctx.contains("ANSWER: 9443"), "answer added to context: {ctx}");
+    }
+
+    #[test]
+    fn requeue_answered_unattended_applies_default_at_once() {
+        let dir = crate::test_dir("batch-requeue-unattended");
+        let sh = asked_state(&dir).0;
+        // No lease written: nobody is watching, so the default is applied at once.
+        crate::question::post(&dir, "A", 1, &crate::question::Question { question: "port?".into(), default: "8080".into() }, "report", "").unwrap();
+        let queue: Mutex<VecDeque<usize>> = Mutex::new(VecDeque::new());
+        let waiting = requeue_answered(&sh, &queue);
+        assert!(!waiting, "the default is applied: no task keeps waiting");
+        assert_eq!(sh.get("/tasks/0/status").as_str().unwrap(), "queued");
+        assert_eq!(queue.lock().unwrap().clone().into_iter().collect::<Vec<_>>(), vec![0]);
+        // The answer file records the default; add_to_context was not set, so the context stays untouched.
+        assert_eq!(crate::question::history(&dir, "A")[0]["by"], "default");
+        assert_eq!(sh.get("/context").as_str().unwrap(), "base context");
+    }
+
+    // ------------------------------------------------------------------ counts
+
+    #[test]
+    fn counts_counts_asked_separately_from_queued() {
+        let st = json!({"tasks": [
+            {"status": "asked"}, {"status": "asked"}, {"status": "queued"}, {"status": "passed"},
+        ]});
+        let c = counts(&st);
+        assert_eq!(c.total, 4);
+        assert_eq!(c.asked, 2);
+        assert_eq!(c.queued, 1);
+        assert_eq!(c.passed, 1);
+        assert_eq!(c.failed, 0);
     }
 
     #[test]

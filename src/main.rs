@@ -261,6 +261,19 @@ enum BatchCmd {
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
     },
+    /// Answer the question of a task that stopped to ask ("default": go on with its default)
+    Answer {
+        /// [TASK] ANSWER: the task id may be left out when only one question is open
+        #[arg(num_args = 1..=2, required = true)]
+        args: Vec<String>,
+        #[arg(long)]
+        id: Option<String>,
+        /// Also tell the tasks that have not started yet
+        #[arg(long)]
+        add_to_context: bool,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
     /// Mark reviewed, clean up worktrees (and with --delete-branches, the task branches).
     Done {
         id: Option<String>,
@@ -312,6 +325,14 @@ enum HandoffCmd {
     /// Stop a running run.
     Stop {
         id: Option<String>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// Answer the question the run waits on ("default": go on with the worker's default)
+    Answer {
+        answer: String,
+        #[arg(long)]
+        run: Option<String>,
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
     },
@@ -390,6 +411,10 @@ fn main() -> Result<()> {
                 BatchCmd::Wait { id, cwd, hours } => batch::wait(&cwd, id.as_deref(), std::time::Duration::from_secs(hours * 3600)),
                 BatchCmd::Merge { id, tasks, cwd } => batch::merge(&cwd, id.as_deref(), &tasks),
                 BatchCmd::Stop { id, cwd } => batch::stop(&cwd, id.as_deref()),
+                BatchCmd::Answer { args, id, add_to_context, cwd } => {
+                    let (task, answer) = match &args[..] { [t, a] => (Some(t.as_str()), a.as_str()), [a] => (None, a.as_str()), _ => unreachable!() };
+                    batch::answer(&cwd, id.as_deref(), task, answer, add_to_context)
+                }
                 BatchCmd::Done { id, delete_branches, cwd } => batch::done(&cwd, id.as_deref(), delete_branches),
             }?;
             if !r.is_empty() {
@@ -406,6 +431,7 @@ fn main() -> Result<()> {
                 HandoffCmd::Wait { id, cwd, hours } => handoff::wait(&cwd, id.as_deref(), std::time::Duration::from_secs(hours * 3600)),
                 HandoffCmd::List { cwd } => handoff::list(&cwd),
                 HandoffCmd::Stop { id, cwd } => handoff::stop(&cwd, id.as_deref()),
+                HandoffCmd::Answer { answer, run, cwd } => handoff::answer(&cwd, run.as_deref(), &answer),
                 HandoffCmd::Done { id, cwd, delete_branch } => handoff::done(&cwd, id.as_deref(), delete_branch),
                 HandoffCmd::Template => Ok(handoff::PLAN_FORMAT.to_string()),
                 HandoffCmd::Validate { plan } => handoff::parse_plan(&std::fs::read_to_string(plan)?).map(|p| {

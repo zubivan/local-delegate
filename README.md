@@ -189,9 +189,14 @@ waste the work, ends its report with `QUESTION: …` and `DEFAULT: …`. The res
 question, its default, the verification of the state so far and a task id. `local_task {continue: <id>, answer: "…"}`
 (CLI `ldg task --continue <id> --answer …`; `"default"` = go on with its default) starts a fresh worker on the same
 files with the original task, every question and answer so far and its previous report. Asking ends the attempt, so
-nothing holds the GPU while the parent thinks. Up to 2 questions per task; after that, and in batch and handoff
-workers (where nobody answers yet), workers decide and list each choice as `ASSUMED: …`, which `batch_status
-task=<id>` shows. A question asked again after its answer stops the task (`stuck`). Design: [docs/ask-parent.md](docs/ask-parent.md).
+nothing holds the GPU while the parent thinks. Up to 2 questions per task; after that workers decide and list each
+choice as `ASSUMED: …` (`batch_status task=<id>` shows them). A question asked again after its answer stops the task
+(`stuck`). In batches the asking task is parked (its edits kept as a commit on its branch) while the others go on; in
+a handoff run the run waits. Either way `ldg batch wait` / `ldg handoff wait` return as soon as a question appears,
+which wakes the supervising session; answer with `batch_answer` / `handoff_answer` (CLI `ldg batch answer [task]
+<answer>`, `ldg handoff answer <answer>`). If nobody is watching (no wait or status call in the last 10 minutes), or
+nobody answers within 30 minutes (`answer_timeout_s` for batches), the worker goes on with its default, and status
+lists it under "Answered by default" for review. Design: [docs/ask-parent.md](docs/ask-parent.md).
 
 **Stuck workers are stopped.** If 8 of the last 10 tool calls are near-identical with no file edits (inline-code
 experiments such as `node -e` count as one command), or the same error repeats 4 times in 8 calls with no edit, ldg

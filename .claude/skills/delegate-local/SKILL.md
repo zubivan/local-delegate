@@ -80,7 +80,7 @@ isolated on its own branch, verified, retried once and committed. Write each tas
 with its own `verify`). Always add a batch-wide `verify` running the whole test suite, and `protect` the tests you wrote:
 workers do make narrow checks pass by deleting unrelated code or by creating what the check looks for. To be told when it
 ends, start `ldg batch wait <id>` as a background shell command (Bash with `run_in_background`): it exits when the
-batch ends, which wakes your session; `batch_status` shows progress meanwhile. Then review the diffs of passed tasks (`batch_status task=<id>`, `git diff`),
+batch ends (or a worker stops to ask: answer with `batch_answer`, then wait again), which wakes your session; `batch_status` shows progress meanwhile. Then review the diffs of passed tasks (`batch_status task=<id>`, `git diff`),
 then `batch_merge` and `batch_done`. Re-delegate or fix failed ones yourself.
 
 ## After it returns

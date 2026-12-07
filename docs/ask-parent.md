@@ -1,7 +1,8 @@
 # Design: a local worker asks its parent a question
 
-Status: steps 1-2 implemented (2026-12-07: `src/question.rs`, `local_task` `continue`/`answer`); steps 3-5 open.
-Batch and handoff workers are told not to ask (they decide and list `ASSUMED:` lines) until steps 3-4 exist.
+Status: steps 1-4 implemented (2026-12-07). `src/question.rs`; `local_task` `continue`/`answer`; batch parking and
+`batch_answer`; handoff waiting and `handoff_answer`; `wait` returns on a new question. Open: step 5 measurements
+(do local models ask too rarely? A first live run: a worker picked a config format itself instead of asking).
 
 ## Problem
 
