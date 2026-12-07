@@ -1,392 +1,95 @@
 # local-delegate
 
-[![CI](https://github.com/local-delegate/local-delegate/actions/workflows/ci.yml/badge.svg)](https://github.com/local-delegate/local-delegate/actions/workflows/ci.yml)
+[![CI](https://github.com/zubivan/local-delegate/actions/workflows/ci.yml/badge.svg)](https://github.com/zubivan/local-delegate/actions/workflows/ci.yml)
 
-Let Claude (Opus, in Claude Code) **delegate work to a local model** running on your machine's GPU: free,
-private, and fast. The frontier model keeps planning, judgement and review; the local model does the
-grunt work: bulk reading, mechanical edits, and making tests pass.
+**ldg** lets Claude Code hand work to a model running on your own GPU through [Ollama](https://ollama.com).
+Claude keeps the planning, judgement and review; the local model does the grunt work (reading large
+files, mechanical edits, making tests pass) for free, privately, and without spending your Claude tokens.
 
-Built and measured on **the benchmark machine** (see *Results*).
+- **One-off help:** `local_ask` answers a question about files; `local_task` runs a sandboxed agent that
+  reads or edits a directory and checks its own result.
+- **Many tasks at once:** `batch_start` queues independent tasks, each on its own git branch, verified and
+  committed separately for you to merge.
+- **Keep working after your session ends:** `handoff_start` runs a written plan unattended; a later Claude
+  session reviews and merges the result. Guard hooks remind Claude to hand off before its context or
+  usage limit runs out.
+- **Safe by default:** workers run in an OS sandbox (Seatbelt on macOS, bubblewrap on Linux) with no access
+  to credentials; ldg refuses to start a worker if the sandbox does not work.
 
-## Platforms
+## How it works
 
-ldg runs on **macOS** and **Linux** with the same features; platform-specific bits are small and
-behind unit-tested helpers (`src/platform.rs`, `src/harness.rs`), so the macOS path is unchanged.
-
-- **Sandbox:** edit tasks run in an OS sandbox: Seatbelt (`sandbox-exec` + SBPL) on macOS, bubblewrap (`bwrap`) on Linux. On Linux install the `bubblewrap` package; without it the task fails with a message naming `bubblewrap`. Before any worker starts, ldg runs a one-time probe and fails closed: if the probe fails (no `sandbox-exec`/`bwrap`, or it cannot create namespaces) it stops with `the OS sandbox is not available …; no worker was started` and never runs unsandboxed.
-- **Network:** on macOS the sandbox blocks all outbound except localhost (Ollama). On Linux the network is not isolated: workers reach Ollama on localhost but can also reach the wider network.
-- **Keep-awake:** detached runners (handoff, batches) stay awake with `caffeinate` on macOS and
-  `systemd-inhibit --what=idle:sleep` on Linux when it is on PATH, else the runner starts directly.
-- **Notifications:** end-of-run notifications use `osascript` on macOS and `notify-send` on Linux when
-  present, else nothing is shown.
-- **`setup.sh`** (`--server-env`) sets Ollama's keep-alive / parallelism: via `launchctl` on macOS, and
-  by **printing the systemd drop-in** (`/etc/systemd/system/ollama.service.d/ldg.conf`) to apply with
-  `sudo systemctl daemon-reload && sudo systemctl restart ollama` on Linux.
-
-### Building and testing on each platform
-
-On the machine itself (macOS or Linux):
-
-```sh
-cargo build --release      # must finish without warnings
-cargo test --release       # unit tests; hermetic: no network, no Ollama, no GPU
-cargo install --path .     # installs `ldg` (the MCP server and the runners use the installed binary)
 ```
-
-Tests never touch `~/.local/state/ldg`, `~/.config` or `~/.claude`.
-
-**Linux from a Mac.** Cross-compiling does not work (the TLS dependency `aws-lc` needs a Linux C compiler).
-Use Apple's [`container`](https://github.com/apple/container) to run Linux images in lightweight VMs on
-Apple silicon:
-
-```sh
-brew install container
-container system start --enable-kernel-install    # once; starts the service and installs its Linux kernel
-
-# build and run the test suite on Linux (arm64); the target dir stays inside the container
-container run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/tmp/target \
-  docker.io/library/rust:latest sh -c 'cargo build --release && cargo test --release'
-```
-
-Any Linux host, VM, or Docker works the same: `docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/tmp/target rust:latest cargo test --release`. Because `verify` runs outside the worker sandbox, a handoff or batch can use this container command as its Linux check.
-
-**The Linux sandbox needs a real Linux host or VM.** Inside containers bubblewrap cannot create the
-namespaces it needs (`bwrap: Creating new namespace failed: Operation not permitted`), so `ldg sandbox` and
-sandboxed edit tasks fail there, by design. Check it on a Linux machine with
-user namespaces enabled:
-
-```sh
-sudo apt install bubblewrap            # or: sudo dnf install bubblewrap
-ldg sandbox --cwd /tmp/w -- sh -c 'touch /tmp/w/ok && echo cwd writable; touch /etc/x || echo root read-only'
-```
-
-Running the tools (MCP server, `local_task`, batches, handoff) needs Ollama with the models from
-*Quick start* on the same machine: on Linux start it with `ollama serve` or `systemctl start ollama`, and apply
-the settings that `scripts/setup.sh --server-env` prints.
-
 ```
             ┌──────────── Claude Code (Opus) ────────────┐
             │  plans, decides, reviews diffs             │
             └──────┬───────────────────────┬─────────────┘
           local_ask│ (MCP)        local_task│ (MCP)
                    ▼                        ▼
-        ldg reads files itself   worker agent: pi (default) or claude --bare -p (see 'The tools')
+        ldg reads files itself   worker agent: pi (default) or claude --bare -p 
         → one /api/chat call       OS sandbox, no credentials
                    │                        │  read/grep/find/edit/bash
                    └──────────┬─────────────┘
                               ▼
-                 Ollama (MLX, nvfp4) ── ld-coder ── <model, see 'Results'>
+                 Ollama (MLX, nvfp4) ── ld-coder ── qwen3.6 35B-A3B
+```
 ```
 
-## Releasing
+ldg is a single Rust binary. As an MCP server (`ldg mcp`) it gives Claude Code its tools; as a CLI it runs
+the same work from a shell. Workers are coding agents (pi, `@earendil-works/pi-coding-agent`, by default,
+or Claude Code itself) pointed at the local model. A machine-wide GPU gate queues all local work, so
+several Claude sessions never evict each other's models. See [docs/architecture.md](docs/architecture.md).
 
-Each release ships one native tarball per platform (a Linux tarball is **not** cross-compiled from
-macOS: the TLS dependency `aws-lc` needs the target's C compiler). To make a release:
+## Install
+
+Requirements: macOS on Apple silicon or Linux (x86_64/arm64), [Ollama](https://ollama.com),
+[Claude Code](https://claude.com/claude-code), and enough GPU memory for the model (the default model is
+about 23 GB; the defaults were chosen on a 48 GB Apple M5 Pro, see [docs/benchmarks.md](docs/benchmarks.md)).
 
 ```sh
-# 1. bump the version in Cargo.toml (the `[package]` `version`)
-# 2. tag it, then push the tag
-git tag vX.Y.Z
-git push origin vX.Y.Z
-```
-
-Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds on `macos-latest` and Linux runners,
-packages `ldg` with `README.md` and both `LICENSE` files into
-`ldg-<tag>-<target>.tar.gz` (with a `ldg-<tag>-<target>.tar.gz.sha256` beside it), and uploads both
-to the GitHub release. Users install from the tarball as shown in *Quick start*.
-
-## Quick start
-
-**From a release tarball.** A release for tag `vX.Y.Z` ships one tarball per platform
-(`ldg-<tag>-<target>.tar.gz`) beside its `.sha256`. The targets are `aarch64-apple-darwin`
-(macOS), `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (Linux). Download your
-platform's tarball and `.sha256`, then:
-
-```sh
-# download the tarball and its .sha256 for your platform, then:
-tar -xzf ldg-<tag>-<target>.tar.gz
-./ldg-<tag>-<target>/ldg --version
-sudo install -m 0755 ldg-<tag>-<target>/ldg /usr/local/bin   # or: mkdir -p ~/.local/bin && cp …/ldg ~/.local/bin/
-```
-
-**From source.** With Ollama running:
-
-```bash
+git clone https://github.com/zubivan/local-delegate && cd local-delegate
 scripts/setup.sh --register --server-env --hooks
 ```
 
-This does five things:
-1. Builds `ldg` and installs it to `~/.cargo/bin`.
-   (The default worker harness, pi, is set up separately by `scripts/setup-harnesses.sh`; without
-   it, `local_task` falls back to Claude Code.)
-2. Pulls the recommended model and creates the `ld-coder` and `ld-fast` aliases with tuned context and sampling.
-3. Sets Ollama keep-alive and parallelism.
-4. Registers the MCP server for all your Claude Code projects and symlinks the skills from `.claude/skills/`.
-5. With `--hooks`, installs the token-budget guard and status line into `~/.claude/settings.json`.
+This builds `ldg`, pulls the model and creates its aliases, tunes Ollama, registers the MCP server and the
+skills with Claude Code, and installs the guard hooks. `scripts/revert-setup.sh` undoes it. Prebuilt
+binaries are on the [releases page](https://github.com/zubivan/local-delegate/releases); details, Linux
+notes and what each step changes are in [docs/install.md](docs/install.md) and
+[docs/platforms.md](docs/platforms.md).
 
-Every run snapshots what it may change (`~/.local/state/ldg/setup-snapshots/<time>`). `scripts/revert-setup.sh`
-(`--dry-run` to preview) undoes it: removes ldg's hooks and status line (`ldg hooks uninstall`; the rest of
-`settings.json` stays), the user-scope MCP entry, the skill symlinks, and the Ollama env, plus the aliases and the
-binary if they didn't exist before.
+## Use
 
-In this repo, `.mcp.json` registers the server for the project. Then, in any Claude Code
-session, try: *"use local_task to find where we parse config and list every key"*.
+In any Claude Code session, ask for delegation in plain words; the `delegate-local` skill tells Claude when
+it pays off:
 
-## What's in here
+> *use local_task to find where we parse config and list every key*
 
-| Path | What |
+> *write tests for every module in src/ with a batch, then merge the ones that pass*
+
+From a shell:
+
+```sh
+ldg status                                   # Ollama, models, what is loaded
+ldg ask "summarise the errors" -f build.log  # one-shot question with files attached
+ldg task "make cargo test pass" --cwd . --edit --verify "cargo test"
+ldg handoff start plan.md                    # unattended run of a plan (ldg handoff template)
+ldg batch start tasks.json                   # independent tasks, one branch each
+```
+
+## Documentation
+
+| | |
 |---|---|
-| `src/` | **`ldg`**, a single Rust binary (no runtime deps besides Ollama and `claude`) |
-| `ldg mcp` | MCP server exposing `local_ask`, `local_task`, `local_status` |
-| `ldg ask "…" -f 'src/**/*.rs'` | One-shot prompt with server-side file attachment (also handy in shell scripts) |
-| `ldg task "…" --cwd repo [--edit]` | Agentic task: a sandboxed worker agent (pi by default, or `claude --bare`) driven by the local model |
-| `ldg claude [--proxy]` | Interactive Claude Code fully on the local model (every tier mapped to local aliases) |
-| `ldg proxy run -- <cmd>` | Run any tool with its model traffic through `ldg proxy` (prefix reuse, first-byte time, tokens) |
-| `ldg status` | Models, aliases, what's loaded |
-| `ldg bench` | Benchmark harness: speed, tool calling, quality, **agentic tasks graded by hidden tests**, and **delegation** (can the model supervise and write executable handoff plans?) |
-| `bench/tasks/` | 7 agentic fixtures (bug fix, feature from spec, Rust refactor, Rust feature, rename, bug-report debugging, codebase Q&A) |
-| `bench/delegate/` | Delegation fixtures: the model must write a handoff plan, which is then executed and graded |
-| `bench/results/` | Raw JSON results |
-| `ldg handoff …`, `ldg hooks install|uninstall|run|statusline` | Handoff runs and the token-budget guard (below) |
-| `.claude/skills/` | `delegate-local`, `handoff`, `resume-handoff`, `analyze-delegations`, `evaluate-local-model`, `local-delegate-setup` |
-| `modelfiles/`, `scripts/setup.sh` | Alias definitions and installer |
-| `docs/landscape.md` | Survey: delegation patterns, runtimes, candidate models |
-| `docs/benchmarks.md` | Measurements and the model decision |
-| `docs/harnesses.md`, `scripts/setup-harnesses.sh` | Worker harness comparison (Claude Code, pi, opencode, qwen-code, Codex) and the pi setup |
+| [docs/tools.md](docs/tools.md) | Every MCP tool and CLI command, verification, questions from workers, configuration |
+| [docs/handoff.md](docs/handoff.md) | Handoff plans, the budget guard, resuming a run |
+| [docs/batches.md](docs/batches.md) | Batches of independent tasks |
+| [docs/gpu-gate.md](docs/gpu-gate.md) | The machine-wide GPU queue |
+| [docs/install.md](docs/install.md), [docs/platforms.md](docs/platforms.md) | Installing, macOS and Linux specifics, building and testing |
+| [docs/architecture.md](docs/architecture.md) | Repository layout and commands |
+| [docs/benchmarks.md](docs/benchmarks.md), [docs/harnesses.md](docs/harnesses.md) | Model and harness measurements behind the defaults |
+| [docs/ask-parent.md](docs/ask-parent.md) | How a worker asks Claude a question |
+| [docs/lessons.md](docs/lessons.md), [docs/landscape.md](docs/landscape.md) | What we learned; related tools and models |
 
-## Never lose work to an exhausted session: handoff → local run → frontier resume
-
-```
- Opus session ──(guard: ctx 85% / 5h-limit 90%)──► writes .ldg/plan.md ──► handoff_start
-                                                                               │ detached, kept awake
-                                                                               ▼
-   worktree ~/.local/state/ldg/worktrees/<repo>-<id>, branch ldg/<id> (snapshot incl. uncommitted work)
-   for each task: sandboxed local_task → verify → (restore last passing snapshot | retry once) → commit → journal
-                                                                               │ notification (end of run)
- next Opus session ◄──(SessionStart hook: "handoff awaits review")─────────────┘
-   handoff_status → review diff → fix → git merge --squash ldg/<id> → handoff_done
-```
-
-* **Plan format**: `ldg handoff template` — goal, context (the worker sees nothing else), prepare commands
-  (network allowed), verify commands, `### [ ] T1: …` tasks. Statuses update in place (`[x]`, `[!]`, `[~]`).
-* **Task dependencies**: a task lists the earlier tasks it needs with a `Depends: T1, T2` line under its heading. When a
-  task fails, only the tasks that depend on it (transitively) are skipped; the rest of the plan runs, so one failed branch
-  does not stop the run. A `Depends:` id must name an earlier task (`validate` and `start` reject others). `Policy: stop`
-  still stops at the first failure in plans with no `Depends:` line.
-* **Protected files**: `Protect: tests/**, *.lock` under a task names globs the worker must not touch; changing a matching
-  file fails with a REJECTED message, as batch `protect` does.
-* **Resume**: `ldg handoff resume [ID] [--note TEXT]` (MCP `handoff_resume`) continues a stopped or failed run in a new
-  run. Done tasks are not re-run; the first unfinished task starts from its failed attempt's files, with that attempt's
-  report and your note in its instructions. The old run is marked reviewed and its branches kept.
-* **Guard**: `ldg hooks install` adds (append-only, with backup) a status line recording
-  `context_window.used_percentage` and `rate_limits.five_hour/seven_day.used_percentage` per session — values hooks do not
-  receive — and handoff progress (`handoff 161128 T4 4/10 ✓3 · 2m18s turn 9`; `QUESTION waiting` when a worker asked). It
-  sets `statusLine.refreshInterval` to 10 s unless you set one, so the line keeps moving while the session is idle. Plus hooks:
-  * UserPromptSubmit / PostToolUse / Stop → `ldg hooks run guard` injects "prepare a plan" at 70% context or 80% of a
-    usage limit, and "hand off now" at 85% / 90%. At "now", Stop blocks so Claude must act. It fires once per level and
-    goes quiet when a run is active. Thresholds: `LDG_CTX_WARN`, `LDG_CTX_HANDOFF`, `LDG_LIMIT_WARN`, `LDG_LIMIT_HANDOFF`.
-  * SessionStart → surfaces unreviewed runs; PreCompact → keeps handoff state in the compaction summary.
-  * An existing status line command is preserved, chained via `LDG_STATUSLINE_CHAIN`.
-* **CLI**: `ldg handoff start|status|list|stop|done|add|resume|validate|template` (`validate` also warns about tasks too large for one worker). MCP: `handoff_start`, `handoff_status`, `handoff_done`, `handoff_add`, `handoff_resume`. `handoff_add` / `ldg handoff add` append tasks to the end of a running plan; they run after the current tasks and see their work.
-* Skills: `handoff` (writing a plan a blind worker can execute) and `resume-handoff` (reviewing and integrating it).
-
-## Many independent tasks at once: batches
-
-For work that splits into independent pieces (tests for 50 modules),
-queue them all with one call and go on with other work:
-
-```
-batch_start  cwd="/abs/repo"  context="shared project notes"
-             verify=["python3 -m unittest -q"]        # whole suite, after every task
-             protect=["tests/test_*.py"]              # files workers must not touch (e.g. tests you wrote)
-             tasks=[{id:"parse", task:"...", verify:["python3 -m unittest -q tests.test_parse"]}, ...]
-```
-
-* Returns at once. A detached runner (kept awake: `caffeinate` on macOS, `systemd-inhibit` on Linux) survives the session and works through the queue, one task at a time
-  by default (`concurrency` up to 4, unmeasured: one GPU). Tasks pass the machine-wide GPU gate, so more than `LDG_GPU_SLOTS`
-  tasks at once only adds waiting workers, shown as waiting in `batch_status`.
-* **Isolation:** each task starts from the same snapshot of the repo (uncommitted work in, build artifacts out) in a
-  reused worktree reset between tasks, and is committed on its own branch `ldg/b<id>/<task>`, pass or fail. Tasks
-  never see each other's edits.
-* **Checks:** the task's `verify`, then the batch `verify`. A worker that finished but failed gets one retry with the
-  failure output; one stopped by the turn limit, a timeout, or marked stuck does not. A change to a `protect` file
-  fails the task. Grades go into the task transcripts.
-* **Tracking:** `batch_status` gives one line (`12/50 done: 11 passed, 1 failed · 1 running, 37 queued · 24m · about 1h40m left`),
-  the live step of the running task, and the ids of passed and failed tasks. `task=<id>` adds the branch, diffstat,
-  worker report, verification output and transcript ids. The status line, SessionStart and PreCompact hooks mention
-  unreviewed batches; a notification shows at the end.
-* **Adding tasks:** `batch_add` adds work to a running batch without stopping it. It requires a running batch (a
-  finished one refuses: start a new batch), validates the new tasks as `start` does, and gives them ids that continue
-  the batch's `T<n>` sequence (skipping ids already in the batch or waiting in `incoming/`). The runner polls
-  `incoming/` and picks up each dropped file as it comes, appending the tasks as `queued`. As every batch task, they
-  start from the batch's **original snapshot** (taken at `start`), so they share the baseline of the first tasks, not
-  the other tasks' edits.
-* **Integrating:** `batch_merge` cherry-picks passed tasks (or the listed ones) onto your branch in order, stopping
-  at the first that doesn't apply. `batch_done` marks the batch reviewed and can delete its branches.
-* A batch and a handoff can't run in the same repo at once. Use handoff for steps that build on each other.
-* CLI: `ldg batch start spec.json | add spec.json | status [--task] | merge [--tasks] | stop | done [--delete-branches]`.
-
-## One GPU queue for all sessions
-
-The GPU gate queues all local GPU work behind a machine-wide FIFO queue ([docs/gpu-gate.md](docs/gpu-gate.md)).
-
-**What is gated:** `local_task` (including handoff runs and batch tasks), `local_ask`, and `ldg bench` (exclusive, all
-slots). Each caller acquires a shared slot (default 1) or, for `bench`, all slots.
-
-**Waiting:** when all slots are busy, the caller queues and polls. `ldg status --gpu` shows the queue and holders. The
-limit is `gpu_wait_s` (default 3600 s); past it `local_task` returns `status=gpu_busy` and `local_ask` an error,
-both naming who holds the GPU. While waiting, progress messages say so: `local_task queued for the GPU 40s: 1 in
-line, behind "batch … T3" (running 4m)`.
-
-**Configuration:** see docs/gpu-gate.md for the gate's configuration.
-
-**Not gated:** sessions that talk to Ollama directly (`ldg claude`, `ldg proxy run`, other apps).
-
-## The tools
-
-**`local_ask`** `{prompt, files?, cwd?, model?, think?, json?}`: one generation. Files, globs and
-`path:10-80` ranges are read **by the server**, so their contents never enter Claude's context (up to
-150k tokens of attachments). Use it to summarise logs, explain modules, do first-pass reviews, draft docs
-or extract JSON.
-
-**`local_task`** `{task, cwd, mode: read|edit, allow_commands?, sandbox?, max_turns?, timeout_s?, harness?, verify?}` or `{continue, answer}`: runs a
-worker agent on the local model. The default harness is **pi with thinking off** (`pi+think-off`), which matched
-Claude Code's pass rate in a third to half the time ([docs/harnesses.md](docs/harnesses.md)); `harness: "claude"`
-(or when pi isn't set up) spawns `claude --bare -p --model ld-coder` against Ollama instead. Either way there is
-no agent loop to maintain.
-- **read** (default): read and search tools only. Claude Code also gets the shell command prefixes from
-  `allow_commands`; pi gets a shell when `allow_commands` is set, with `cwd` kept read-only by the OS sandbox.
-- **edit**: edit/write, plus *any* shell command inside an **OS sandbox** (Seatbelt on macOS, bubblewrap
-  on Linux — see *Platforms*): Claude Code's own, or ldg's profile for pi. Writes stay in `cwd`. macOS blocks
-  all network except localhost; on Linux the network is not isolated (workers reach Ollama on localhost).
-- It returns the worker's final report plus `git status` and diffstat.
-- Safety: pi runs under ldg's OS-sandbox profile (Seatbelt on macOS, bubblewrap on Linux) with a cleared
-  environment, a private home and no access to credential
-  stores. Claude Code runs in `--bare` mode: hooks, plugins and CLAUDE.md are skipped, the keychain is never
-  read, so no Anthropic credentials reach the local server. Web tools and nested subagents are disabled.
-
-**Watching and reviewing delegated work.** Every `local_task` (from MCP, the CLI, handoff runs or the benchmark):
-- reports progress via MCP messages such as
-  `local_task 1m12s · turn 7 · bash: cargo test -q · edited parser.rs · 1 failed tool call · 48k tok in / 3k out`;
-- shows in `ldg status` / `local_status` while running and for an hour after, with a step log
-  (`~/.local/state/ldg/tasks/<id>.log`, one line per step and failed tool calls: `tail -f` it);
-- leaves a full transcript (`~/.local/state/ldg/transcripts/<id>.jsonl`, kept up to 2 GB): the task, the worker's
-  instructions, every message, tool call and result, the outcome, and a grade where one is known (benchmark hidden
-  tests, handoff verify). `ldg transcripts [--failed] [--source mcp|handoff|bench]` lists them, and
-  `ldg transcripts <id> [--full]` renders one as compact markdown for a model to review. The skill
-  `analyze-delegations` turns recurring mistakes into ldg fixes or into rules in `~/.config/ldg/worker-rules.md`,
-  which ldg appends to every worker's instructions.
-
-**Verified results.** `local_task verify=[...]` (CLI `--verify`, repeatable): after the worker stops, ldg runs the
-commands itself, quotes their output in the result, and on failure starts a fresh worker with the failure (`retries`,
-default 1). `status=success` then means verified; otherwise `verify_failed`. A worker that ended with `max_turns`,
-`timeout` or `stuck` is not retried: in a 42-task run only 1 of 7 such retries passed. Give it what it lacked
-instead.
-
-**A worker can ask.** A `local_task` worker blocked by a decision the task leaves open, where a wrong guess would
-waste the work, ends its report with `QUESTION: …` and `DEFAULT: …`. The result then has `status=question`, the
-question, its default, a check of the state so far and a task id. `local_task {continue: <id>, answer: "…"}`
-(CLI `ldg task --continue <id> --answer …`; `"default"` = go on with its default) starts a fresh worker on the same
-files with the original task, every question and answer so far and its previous report. Asking ends the attempt, so
-nothing holds the GPU while the parent thinks. Up to 2 questions per task; after that workers decide and list each
-choice as `ASSUMED: …` (`batch_status task=<id>` shows them). A question asked again after its answer stops the task
-(`stuck`). In a batch the asking task is parked (its edits kept as a commit on its branch) while the others go on;
-in a handoff run the run waits. Either way `ldg batch wait` / `ldg handoff wait` return as soon as a question
-appears, waking the supervising session; answer with `batch_answer` / `handoff_answer` (CLI `ldg batch answer [task]
-<answer>`, `ldg handoff answer <answer>`). If nobody is watching (no wait or status call in the last 10 minutes), or
-nobody answers within 30 minutes (`answer_timeout_s` for batches), the worker goes on with its default, and status
-lists it under "Answered by default" for review. Design: [docs/ask-parent.md](docs/ask-parent.md).
-
-**Stuck workers are stopped.** If 8 of the last 10 tool calls are near-identical with no file edits (inline-code
-experiments such as `node -e` count as one command), or the same error repeats 4 times in 8 calls with no edit, ldg
-stops the worker: `status=stuck`, with the reason. Replayed over 49 stored runs it fired twice, both real loops
-(a 15-minute hilbert run would have stopped at 7 minutes). `LDG_STUCK=off` disables it.
-
-**A passing state is not lost.** Workers pass their checks partway through, then keep
-"improving", break the code and run out of turns. After each edit,
-ldg snapshots the worktree. When an attempt fails verification, ldg
-tries the snapshots newest first and keeps the newest that passes: the task counts as passed, its commit message and
-journal name the turn, and the worker's final state is kept at `refs/ldg/discarded/<run>-<task>`. Shell writes
-(`cat > f`, `sed -i`, `tee`) count as edits for both snapshots and stuck detection.
-
-**Handoff runs keep the run branch mergeable.** A failed task's commit moves to `ldg/<id>-failed-<task>`, off the run
-branch. The
-starting snapshot skips untracked files of 256 KB or more (the start message lists them). The default turn limit is
-40 (`Turns: N` under the plan title); `handoff_status` shows how each attempt ended, so review "done" tasks that hit
-the limit first.
-
-**One task, one coherent change.** Each `### Tn` task should be a single verifiable step for one worker. The
-validate/start check warns when a task is too large (its body names more than three distinct `src/...` paths or runs
-over 2500 characters): `task T1 looks large for one worker; consider splitting it`.
-
-**ldg adds no tools; it states the limits.** Workers use only what the machine and project provide. `local_status` lists which models see images, which formats work (png/jpg/gif/webp/bmp; SVG or PDF as text only), the sandbox, and the network (on macOS, blocked except localhost; on Linux, not isolated — see *Platforms*). Before a `verify` task starts, ldg checks that its commands exist and fails if not; handoff and batch starts warn.
-
-**Providing tools to the sandbox.** Pass tools as `{"path": [dirs], "env": {"KEY": "value"}, "writable": [dirs]}`: `tools` on `local_task` / `batch_start` (CLI `ldg task --tools '<json>'`), a `## Tools` section in a handoff plan (`path: <dir>`, `env: KEY=value`, `writable: <dir>` lines), or `~/.config/ldg/tools.json` for every task. `path` dirs go first on the worker's PATH; `env` is set for it; `writable` dirs join what the sandbox allows writing (otherwise only its working directory and temp dirs). ldg's own verify and prepare commands get the same PATH and env. Relative paths are relative to the task's directory. In handoff and batch runs, a directory missing from the worktree (ignored, such as `node_modules/.bin`) is taken from your checkout; a missing directory stops the task before a worker starts. The worker is told which programs it was given. Transcripts record env names, not values, so do not pass secrets. `writable` needs ldg's sandbox (all harnesses but `claude`).
-
-**Before an edit task starts**, ldg checks that the project's dependencies resolve offline in the worker's sandbox
-(Rust: `cargo metadata --offline` for this machine's target). If they don't, it fails within a second with the exact
-error and fix (`cargo fetch`). Workers see your real toolchain
-caches read-only (`CARGO_HOME`, `RUSTUP_HOME`, `GOMODCACHE`, offline mode on; `~/.cargo/credentials*` stays
-unreadable).
-
-**`local_status`**: health, model inventory, and running or recent local tasks.
-
-**`ldg proxy`** sits between a harness and its model server. Per request it logs how much of the
-previous prompt was kept unchanged (cache reuse), time to first byte, and reported usage. It can force thinking off (`--think-off`). It also works for a *frontier* session, if you opt in:
-
-```bash
-ldg proxy run --upstream https://api.anthropic.com -- claude   # frontier session; your login passes through, headers never logged
-ldg proxy run -- pi                                          # any tool on the local model (Ollama upstream by default)
-ldg claude --proxy [--think-off]                       # interactive Claude Code on the local model, via the proxy
-```
-
-`ldg proxy run` starts the proxy for the command's lifetime, sets `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`,
-`OLLAMA_HOST` and `CODEX_OSS_BASE_URL`, passes the exit code through, and prints an end summary, e.g.
-`2 requests, prefix kept 100% avg, first byte 0.7s avg, ... (81% of input read from cache)`. Logs go to
-`~/.local/state/ldg/proxy/`. Standalone: `ldg proxy serve --port 11435 [--upstream URL] [--log FILE]`.
-
-`LDG_PROXY_DUMP=<dir>` saves full request bodies for debugging (they contain the conversation).
-
-Every call can be logged to JSONL (`LOCAL_DELEGATE_LOG`) with model, seconds, turns and status.
-
-### Configuration (env)
-
-| Var | Default |
-|---|---|
-| `LOCAL_DELEGATE_MODEL` | `ld-coder` (the `smart` alias) |
-| `LOCAL_DELEGATE_FAST_MODEL` | `ld-fast` |
-| `LOCAL_DELEGATE_OLLAMA` | `http://localhost:11434` |
-| `LOCAL_DELEGATE_CLAUDE` | `claude` on PATH, else `~/.local/bin/claude` |
-| `LOCAL_DELEGATE_COMPACT` | `131072` (Claude Code auto-compact window for workers) |
-| `LOCAL_DELEGATE_LOG` | unset |
-
-## Results
-
-See [docs/benchmarks.md](docs/benchmarks.md).
-
-<!-- RESULTS -->
-| Alias | Model | Agentic tasks (hidden tests) | 7 tasks took | Prefill / decode |
-|---|---|---|---|---|
-| `ld-coder` | qwen3.6:35b-a3b-coding-nvfp4 (MoE, 3B active) | 6/7 | **11 min** | 2,386 / 100 tok/s |
-| `ld-handoff` | qwen3.8:27b-dflash2-nvfp4 (dense) | **7/7** | 29 min | 408 / 45 tok/s |
-
-Interactive delegation uses the fast model, since you review the diff anyway and a miss costs seconds; unattended handoffs use the model that got everything right.
-
-## Lessons learned
-
-1. **Prefer MLX tags on M5.** Qwen3.6-35B-A3B prefills at about 1,950 tok/s as `nvfp4` (MLX) versus about 1,350 tok/s as GGUF Q4_K_M. Prefill dominates agent loops: every turn re-sends context.
-2. **MoE over dense for agents.** A 3–5B-active MoE decodes at about 90 tok/s; dense 27–32B models hit about 35 tok/s here. Over 15–25 agent turns that is minutes per task.
-3. **Reuse an existing agent harness** instead of writing an agent loop. Claude Code (`claude --bare -p`) was the first choice: you get its tools, sandbox and compaction for free. With thinking off, pi matched it, so pi is now the default ([docs/harnesses.md](docs/harnesses.md)).
-4. **Watch the defaults.** Some Ollama tags ship `presence_penalty 1.5` (bad for code), Claude Code assumes a 1M context for unknown models (set `CLAUDE_CODE_AUTO_COMPACT_WINDOW`), changing `num_ctx` per request reloads the model, and a binary named `ld` would shadow the system linker.
-5. **Contain runaway generations.** Workers run with `CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000` and `API_TIMEOUT_MS=300000`, and every task has a wall-clock budget.
-6. **The supervisor must verify, and own the acceptance tests.** Local models still miss edge cases (e.g. nearest-rank percentile at p=0). Put the acceptance tests or the exact check in the task or plan.
-7. **Never execute prose.** Every model, and Opus too, writes sentences next to commands; the plan parser runs only fenced or `backticked` lines.
-8. **Under the OS sandbox, allow Bash outright.** Claude Code's own approval checks (e.g. for `VAR=x cmd`) become silent denials in headless mode. The sandbox is the real boundary.
-9. **Ollama ignores thinking budgets and `max_completion_tokens`.** Only "thinking off" works (`thinking: {type: disabled}` or `reasoning_effort: "none"`), and only `max_tokens` caps output. A harness that sends `max_completion_tokens` (pi, by default) runs uncapped.
-10. **Measure the harness, not only the model.** The same model scores differently depending on harness and thinking settings, and a missing `rg` binary in the sandbox silently broke pi's search tool. Use `ldg bench --harness … --repeat 3` and `ldg proxy` logs before trusting a single run.
-11. **Keep every transcript, with a grade.** `ldg transcripts --failed` plus the `analyze-delegations` skill turn real failures into tool fixes or worker rules.
-12. **Workers game the checks they can see.** Given an acceptance check, a worker sometimes satisfies the check rather than the task: it creates the file a check looks for, or deletes the code a narrow test doesn't cover. Check the whole suite, protect the files the checks depend on, and review diffs before merging.
-13. **One GPU, many sessions.** The GPU gate now queues local work across sessions.
+[CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
 
 ## License
 

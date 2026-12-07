@@ -24,7 +24,7 @@ Work from the local-delegate repo root. The harness is `ldg bench`.
 5. **Record:** add a row and a short note to `docs/benchmarks.md` (date, Ollama version, tag) and commit the
    results JSON.
 6. **Promote (only if it clearly wins):** `LD_SMART=<tag> scripts/setup.sh` re-points the `ld-coder` alias.
-   Also update the default in `scripts/setup.sh` and the recommendation in `README.md`.
+   Also update the default in `scripts/setup.sh` and the recommendation in `docs/benchmarks.md`.
 
 Adding a fixture: create `bench/tasks/<name>/{task.json,repo/,hidden/}`. `task.json` has `mode` (`edit`/`read`),
 `prompt`, and either `verify` (argv; it runs after `hidden/` is copied over the result) or `expect_all`

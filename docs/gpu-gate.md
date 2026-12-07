@@ -1,5 +1,21 @@
 # GPU gate: one queue for all local work on this Mac
 
+## Overview
+
+The GPU gate queues all local GPU work behind a machine-wide FIFO queue ([docs/gpu-gate.md](docs/gpu-gate.md)).
+
+**What is gated:** `local_task` (including handoff runs and batch tasks), `local_ask`, and `ldg bench` (exclusive, all
+slots). Each caller acquires a shared slot (default 1) or, for `bench`, all slots.
+
+**Waiting:** when all slots are busy, the caller queues and polls. `ldg status --gpu` shows the queue and holders. The
+limit is `gpu_wait_s` (default 3600 s); past it `local_task` returns `status=gpu_busy` and `local_ask` an error,
+both naming who holds the GPU. While waiting, progress messages say so: `local_task queued for the GPU 40s: 1 in
+line, behind "batch … T3" (running 4m)`.
+
+**Configuration:** see docs/gpu-gate.md for the gate's configuration.
+
+**Not gated:** sessions that talk to Ollama directly (`ldg claude`, `ldg proxy run`, other apps).
+
 Ollama serves 2 requests at once (`OLLAMA_NUM_PARALLEL=2`) with no coordination, so concurrent sessions contend for the GPU: worker turns go from 1–3 s to 20–40 s, and a third client queues invisibly. This makes benchmarks run while anything else is active worthless.
 
 **Goal.** Every piece of local GPU work started by ldg takes a slot from a machine-wide gate first. Waiting work is

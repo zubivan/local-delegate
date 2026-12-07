@@ -52,7 +52,7 @@ they are not run in CI and require GPU access.
 ## Running the tools
 
 To use `ldg` interactively (MCP server, `local_task`, batches, handoff) run Ollama with the
-models from *Quick start* in `README.md`.
+models from [docs/install.md](docs/install.md).
 
 ## Reporting issues
 
@@ -67,3 +67,20 @@ Open a GitHub issue. Include:
 
 By contributing, you license your contribution under both the Apache License, Version 2.0 and the
 MIT License (`LICENSE-APACHE`, `LICENSE-MIT`).
+
+## Releasing
+
+Each release ships one native tarball per platform (a Linux tarball is **not** cross-compiled from
+macOS: the TLS dependency `aws-lc` needs the target's C compiler). To make a release:
+
+```sh
+# 1. bump the version in Cargo.toml (the `[package]` `version`)
+# 2. tag it, then push the tag
+git tag vX.Y.Z
+git push origin vX.Y.Z
+```
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds on `macos-latest` and Linux runners,
+packages `ldg` with `README.md` and both `LICENSE` files into
+`ldg-<tag>-<target>.tar.gz` (with a `ldg-<tag>-<target>.tar.gz.sha256` beside it), and uploads both
+to the GitHub release. Users install from the tarball as shown in [docs/install.md](docs/install.md).

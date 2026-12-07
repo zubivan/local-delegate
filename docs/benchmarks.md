@@ -1,5 +1,17 @@
 # Benchmarks and model choice
 
+## Summary
+
+See [docs/benchmarks.md](docs/benchmarks.md).
+
+<!-- RESULTS -->
+| Alias | Model | Agentic tasks (hidden tests) | 7 tasks took | Prefill / decode |
+|---|---|---|---|---|
+| `ld-coder` | qwen3.6:35b-a3b-coding-nvfp4 (MoE, 3B active) | 6/7 | **11 min** | 2,386 / 100 tok/s |
+| `ld-handoff` | qwen3.8:27b-dflash2-nvfp4 (dense) | **7/7** | 29 min | 408 / 45 tok/s |
+
+Interactive delegation uses the fast model, since you review the diff anyway and a miss costs seconds; unattended handoffs use the model that got everything right.
+
 Hardware: **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26, Ollama 0.40.21** (MLX runner for `nvfp4`/`-mlx` tags, llama.cpp for GGUF). Numbers from `ldg bench` (`src/bench.rs`). Raw data in `bench/results/`. Each model ran alone on the GPU.
 
 ## Decision
