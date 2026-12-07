@@ -1,11 +1,76 @@
 | `docs/benchmarks.md` | Measurements and the model decision |
 | `docs/harnesses.md`, `scripts/setup-harnesses.sh` | Worker harness comparison (Claude Code, pi, opencode, qwen-code, Codex) and the pi setup || `ldg task "…" --cwd repo [--edit] [--harness spec]` | Agentic task: a sandboxed worker agent (pi by default, or headless Claude Code) driven by the local model |# local-delegate
 
-Let Claude (Opus, in Claude Code) **delegate work to a local model** running on this Mac's GPU: free,
+Let Claude (Opus, in Claude Code) **delegate work to a local model** running on your machine's GPU: free,
 private, and fast. The frontier model keeps planning, judgement and review; the local model does the
 grunt work such as bulk reading, mechanical edits, and making tests pass.
 
 Built and measured on an **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26, Ollama 0.40 (MLX backend)**.
+
+## Platforms
+
+ldg runs on **macOS** and **Linux** with the same features; the platform-specific bits are small and
+behind unit-tested helpers (`src/platform.rs`, `src/harness.rs`), so the macOS path is unchanged.
+
+- **Sandbox:** edit tasks run in an **OS sandbox**. On macOS that is **Seatbelt** (`sandbox-exec` with an
+  SBPL profile); on Linux it is **bubblewrap** (`bwrap`). Install it with your package manager (the package
+  is `bubblewrap`). Without a supported sandbox on Linux, the task fails with a clear message naming the
+  `bubblewrap` package.
+- **Network:** on macOS the sandbox blocks all outbound except localhost (Ollama). **On Linux the network
+  is not isolated** (workers reach Ollama on localhost, but the worker can also reach the wider network);
+  isolating it would need a proxy and is future work.
+- **Keep-awake:** detached runners (handoff, batches) stay awake with `caffeinate` on macOS and
+  `systemd-inhibit --what=idle:sleep` on Linux when it is on PATH, else the runner is started directly.
+- **Notifications:** end-of-run notifications use `osascript` on macOS and `notify-send` on Linux when
+  present, else nothing is shown.
+- **`setup.sh`** (`--server-env`) sets Ollama's keep-alive / parallelism: via `launchctl` on macOS, and
+  by **printing the systemd drop-in** (`/etc/systemd/system/ollama.service.d/ldg.conf`) to apply with
+  `sudo systemctl daemon-reload && sudo systemctl restart ollama` on Linux.
+
+### Building and testing on each platform
+
+On the machine itself (macOS or Linux):
+
+```sh
+cargo build --release      # must finish without warnings
+cargo test --release       # unit tests; hermetic: no network, no Ollama, no GPU
+cargo install --path .     # installs `ldg` (the MCP server and the runners use the installed binary)
+```
+
+Tests never touch `~/.local/state/ldg`, `~/.config` or `~/.claude`: their scratch files and the task logs or
+transcripts they produce go to `$TMPDIR/ldg-tests/<pid>/`, which the next test run clears. Platform-specific
+tests are compiled only on their OS (for example the Seatbelt profile tests run only on macOS).
+
+**Linux from a Mac.** Cross-compiling does not work (the TLS dependency `aws-lc` needs a Linux C compiler).
+Use Apple's [`container`](https://github.com/apple/container), which runs Linux images in lightweight VMs on
+Apple silicon:
+
+```sh
+brew install container
+container system start --enable-kernel-install    # once; starts the service and installs its Linux kernel
+
+# build and run the test suite on Linux (arm64); the target dir stays inside the container
+container run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/tmp/target \
+  docker.io/library/rust:latest sh -c 'cargo build --release && cargo test --release'
+```
+
+Any Linux host, VM or Docker works the same way (`docker run --rm -v "$PWD":/src -w /src -e
+CARGO_TARGET_DIR=/tmp/target rust:latest cargo test --release`). Because ldg runs `verify` commands itself,
+outside the worker sandbox, a handoff plan or batch can use the container command as its Linux check.
+
+**The Linux sandbox needs a real Linux host or VM.** Inside these containers bubblewrap cannot create the
+namespaces it needs (`bwrap: Creating new namespace failed: Operation not permitted`), so `ldg sandbox` and
+sandboxed edit tasks fail there, by design rather than running unsandboxed. Check it on a Linux machine with
+user namespaces enabled:
+
+```sh
+sudo apt install bubblewrap            # or: sudo dnf install bubblewrap
+ldg sandbox --cwd /tmp/w -- sh -c 'touch /tmp/w/ok && echo cwd writable; touch /etc/x || echo root read-only'
+```
+
+Running the tools themselves (MCP server, `local_task`, batches, handoff) needs Ollama with the models from
+*Quick start* on the same machine: on Linux start it with `ollama serve` or `systemctl start ollama`, and apply
+the server settings that `scripts/setup.sh --server-env` prints.
 
 ```
             ┌──────────── Claude Code (Opus) ────────────┐
@@ -14,7 +79,7 @@ Built and measured on an **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26,
           local_ask│ (MCP)        local_task│ (MCP)
                    ▼                        ▼
         ldg reads files itself   worker agent: pi (default) or claude --bare -p
-        → one /api/chat call       OS sandbox, no network, no credentials
+        → one /api/chat call       OS sandbox, no credentials
                    │                        │  read/grep/find/edit/bash
                    └──────────┬─────────────┘
                               ▼
@@ -69,11 +134,11 @@ session, try: *"use local_task to find where we parse config and list every key"
 
 ```
  Opus session ──(guard: ctx 85% / 5h-limit 90%)──► writes .ldg/plan.md ──► handoff_start
-                                                                               │ detached, caffeinated
+                                                                               │ detached, kept awake
                                                                                ▼
    worktree ~/.local/state/ldg/worktrees/<repo>-<id>, branch ldg/<id> (snapshot incl. uncommitted work)
    for each task: sandboxed local_task → verify → (restore last passing snapshot | retry once) → commit → journal
-                                                                               │ macOS notification
+                                                                               │ notification (end of run)
  next Opus session ◄──(SessionStart hook: "handoff awaits review")─────────────┘
    handoff_status → review diff → fix → git merge --squash ldg/<id> → handoff_done
 ```
@@ -103,7 +168,7 @@ batch_start  cwd="/abs/repo"  context="shared project notes"
              tasks=[{id:"parse", task:"...", verify:["python3 -m unittest -q tests.test_parse"]}, ...]
 ```
 
-* It returns at once. A detached runner (`caffeinate`, survives the session) works through the queue, one task at a time
+* It returns at once. A detached runner (kept awake: `caffeinate` on macOS, `systemd-inhibit` on Linux) survives the session and works through the queue, one task at a time
   by default (`concurrency` up to 4, unmeasured: one GPU). Tasks also pass the machine-wide GPU gate, so more than `LDG_GPU_SLOTS`
   tasks at once only adds waiting workers; `batch_status` shows such tasks as waiting for the GPU.
 * **Isolation:** every task starts from the same snapshot of the repo (uncommitted work included, build artifacts
@@ -160,10 +225,13 @@ Claude Code's pass rate in a third to half the time ([docs/harnesses.md](docs/ha
 Either way there is no home-grown agent loop to maintain.
 - **read** (default): read and search tools only. Claude Code also gets the shell command prefixes from
   `allow_commands`; pi gets a shell when `allow_commands` is set, with `cwd` kept read-only by the OS sandbox.
-- **edit**: edit/write, plus *any* shell command inside an **OS sandbox** (Seatbelt): Claude Code's own, or ldg's
-  profile for pi. Writes are confined to `cwd` and there is no network.
+- **edit**: edit/write, plus *any* shell command inside an **OS sandbox** (Seatbelt on macOS, bubblewrap
+  on Linux — see *Platforms*): Claude Code's own, or ldg's
+  profile for pi. Writes are confined to `cwd`. macOS blocks all network except localhost; on Linux the
+  network is not isolated (workers reach Ollama on localhost).
 - It returns the worker's final report plus `git status` and diffstat.
-- Safety: pi runs under ldg's Seatbelt profile with a cleared environment, a private home and no access to credential
+- Safety: pi runs under ldg's OS-sandbox profile (Seatbelt on macOS, bubblewrap on Linux) with a cleared
+  environment, a private home and no access to credential
   stores. Claude Code runs in `--bare` mode: hooks, plugins and CLAUDE.md are skipped and the keychain is never read, so
   no Anthropic credentials are sent to the local server. Web tools and nested subagents are disabled.
 
@@ -219,7 +287,8 @@ default turn limit is 40 (`Turns: N` under the plan title). `handoff_status` sho
 
 **ldg adds no tools; it states the limits.** Workers have only what is installed on the machine and what the project
 provides (renderers, converters, test runners). `local_status` lists the limits: which models see images and which
-formats (png/jpg/gif/webp/bmp; SVG or PDF only as text), the sandbox, no network. Before a task with `verify` starts,
+formats (png/jpg/gif/webp/bmp; SVG or PDF only as text), the sandbox, and the network (blocked except localhost
+on macOS; not isolated on Linux — see *Platforms*). Before a task with `verify` starts,
 ldg checks that the programs those commands need exist, and fails at once if not; handoff and batch starts warn.
 
 **Providing tools to the sandbox.** The caller hands workers what they need, as

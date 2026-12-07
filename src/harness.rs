@@ -1,17 +1,22 @@
 //! Alternative worker harnesses for `local_task`: pi, opencode, qwen-code and Codex, next to the default
 //! Claude Code (`claude --bare -p`, see delegate.rs).
 //!
-//! Every non-Claude harness runs under the same macOS Seatbelt profile (`sandbox-exec`), because pi and
-//! opencode have no sandbox of their own and comparisons need identical confinement:
+//! Every non-Claude harness runs under an OS sandbox, because pi and opencode have no sandbox of their own
+//! and comparisons need identical confinement:
 //! * writes only to the task directory (edit mode) and to the harness's private home under
 //!   `~/.local/state/ldg/hhome/<harness>` (its config, caches and TMPDIR);
-//! * network only to localhost (Ollama): no DNS either. Careful: `(allow network* (local ip "localhost:*"))`
-//!   together with the mDNSResponder socket lets ordinary outbound connections through (measured), so
-//!   outbound is matched on the *remote* address only;
 //! * reads of credential stores (~/.ssh, ~/.aws, keychains, ...) denied;
 //! * a clean environment: nothing from the parent except PATH/locale/user, so no API keys leak.
 //!
-//! The harness's own sandbox is disabled (Seatbelt profiles cannot nest).
+//! macOS uses Seatbelt (`/usr/bin/sandbox-exec -p <profile>`): the profile denies all writes except cwd/home/extra
+//! dirs and all reads of the secret stores, and permits network only to localhost (Ollama). Outbound is matched
+//! on the *remote* address only, because `(allow network* (local ip "localhost:*"))` together with the mDNSResponder
+//! socket lets ordinary outbound connections through (measured). The harness's own sandbox is disabled (Seatbelt
+//! profiles cannot nest).
+//!
+//! Linux uses bubblewrap (`bwrap`): root is read-only (`--ro-bind / /`), with `/dev` and `/proc` and a private
+//! `/tmp`, cwd (edit mode) and the home/extra writable dirs bound writable, and each secret dir hidden with
+//! `--tmpfs`. Network is *not* isolated on Linux (workers reach Ollama on localhost; isolating it needs a proxy).
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -102,23 +107,17 @@ fn sbpl_str(p: &Path) -> String {
 /// macOS frameworks some tools use (e.g. ImageIO behind `sips`) write scratch files directly in the per-user
 /// system temp dir, which TMPDIR does not redirect. Allow files at its top level only: its subdirectories hold other apps' state.
 fn user_tmp_rule() -> String {
-    let t = Command::new("getconf").arg("DARWIN_USER_TEMP_DIR").output().ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_end_matches('/').to_string()).unwrap_or_default();
-    if t.is_empty() {
-        return String::new();
-    }
-    let real = std::fs::canonicalize(&t).map(|p| p.to_string_lossy().into_owned()).unwrap_or(t);
+    let Some(t) = crate::platform::user_tmp_dir() else { return String::new(); };
+    let real = std::fs::canonicalize(&t).map(|p| p.to_string_lossy().into_owned()).unwrap_or(t.to_string_lossy().into_owned());
     let rx: String = real.chars().map(|c| if c.is_ascii_alphanumeric() || c == '/' { c.to_string() } else { format!("\\{c}") }).collect();
     format!("\n  (regex #\"^{rx}/[^/]+$\")")
 }
 
 pub fn profile(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf]) -> String {
     let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let secrets = [".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", ".docker", ".kube", "Library/Keychains",
-                   ".claude", ".claude.json", ".cargo/credentials", ".cargo/credentials.toml", ".codex", ".pi", ".qwen", ".config/opencode", ".local/share/opencode"];
+    let secrets = secret_paths(&real_home);
     let mut deny_read = String::new();
-    for s in secrets {
-        let p = real_home.join(s);
+    for p in &secrets {
         deny_read += &format!("  (subpath \"{}\")\n", sbpl_str(&p));
     }
     format!(
@@ -142,6 +141,54 @@ pub fn profile(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf]) -> Str
             .collect::<String>(),
         user_tmp = user_tmp_rule(),
     )
+}
+
+/// The absolute paths of the credential stores the sandbox keeps unreadable, joined onto `home`.
+/// Shared by the Seatbelt profile (deny-read) and the bubblewrap args (`--tmpfs`), so the two
+/// platforms hide the same stores.
+fn secret_paths(home: &Path) -> Vec<PathBuf> {
+    [".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", ".docker", ".kube", "Library/Keychains",
+     ".claude", ".claude.json", ".cargo/credentials", ".cargo/credentials.toml", ".codex", ".pi", ".qwen", ".config/opencode", ".local/share/opencode"]
+        .into_iter().map(|s| home.join(s)).collect()
+}
+
+/// The bubblewrap argv (ending with `--`, so the wrapped command follows) that confines a worker on Linux:
+/// root read-only, with `/dev`, `/proc` and a private `/tmp`, the cwd (edit mode only), the private home and
+/// every extra writable dir bound writable, and each secret dir hidden (`--tmpfs`, so credential stores are
+/// unreadable). Network is shared (not isolated): workers reach Ollama on localhost.
+pub fn bwrap_args(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf], secrets: &[PathBuf]) -> Vec<String> {
+    let mut v = vec![
+        "--ro-bind".into(), "/".into(), "/".into(),
+        "--dev".into(), "/dev".into(),
+        "--proc".into(), "/proc".into(),
+        "--tmpfs".into(), "/tmp".into(),
+        "--die-with-parent".into(),
+    ];
+    if edit {
+        v.extend(["--bind".into(), cwd.to_string_lossy().into_owned(), cwd.to_string_lossy().into_owned()]);
+    }
+    v.extend(["--bind".into(), home.to_string_lossy().into_owned(), home.to_string_lossy().into_owned()]);
+    for p in writable {
+        let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        v.extend(["--bind".into(), real.to_string_lossy().into_owned(), real.to_string_lossy().into_owned()]);
+    }
+    for s in secrets {
+        // a directory is hidden under an empty tmpfs; a file (.netrc, .claude.json) under /dev/null
+        if s.is_file() {
+            v.extend(["--ro-bind".into(), "/dev/null".into(), s.to_string_lossy().into_owned()]);
+        } else {
+            v.extend(["--tmpfs".into(), s.to_string_lossy().into_owned()]);
+        }
+    }
+    v.push("--".into());
+    v
+}
+
+/// Whether a `bwrap` binary is on the current PATH. Pure over PATH lookup, so the platform choice in
+/// `sandboxed`/`command` can be reasoned about without spawning on every OS.
+fn bwrap_available() -> bool {
+    let path = match std::env::var_os("PATH") { Some(p) => p, None => return false };
+    std::env::split_paths(&path).any(|d| d.join("bwrap").is_file())
 }
 
 /// Whether Ollama reports the "vision" capability for `model`.
@@ -266,9 +313,18 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
         other => bail!("unknown harness {other} (one of {})", HARNESSES.join(", ")),
     };
 
-    let mut cmd = Command::new("/usr/bin/sandbox-exec");
-    cmd.arg("-p").arg(profile(s.cwd, &home, s.edit, &s.tools.writable)).arg(&bin).args(&args)
-        .current_dir(s.cwd)
+    let prog = bin.to_string_lossy().into_owned();
+    let cmd = sandbox_command(
+        s.cwd,
+        &home,
+        s.edit,
+        &s.tools.writable,
+        &prog,
+        &args,
+    )
+    .context("sandboxing this harness needs a supported OS sandbox; on Linux install the `bubblewrap` package")?;
+    let mut cmd = cmd;
+    cmd.current_dir(s.cwd)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     worker_env(&mut cmd, &home, &tmp);
     cmd.env("OPENCODE_CONFIG", home.join("opencode.json"))
@@ -346,13 +402,50 @@ pub fn sandboxed(home_name: &str, cwd: &Path, edit: bool, argv: &[String]) -> Re
     let cwd = cwd.canonicalize()?;
     let (prog, rest) = argv.split_first().context("no command given")?;
     let tools = crate::tools::Tools::for_task(&Value::Null, &cwd)?; // the machine-wide tools.json
-    let mut cmd = Command::new("/usr/bin/sandbox-exec");
-    cmd.arg("-p").arg(profile(&cwd, &home, edit, &tools.writable)).arg(prog).args(rest).current_dir(&cwd);
+    let mut cmd = sandbox_command(
+        &cwd,
+        &home,
+        edit,
+        &tools.writable,
+        prog,
+        rest,
+    )
+    .context("sandboxing needs a supported OS sandbox; on Linux install the `bubblewrap` package")?;
     worker_env(&mut cmd, &home, &home.join("tmp")); // exactly what workers get
     cmd.env("PATH", tools.path_var(&std::env::var("PATH").unwrap_or_default()));
     for (k, v) in &tools.env {
         cmd.env(k, v);
     }
+    Ok(cmd)
+}
+
+/// Build the OS sandbox command wrapping `prog` + `args` with cwd, home and writable dirs. macOS uses
+/// Seatbelt (`/usr/bin/sandbox-exec -p <profile>`); Linux uses bubblewrap (`bwrap`, failing clearly if
+/// the `bubblewrap` package is not installed). The wrapped command's own stdio and current_dir are set by
+/// the caller. The private home's secret stores are kept unreadable on both platforms (Seatbelt deny-read
+/// vs. bubblewrap `--tmpfs`), via the shared `secret_paths` list.
+fn sandbox_command(
+    cwd: &Path,
+    home: &Path,
+    edit: bool,
+    writable: &[PathBuf],
+    prog: &str,
+    args: &[String],
+) -> Result<Command> {
+    let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let mut cmd = Command::new(if cfg!(target_os = "macos") { "/usr/bin/sandbox-exec" } else { "bwrap" });
+    if cfg!(target_os = "macos") {
+        cmd.arg("-p").arg(profile(cwd, home, edit, writable));
+    } else {
+        anyhow::ensure!(
+            bwrap_available(),
+            "bubblewrap (the `bwrap` binary) is not on PATH; install the `bubblewrap` package"
+        );
+        // only existing ones: bwrap cannot create mount points on the read-only root
+        let secrets: Vec<PathBuf> = secret_paths(&real_home).into_iter().filter(|p| p.exists()).collect();
+        cmd.args(bwrap_args(cwd, home, edit, writable, &secrets));
+    }
+    cmd.arg(prog).args(args).current_dir(cwd);
     Ok(cmd)
 }
 
@@ -521,6 +614,7 @@ pub fn parse(harness: &str, stdout: &str, home: &Path) -> Parsed {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn profile_confines_writes() {
         let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), true, &[PathBuf::from("/c/cache")]);
@@ -621,8 +715,8 @@ mod tests {
         assert!(!valid_spec(""));
     }
 
-    // ── sbpl_str tests ───────────────────────────────────────────────
-
+    // ── sbpl_str tests (Seatbelt profile string escaping; macOS only) ──
+    #[cfg(target_os = "macos")]
     #[test]
     fn sbpl_str_escapes_backslashes() {
         let p = Path::new(r"C:\Users\test");
@@ -630,6 +724,7 @@ mod tests {
         assert!(s.contains("\\\\"), "backslashes should be doubled, got: {}", s);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn sbpl_str_escapes_quotes() {
         let p = Path::new(r#"path/with"quotes""#);
@@ -637,6 +732,7 @@ mod tests {
         assert!(s.contains(r#"\""#), "quotes should be escaped, got: {}", s);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn sbpl_str_empty_path() {
         let p = Path::new("");
@@ -644,6 +740,7 @@ mod tests {
         assert_eq!(s, "");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn sbpl_str_normal_path() {
         let p = Path::new("/normal/path");
@@ -651,6 +748,7 @@ mod tests {
         assert_eq!(s, "/normal/path");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn sbpl_str_mixed_escapes() {
         let p = Path::new(r#"path\with"both""#);
@@ -660,8 +758,8 @@ mod tests {
         assert!(s.contains(r#"\""#), "quotes should be escaped, got: {}", s);
     }
 
-    // ── profile tests ────────────────────────────────────────────────
-
+    // ── profile tests (Seatbelt SBPL profile; macOS only) ──
+    #[cfg(target_os = "macos")]
     #[test]
     fn profile_with_spaces_in_path() {
         let p = profile(
@@ -674,6 +772,7 @@ mod tests {
         assert!(p.contains("(subpath"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn profile_with_quotes_in_path() {
         let p = profile(
@@ -686,18 +785,21 @@ mod tests {
         assert!(p.contains(r#"\""#));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn profile_edit_false_excludes_cwd_rule() {
         let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[]);
         assert!(!p.contains("(subpath \"/w/repo\")"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn profile_edit_true_includes_cwd_rule() {
         let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), true, &[]);
         assert!(p.contains("(subpath \"/w/repo\")"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn profile_deny_secrets() {
         let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[]);
@@ -705,6 +807,7 @@ mod tests {
         assert!(p.contains(".ssh") || p.contains(".aws") || p.contains(".gnupg"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn profile_network_rules() {
         let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[]);
@@ -713,12 +816,14 @@ mod tests {
         assert!(p.contains("localhost"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn profile_version_header() {
         let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[]);
         assert!(p.starts_with("(version 1)"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn profile_writable_paths() {
         let tmp = std::env::temp_dir().join(format!("ldg-test-profile-writable-{}", std::process::id()));
@@ -1145,5 +1250,16 @@ some text
         let p = parse("qwen", out, Path::new("/nonexistent"));
         // "b" is the last result
         assert_eq!(p.result, "b");
+    }
+
+    #[test]
+    fn bwrap_hides_secret_files_under_dev_null_and_dirs_under_tmpfs() {
+        let d = crate::test_dir("harness-bwrap-secrets");
+        std::fs::write(d.join(".netrc"), "x").unwrap();
+        std::fs::create_dir_all(d.join(".ssh")).unwrap();
+        let a = bwrap_args(Path::new("/w"), Path::new("/h"), true, &[], &[d.join(".netrc"), d.join(".ssh")]);
+        let j = a.join(" ");
+        assert!(j.contains(&format!("--ro-bind /dev/null {}", d.join(".netrc").display())), "{j}");
+        assert!(j.contains(&format!("--tmpfs {}", d.join(".ssh").display())), "{j}");
     }
 }

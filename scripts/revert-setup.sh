@@ -25,6 +25,7 @@ say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 run() { if [[ $DRY == 1 ]]; then echo "   would run: $*"; else "$@"; fi; }
 before() { [[ "$(cat "$SNAP/$1" 2>/dev/null)" == yes ]]; }
 say "reverting with snapshot $SNAP"
+OS=$(uname -s)
 
 LD="$HOME/.cargo/bin/ldg"; [[ -x "$LD" ]] || LD="$ROOT/target/release/ldg"
 if [[ -x "$LD" ]]; then
@@ -51,12 +52,17 @@ for l in "$HOME"/.claude/skills/*; do
 done
 
 if grep -qx -- --server-env "$SNAP/flags" 2>/dev/null; then
-  say "restoring the Ollama launchctl env"
-  while IFS='=' read -r k v; do
-    if [[ -z "$v" ]]; then run launchctl unsetenv "$k"; else run launchctl setenv "$k" "$v"; fi
-    echo "   $k=${v:-<unset>}"
-  done < "$SNAP/launchctl.env"
-  if [[ $DRY == 0 ]]; then osascript -e 'quit app "Ollama"' 2>/dev/null || true; sleep 2; open -a Ollama; fi
+  if [[ $OS == Darwin ]]; then
+    say "restoring the Ollama launchctl env"
+    while IFS='=' read -r k v; do
+      if [[ -z "$v" ]]; then run launchctl unsetenv "$k"; else run launchctl setenv "$k" "$v"; fi
+      echo "   $k=${v:-<unset>}"
+    done < "$SNAP/launchctl.env"
+    if [[ $DRY == 0 ]]; then osascript -e 'quit app "Ollama"' 2>/dev/null || true; sleep 2; open -a Ollama; fi
+  else
+    say "Ollama server env was set via a systemd drop-in"
+    say "remove it with:  sudo rm /etc/systemd/system/ollama.service.d/ldg.conf && sudo systemctl daemon-reload && sudo systemctl restart ollama"
+  fi
 fi
 
 say "removing ld-* aliases created by setup"

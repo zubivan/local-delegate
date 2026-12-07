@@ -426,8 +426,11 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
     let exe = std::env::current_exe()?;
     let log = std::fs::File::create(run.join("run.log"))?;
     use std::os::unix::process::CommandExt;
-    let mut c = Command::new("caffeinate"); // keep the Mac awake while the run is in progress
-    c.arg("-i").arg(&exe).args(["handoff", "run"]).arg(&run)
+    let argv = crate::platform::keep_awake(&exe, &["handoff".into(), "run".into(), run.to_string_lossy().into_owned()], "handoff");
+    // argv is the full keep-awake argv: `caffeinate -i <ldg> handoff run <run>` on macOS, or
+    // `systemd-inhibit ... <ldg> handoff run <run>` on Linux. Rebuild the command from it.
+    let mut c = Command::new(&argv[0]);
+    c.args(&argv[1..])
         .current_dir(&repo)
         .stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log)
         .process_group(0); // own group: survives the Claude session, killable as a unit
@@ -513,9 +516,9 @@ fn journal(run: &Path, s: &str) {
 }
 
 pub(crate) fn notify(msg: &str) {
-    let _ = Command::new("osascript")
-        .args(["-e", &format!("display notification {:?} with title \"ldg handoff\"", msg)])
-        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if let Some(argv) = crate::platform::notify_cmd("ldg handoff", msg) {
+        let _ = Command::new(&argv[0]).args(&argv[1..]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
 }
 
 pub fn run_plan(cfg: &Config, run: &Path) -> Result<()> {

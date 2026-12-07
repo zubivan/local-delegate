@@ -442,9 +442,9 @@ fn run_worker(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutcome
     let guidance = format!(
         "You are a delegated worker running on a local model. A supervising agent reads ONLY your final \
 message, so make it a complete, self-contained report: what you found or changed (file paths, line \
-numbers), how you verified it, and anything you could not do. Stay strictly within the task. {}This machine runs macOS: command-line tools are \
-the BSD versions (no GNU-only flags such as `cat -A`, `sed -i` needs `''`, `grep -P` is missing). {}{}{}",
+numbers), how you verified it, and anything you could not do. Stay strictly within the task. {}{}{}{}{}",
         crate::question::guidance(a["questions"].as_bool().unwrap_or(false)),
+        crate::platform::tools_note(),
         if edit {
             "You may edit files under the working directory. Check your work before finishing: run the task's \
 acceptance commands, or the project's tests or build, or inspect the result. Shell commands run in a sandbox: writes outside the working directory and network \
@@ -758,10 +758,10 @@ fn limits(cfg: &Config) -> String {
         format!("sees {}", crate::files::IMAGE_EXTS.join("/"))
     } else { "no images".into() };
     format!("limits of delegated work:\n  images: smart {} · fast {} · handoff {}; other formats (SVG, PDF) only as text: convert them with your own tools\n  edit tasks run sandboxed: writes only under cwd and temp dirs, no network (fetch dependencies first; edit tasks \
-check this before starting)\n  tools: what is installed on this Mac (BSD command-line tools) plus what you provide: `tools` on local_task / \
+check this before starting)\n  tools: what is installed on {} ({} command-line tools) plus what you provide: `tools` on local_task / \
 batch_start, `## Tools` in a handoff plan, or {} for every task (path, env, writable). ldg checks that verify \
 commands' programs exist before starting.\n{}",
-            sees(&cfg.model), sees(&cfg.fast_model), sees(&cfg.handoff_model), crate::tools::config_path().display(),
+            sees(&cfg.model), sees(&cfg.fast_model), sees(&cfg.handoff_model), crate::platform::machine_name(), crate::platform::tool_flavor(), crate::tools::config_path().display(),
             match crate::tools::Tools::for_task(&Value::Null, Path::new("/")) {
                 Err(e) => format!("  provided for every task: unreadable: {e:#}\n"),
                 Ok(t) if t.is_empty() => String::new(),
@@ -813,7 +813,7 @@ fn shell_parts(c: &str) -> Vec<String> {
 pub fn status(cfg: &Config) -> Result<String> {
     let ol = Ollama::new(&cfg.ollama, Duration::from_secs(5));
     let ver = ol.get("/api/version").map_err(|e| {
-        anyhow::anyhow!("Ollama unreachable at {}: {e}. Start it with `open -a Ollama`.", cfg.ollama)
+        anyhow::anyhow!("Ollama unreachable at {}: {e}. {}", cfg.ollama, crate::platform::ollama_start_hint())
     })?;
     let tags = ol.get("/api/tags")?;
     let ps = ol.get("/api/ps")?;

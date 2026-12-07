@@ -23,12 +23,19 @@ done
 
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 
+# Platform split: macOS uses launchctl + Ollama.app; Linux uses systemd + the `ollama serve` CLI.
+OS=$(uname -s)
+
 # Snapshot what this run may change, so scripts/revert-setup.sh can put it back exactly.
 SNAP="$HOME/.local/state/ldg/setup-snapshots/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$SNAP"
-for k in OLLAMA_KEEP_ALIVE OLLAMA_MAX_LOADED_MODELS OLLAMA_NUM_PARALLEL; do
-  printf '%s=%s\n' "$k" "$(launchctl getenv "$k" || true)" >> "$SNAP/launchctl.env"
-done
+if [[ $OS == Darwin ]]; then
+  for k in OLLAMA_KEEP_ALIVE OLLAMA_MAX_LOADED_MODELS OLLAMA_NUM_PARALLEL; do
+    printf '%s=%s\n' "$k" "$(launchctl getenv "$k" || true)" >> "$SNAP/launchctl.env"
+  done
+else
+  : > "$SNAP/launchctl.env"
+fi
 (cd / && claude mcp get local-delegate >/dev/null 2>&1) && echo yes > "$SNAP/mcp-registered" || echo no > "$SNAP/mcp-registered"
 ls -1 "$HOME/.claude/skills" 2>/dev/null > "$SNAP/skills.txt" || true
 [[ -e "$HOME/.cargo/bin/ldg" ]] && echo yes > "$SNAP/ldg-installed" || echo no > "$SNAP/ldg-installed"
@@ -37,25 +44,66 @@ ollama list 2>/dev/null | awk 'NR>1{print $1}' > "$SNAP/models.txt" || true
 printf '%s\n' "$@" > "$SNAP/flags"
 say "snapshot of the current state: $SNAP (undo with scripts/revert-setup.sh)"
 
-command -v ollama >/dev/null || { echo "Install Ollama first: brew install --cask ollama"; exit 1; }
-curl -sf localhost:11434/api/version >/dev/null || { say "starting Ollama"; open -a Ollama; sleep 5; }
+if [[ $OS == Darwin ]]; then
+  command -v ollama >/dev/null || { echo "Install Ollama first: brew install --cask ollama"; exit 1; }
+  curl -sf localhost:11434/api/version >/dev/null || { say "starting Ollama"; open -a Ollama; sleep 5; }
+else
+  command -v ollama >/dev/null || { echo "Install Ollama first: https://ollama.com/download"; exit 1; }
+  if curl -sf localhost:11434/api/version >/dev/null; then
+    : # already running
+  elif command -v systemctl >/dev/null && systemctl status ollama >/dev/null 2>&1; then
+    say "starting Ollama"; systemctl start ollama || true; sleep 5
+  elif command -v nohup >/dev/null; then
+    say "starting Ollama in the background"; nohup ollama serve >/dev/null 2>&1 & sleep 5
+  else
+    say "start Ollama yourself"; echo "   run:  ollama serve   (or:  systemctl start ollama)"
+  fi
+fi
 ver=$(curl -s localhost:11434/api/version | sed -E 's/.*"([0-9.]+)".*/\1/')
 say "ollama $ver (MLX models need >= 0.19)"
 
 say "building ldg"
 mkdir -p "$HOME/.local/state"
 cargo install --path "$ROOT" --locked --quiet
+
+if [[ $OS != Darwin ]]; then
+  # The Linux sandbox is bubblewrap: workers can't be confined without it.
+  if command -v bwrap >/dev/null 2>&1; then
+    say "sandbox: bwrap found (bubblewrap is installed)"
+  else
+    say "sandbox: bwrap not found"
+    if command -v apt >/dev/null 2>&1; then
+      echo "   install it with:  apt install bubblewrap"
+    elif command -v dnf >/dev/null 2>&1; then
+      echo "   install it with:  dnf install bubblewrap"
+    else
+      echo "   install the bubblewrap package (provides the bwrap binary)"
+    fi
+  fi
+fi
 LD="$HOME/.cargo/bin/ldg"
 
 if [[ $SERVER_ENV == 1 ]]; then
-  say "setting Ollama server env (launchctl; persists until reboot, re-run after reboot)"
-  # Keep the model warm: cold loads cost ~5-10s per delegation.
-  launchctl setenv OLLAMA_KEEP_ALIVE 30m
-  # Never hold two ~24 GB models at once on a 48 GB machine.
-  launchctl setenv OLLAMA_MAX_LOADED_MODELS 1
-  # Two parallel delegations share one loaded model (each gets its own KV slot).
-  launchctl setenv OLLAMA_NUM_PARALLEL 2
-  osascript -e 'quit app "Ollama"' 2>/dev/null || true; sleep 2; open -a Ollama; sleep 5
+  if [[ $OS == Darwin ]]; then
+    say "setting Ollama server env (launchctl; persists until reboot, re-run after reboot)"
+    # Keep the model warm: cold loads cost ~5-10s per delegation.
+    launchctl setenv OLLAMA_KEEP_ALIVE 30m
+    # Never hold two ~24 GB models at once on a 48 GB machine.
+    launchctl setenv OLLAMA_MAX_LOADED_MODELS 1
+    # Two parallel delegations share one loaded model (each gets its own KV slot).
+    launchctl setenv OLLAMA_NUM_PARALLEL 2
+    osascript -e 'quit app "Ollama"' 2>/dev/null || true; sleep 2; open -a Ollama; sleep 5
+  else
+    say "Ollama server env via a systemd drop-in (no sudo run here)"
+    say "create /etc/systemd/system/ollama.service.d/ldg.conf with:"
+    cat <<'EOF'
+[Service]
+Environment=OLLAMA_KEEP_ALIVE=30m
+Environment=OLLAMA_MAX_LOADED_MODELS=1
+Environment=OLLAMA_NUM_PARALLEL=2
+EOF
+    say "then apply it with:  sudo systemctl daemon-reload && sudo systemctl restart ollama"
+  fi
 fi
 
 for m in $(printf '%s\n' "$SMART" "$FAST" "$HANDOFF" | sort -u); do

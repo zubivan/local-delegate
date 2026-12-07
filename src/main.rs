@@ -14,6 +14,7 @@ mod batch;
 mod gpu;
 mod progress;
 mod question;
+mod platform;
 
 /// Scratch directory for a test: `$TMPDIR/ldg-tests/<pid>/<name>`, empty. Directories of test processes that have
 /// ended are removed on first use, so tests that don't clean up after themselves leave nothing behind for long.

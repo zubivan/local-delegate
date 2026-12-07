@@ -100,8 +100,11 @@ pub fn start(cfg: &Config, spec: &Value) -> Result<String> {
     let exe = std::env::current_exe()?;
     let log = std::fs::File::create(dir.join("run.log"))?;
     use std::os::unix::process::CommandExt;
-    let mut c = Command::new("caffeinate"); // keep the Mac awake while the batch runs
-    c.arg("-i").arg(&exe).args(["batch", "run"]).arg(&dir).current_dir(&repo)
+    let argv = crate::platform::keep_awake(&exe, &["batch".into(), "run".into(), dir.to_string_lossy().into_owned()], "batch");
+    // argv is the full keep-awake argv: `caffeinate -i <ldg> batch run <dir>` on macOS, or
+    // `systemd-inhibit ... <ldg> batch run <dir>` on Linux. Rebuild the command from it.
+    let mut c = Command::new(&argv[0]);
+    c.args(&argv[1..]).current_dir(&repo)
         .stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log)
         .process_group(0); // survives the Claude session; stoppable as a unit
     let child = c.spawn().context("spawning batch runner")?;
