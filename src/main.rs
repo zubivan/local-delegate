@@ -54,8 +54,12 @@ struct Cli {
 enum Cmd {
     /// Run the MCP server on stdio (register with `claude mcp add`).
     Mcp,
-    /// Show Ollama status, models and aliases.
-    Status,
+    /// Show Ollama status, models and aliases (--gpu: the machine-wide GPU gate instead).
+    Status {
+        /// Show the GPU gate: who holds it and who is waiting
+        #[arg(long)]
+        gpu: bool,
+    },
     /// One-shot prompt to the local model; files are attached server-side.
     Ask {
         prompt: String,
@@ -116,7 +120,8 @@ enum Cmd {
         #[arg(long)]
         answer: Option<String>,
     },
-    /// Run a command under the Seatbelt profile used for non-Claude harnesses: writes only to --cwd
+    /// Run a command in the OS sandbox used for non-Claude harnesses (Seatbelt on macOS, bubblewrap on
+    /// Linux): writes only to --cwd
     /// (and ldg's private dir), network only to localhost, credential stores unreadable.
     Sandbox {
         #[arg(long, default_value = ".")]
@@ -127,18 +132,10 @@ enum Cmd {
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
     },
-    /// Logging/rewriting proxy between a harness and Ollama (prefix reuse, time to first byte; --think-off).
+    /// Logging/rewriting proxy between a harness and its model server: `serve` one, or `run` a command through it.
     Proxy {
-        #[arg(long, default_value_t = 11435)]
-        port: u16,
-        #[arg(long)]
-        think_off: bool,
-        /// JSONL log of model requests
-        #[arg(long)]
-        log: Option<PathBuf>,
-        /// Upstream base URL (default: the Ollama URL). https://api.anthropic.com observes a frontier session.
-        #[arg(long)]
-        upstream: Option<String>,
+        #[command(subcommand)]
+        cmd: ProxyCmd,
     },
     /// Launch interactive Claude Code on the local model (args after -- go to claude).
     Claude {
@@ -153,21 +150,6 @@ enum Cmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Run any command with its model traffic routed through ldg's proxy (sets ANTHROPIC_BASE_URL,
-    /// OPENAI_BASE_URL, OLLAMA_HOST, CODEX_OSS_BASE_URL); prints a summary when it exits.
-    /// Example: ldg run --upstream https://api.anthropic.com -- claude
-    Run {
-        /// Upstream base URL (default: the Ollama URL)
-        #[arg(long)]
-        upstream: Option<String>,
-        #[arg(long)]
-        think_off: bool,
-        /// JSONL log (default: ~/.local/state/ldg/proxy/<time>.jsonl)
-        #[arg(long)]
-        log: Option<PathBuf>,
-        #[arg(trailing_var_arg = true, required = true)]
-        command: Vec<String>,
-    },
     /// Benchmark models: speed, tool calling, quality, agentic tasks.
     Bench(bench::BenchOpts),
     /// Plan-driven unattended runs on the local model, resumable by a frontier session.
@@ -180,17 +162,10 @@ enum Cmd {
         #[command(subcommand)]
         cmd: BatchCmd,
     },
-    /// Claude Code hook entry points: guard | session-start | pre-compact (JSON on stdin).
-    Hook { which: String },
-    /// Claude Code status line (records context/usage-limit telemetry for the guard).
-    Statusline,
-    /// Add ldg hooks (+ status line) to a Claude Code settings.json, append-only with backup.
-    InstallHooks {
-        /// Settings file (default: ~/.claude/settings.json)
-        #[arg(long)]
-        settings: Option<PathBuf>,
-        #[arg(long)]
-        no_statusline: bool,
+    /// Claude Code integration: install or remove ldg's hooks and status line, and their entry points.
+    Hooks {
+        #[command(subcommand)]
+        cmd: HooksCmd,
     },
     /// List delegated-task transcripts, or render one as markdown (for review, e.g. by a model: skill
     /// analyze-delegations). Stored in ~/.local/state/ldg/transcripts.
@@ -210,14 +185,85 @@ enum Cmd {
         #[arg(long)]
         source: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum HooksCmd {
+    /// Add ldg's hooks (+ status line) to a Claude Code settings.json, append-only with a backup; moves
+    /// commands written by older versions to the current names.
+    Install {
+        /// Settings file (default: ~/.claude/settings.json)
+        #[arg(long)]
+        settings: Option<PathBuf>,
+        #[arg(long)]
+        no_statusline: bool,
+    },
     /// Remove ldg's hooks and status line from a Claude Code settings.json (keeps everything else).
-    UninstallHooks {
+    Uninstall {
         /// Settings file (default: ~/.claude/settings.json)
         #[arg(long)]
         settings: Option<PathBuf>,
     },
-    /// Show the machine-wide GPU gate: who holds it and who is waiting.
-    Gpu,
+    /// Hook entry point called by Claude Code: guard | session-start | pre-compact (JSON on stdin).
+    Run { which: String },
+    /// Status line called by Claude Code: records context/usage-limit telemetry for the guard, shows runs.
+    Statusline,
+}
+
+#[derive(Subcommand)]
+enum ProxyCmd {
+    /// Serve the proxy on a port (prefix reuse, time to first byte, tokens; --think-off).
+    Serve(ServeArgs),
+    /// Run any command with its model traffic routed through the proxy (sets ANTHROPIC_BASE_URL,
+    /// OPENAI_BASE_URL, OLLAMA_HOST, CODEX_OSS_BASE_URL); prints a summary when it exits.
+    /// Example: ldg proxy run --upstream https://api.anthropic.com -- claude
+    Run(RunArgs),
+}
+
+#[derive(clap::Args)]
+struct ServeArgs {
+    #[arg(long, default_value_t = 11435)]
+    port: u16,
+    #[arg(long)]
+    think_off: bool,
+    /// JSONL log of model requests
+    #[arg(long)]
+    log: Option<PathBuf>,
+    /// Upstream base URL (default: the Ollama URL). https://api.anthropic.com observes a frontier session.
+    #[arg(long)]
+    upstream: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// Upstream base URL (default: the Ollama URL)
+    #[arg(long)]
+    upstream: Option<String>,
+    #[arg(long)]
+    think_off: bool,
+    /// JSONL log (default: ~/.local/state/ldg/proxy/<time>.jsonl)
+    #[arg(long)]
+    log: Option<PathBuf>,
+    #[arg(trailing_var_arg = true, required = true)]
+    command: Vec<String>,
+}
+
+fn settings_path(settings: Option<PathBuf>) -> PathBuf {
+    settings.unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/settings.json"))
+}
+
+fn run_hook(which: &str) -> Result<()> {
+    match which {
+        "guard" => hooks::guard(),
+        "session-start" => hooks::session_start(),
+        "pre-compact" => hooks::pre_compact(),
+        other => anyhow::bail!("unknown hook {other}"),
+    }
+}
+
+fn gpu_status() -> Result<()> {
+    let gate = gpu::Gate::machine()?;
+    Ok(println!("{}", gpu::describe(&gate, &gate.snapshot())))
 }
 
 #[derive(Subcommand)]
@@ -385,7 +431,8 @@ fn main() -> Result<()> {
     let cfg = config::Config::from_env();
     match cli.cmd {
         Cmd::Mcp => mcp::serve(cfg),
-        Cmd::Status => Ok(println!("{}", delegate::status(&cfg)?)),
+        Cmd::Status { gpu: true } => gpu_status(),
+        Cmd::Status { gpu: false } => Ok(println!("{}", delegate::status(&cfg)?)),
         Cmd::Ask { prompt, files, model, think, json, max_tokens } => {
             let a = json!({"prompt": prompt, "files": files, "model": model, "think": think,
                            "json": json, "max_tokens": max_tokens,
@@ -417,15 +464,16 @@ fn main() -> Result<()> {
             }
             Err(c.exec().into())
         }
-        Cmd::Run { upstream, think_off, log, command } => {
-            let (prog, rest) = command.split_first().context("no command given")?;
+        Cmd::Proxy { cmd: ProxyCmd::Run(a) } => {
+            let (prog, rest) = a.command.split_first().context("no command given")?;
             let mut c = std::process::Command::new(prog);
             c.args(rest);
-            std::process::exit(proxy::run_with(upstream.as_deref().unwrap_or(&cfg.ollama), think_off, log, c)?)
+            std::process::exit(proxy::run_with(a.upstream.as_deref().unwrap_or(&cfg.ollama), a.think_off, a.log, c)?)
         }
         Cmd::Bench(o) => bench::run(&cfg, &o),
-        Cmd::Proxy { port, think_off, log, upstream } => proxy::serve(port, upstream.as_deref().unwrap_or(&cfg.ollama),
-            proxy::ProxyOpts { think_off, log, label: "manual".into() }),
+        Cmd::Proxy { cmd: ProxyCmd::Serve(a) } =>
+            proxy::serve(a.port, a.upstream.as_deref().unwrap_or(&cfg.ollama),
+                         proxy::ProxyOpts { think_off: a.think_off, log: a.log, label: "manual".into() }),
         Cmd::Sandbox { cwd, read_only, command } => std::process::exit(harness::sandbox_cmd(&cwd, read_only, &command)?),
         Cmd::Batch { cmd } => {
             let r = match cmd {
@@ -486,33 +534,17 @@ fn main() -> Result<()> {
             if !out.is_empty() { println!("{out}"); }
             Ok(())
         }
-        Cmd::Hook { which } => match which.as_str() {
-            "guard" => hooks::guard(),
-            "session-start" => hooks::session_start(),
-            "pre-compact" => hooks::pre_compact(),
-            other => anyhow::bail!("unknown hook {other}"),
-        },
-        Cmd::Statusline => hooks::statusline(),
-        Cmd::InstallHooks { settings, no_statusline } => {
-            let settings = settings.unwrap_or_else(|| {
-                PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/settings.json")
-            });
+        Cmd::Hooks { cmd: HooksCmd::Run { which } } => run_hook(&which),
+        Cmd::Hooks { cmd: HooksCmd::Statusline } => hooks::statusline(),
+        Cmd::Hooks { cmd: HooksCmd::Install { settings, no_statusline } } => {
             let exe = std::env::current_exe()?;
-            Ok(println!("{}", hooks::install(&settings, &exe, !no_statusline)?))
+            Ok(println!("{}", hooks::install(&settings_path(settings), &exe, !no_statusline)?))
         }
+        Cmd::Hooks { cmd: HooksCmd::Uninstall { settings } } =>
+            Ok(println!("{}", hooks::uninstall(&settings_path(settings))?)),
         Cmd::Transcripts { id, full, last, failed, source } => match id {
             Some(id) => Ok(print!("{}", progress::render_transcript(&id, full)?)),
             None => Ok(print!("{}", progress::list_transcripts(last, failed, source.as_deref()))),
         },
-        Cmd::UninstallHooks { settings } => {
-            let settings = settings.unwrap_or_else(|| {
-                PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/settings.json")
-            });
-            Ok(println!("{}", hooks::uninstall(&settings)?))
-        }
-        Cmd::Gpu => {
-            let gate = gpu::Gate::machine()?;
-            Ok(println!("{}", gpu::describe(&gate, &gate.snapshot())))
-        }
     }
 }

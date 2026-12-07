@@ -30,7 +30,7 @@ OS=$(uname -s)
 LD="$HOME/.cargo/bin/ldg"; [[ -x "$LD" ]] || LD="$ROOT/target/release/ldg"
 if [[ -x "$LD" ]]; then
   say "removing ldg's hooks and status line from ~/.claude/settings.json"
-  run "$LD" uninstall-hooks
+  run "$LD" hooks uninstall
 else
   echo "   ldg binary not found: cannot remove hooks surgically. The pre-setup copy is $SNAP/settings.json"
 fi

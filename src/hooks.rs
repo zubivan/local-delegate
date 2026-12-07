@@ -3,10 +3,10 @@
 //! * `ldg statusline` — status line command. Claude Code passes it `context_window.*` and
 //!   `rate_limits.*` (hooks don't get these), so it records them per session for the guard, prints a compact
 //!   line, and optionally chains to another status line command (LDG_STATUSLINE_CHAIN).
-//! * `ldg hook guard` — UserPromptSubmit / PostToolUse / Stop. When context or plan usage crosses a
+//! * `ldg hooks run guard` — UserPromptSubmit / PostToolUse / Stop. When context or plan usage crosses a
 //!   threshold it injects instructions to write a handoff plan and launch it (once per level per session).
-//! * `ldg hook session-start` — reminds a new/resumed/compacted session of handoff runs awaiting review.
-//! * `ldg hook pre-compact` — tells the compaction summary to preserve handoff state.
+//! * `ldg hooks run session-start` — reminds a new/resumed/compacted session of handoff runs awaiting review.
+//! * `ldg hooks run pre-compact` — tells the compaction summary to preserve handoff state.
 //! * `ldg install-hooks` — merges all of the above into a settings.json (append-only, with a backup).
 use crate::handoff;
 use anyhow::{Context, Result};
@@ -238,18 +238,19 @@ pub fn install(settings: &Path, exe: &Path, statusline: bool) -> Result<String> 
     }
     let exe = exe.to_string_lossy();
     let entries: [(&str, Option<&str>, String, u64); 5] = [
-        ("UserPromptSubmit", None, format!("{exe} hook guard"), 10),
-        ("PostToolUse", None, format!("{exe} hook guard"), 10),
-        ("Stop", None, format!("{exe} hook guard"), 10),
-        ("SessionStart", None, format!("{exe} hook session-start"), 10),
-        ("PreCompact", None, format!("{exe} hook pre-compact"), 10),
+        ("UserPromptSubmit", None, format!("{exe} hooks run guard"), 10),
+        ("PostToolUse", None, format!("{exe} hooks run guard"), 10),
+        ("Stop", None, format!("{exe} hooks run guard"), 10),
+        ("SessionStart", None, format!("{exe} hooks run session-start"), 10),
+        ("PreCompact", None, format!("{exe} hooks run pre-compact"), 10),
     ];
     let mut added = vec![];
     if !v["hooks"].is_object() { v["hooks"] = json!({}); }
+    let migrated = migrate_commands(&mut v);
     for (event, matcher, cmd, timeout) in entries {
         let list = v["hooks"][event].as_array().cloned().unwrap_or_default();
         let present = list.iter().any(|g| g["hooks"].as_array().into_iter().flatten()
-            .any(|h| h["command"].as_str().is_some_and(|c| c.contains(" hook ") && c.contains("ldg"))));
+            .any(is_ldg_hook));
         if present { continue; }
         let mut group = json!({"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]});
         if let Some(m) = matcher { group["matcher"] = m.into(); }
@@ -259,17 +260,20 @@ pub fn install(settings: &Path, exe: &Path, statusline: bool) -> Result<String> 
         added.push(event);
     }
     let mut msg = format!("hooks added: {}", if added.is_empty() { "none (already present)".into() } else { added.join(", ") });
+    if migrated > 0 {
+        msg += &format!("; {migrated} command(s) moved to the new names (`ldg hooks run ...`, `ldg hooks statusline`)");
+    }
     if statusline {
         let cur = v["statusLine"]["command"].as_str().map(String::from);
         match cur {
             Some(c) if c.contains("ldg") => msg += "; statusLine already ldg",
             Some(c) => {
                 // change only the command: keep the user's other statusLine fields (padding, refreshInterval, ...)
-                v["statusLine"]["command"] = format!("LDG_STATUSLINE_CHAIN={} {exe} statusline", shell_quote(&c)).into();
+                v["statusLine"]["command"] = format!("LDG_STATUSLINE_CHAIN={} {exe} hooks statusline", shell_quote(&c)).into();
                 msg += "; statusLine wrapped (your previous command still renders)";
             }
             None => {
-                v["statusLine"] = json!({"type": "command", "command": format!("{exe} statusline")});
+                v["statusLine"] = json!({"type": "command", "command": format!("{exe} hooks statusline")});
                 msg += "; statusLine set";
             }
         }
@@ -295,7 +299,39 @@ fn shell_unquote(s: &str) -> Option<String> {
 }
 
 fn is_ldg_hook(h: &Value) -> bool {
-    h["command"].as_str().is_some_and(|c| c.contains("ldg") && c.contains(" hook "))
+    h["command"].as_str().is_some_and(|c| c.contains("ldg") && (c.contains(" hook ") || c.contains(" hooks run ")))
+}
+
+/// The current name for an ldg command written by an older install-hooks (`ldg hook guard` ->
+/// `ldg hooks run guard`, `ldg statusline` -> `ldg hooks statusline`); None when it is current or not ldg's.
+fn renamed(c: &str) -> Option<String> {
+    if !c.contains("ldg") { return None; }
+    if c.contains(" hook ") { return Some(c.replacen(" hook ", " hooks run ", 1)); }
+    let t = c.trim_end();
+    if t.ends_with(" statusline") && !t.ends_with(" hooks statusline") {
+        return Some(format!("{} hooks statusline", &t[..t.len() - " statusline".len()]));
+    }
+    None
+}
+
+/// Rewrite ldg's hook and status line commands from older installs to the current names; returns how many.
+fn migrate_commands(v: &mut Value) -> usize {
+    let mut n = 0;
+    if let Some(events) = v["hooks"].as_object_mut() {
+        for groups in events.values_mut().filter_map(|g| g.as_array_mut()) {
+            for h in groups.iter_mut().filter_map(|g| g["hooks"].as_array_mut()).flatten() {
+                if let Some(new) = h["command"].as_str().and_then(renamed) {
+                    h["command"] = new.into();
+                    n += 1;
+                }
+            }
+        }
+    }
+    if let Some(new) = v["statusLine"]["command"].as_str().and_then(renamed) {
+        v["statusLine"]["command"] = new.into();
+        n += 1;
+    }
+    n
 }
 
 /// Inverse of `install`: removes only ldg's hook entries and status line, keeping everything else. A wrapped
@@ -589,7 +625,7 @@ mod tests {
             assert!(v["hooks"][event].is_array(), "expected {} to be an array", event);
             let hooks = v["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
             assert!(hooks.contains("ldg"), "hook should contain 'ldg': {}", hooks);
-            assert!(hooks.contains(" hook "), "hook should contain ' hook ': {}", hooks);
+            assert!(hooks.contains(" hooks run "), "hook should run `ldg hooks run`: {}", hooks);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -656,7 +692,7 @@ mod tests {
         install(&s, Path::new("/usr/bin/ldg"), true).unwrap();
         let content = std::fs::read_to_string(&s).unwrap();
         let v: Value = serde_json::from_str(&content).unwrap();
-        assert_eq!(v["statusLine"]["command"].as_str().unwrap(), "/usr/bin/ldg statusline");
+        assert_eq!(v["statusLine"]["command"].as_str().unwrap(), "/usr/bin/ldg hooks statusline");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -846,5 +882,26 @@ mod tests {
         assert_eq!(v["statusLine"]["refreshInterval"], 3);
         assert_eq!(v["statusLine"]["padding"], 1);
         assert!(v["statusLine"]["command"].as_str().unwrap().starts_with("LDG_STATUSLINE_CHAIN="));
+    }
+
+    #[test]
+    fn install_moves_old_command_names_to_the_new_ones() {
+        let d = crate::test_dir("hooks-migrate");
+        let f = d.join("settings.json");
+        std::fs::write(&f, r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/x/ldg hook guard"}]}],
+            "PostToolUse": [{"hooks": [{"type": "command", "command": "other-tool hook guard"}]}]},
+            "statusLine": {"type": "command", "command": "LDG_STATUSLINE_CHAIN='mine.sh' /x/ldg statusline"}}"#).unwrap();
+        let msg = install(&f, Path::new("/x/ldg"), true).unwrap();
+        assert!(msg.contains("2 command(s) moved"), "{msg}");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 1, "no duplicate after migrating");
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "/x/ldg hooks run guard");
+        assert_eq!(v["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "other-tool hook guard");
+        assert_eq!(v["statusLine"]["command"], "LDG_STATUSLINE_CHAIN='mine.sh' /x/ldg hooks statusline");
+        // uninstall still restores the user's status line from the new form
+        uninstall(&f).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(v["statusLine"]["command"], "mine.sh");
+        assert!(renamed("/x/ldg hooks run guard").is_none() && renamed("/x/ldg hooks statusline").is_none());
     }
 }

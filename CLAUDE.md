@@ -13,6 +13,6 @@ See README.md for the architecture and docs/ for research and benchmark results.
 
 ## Never run out of session without a handoff
 Before this session's context or usage budget runs out, write a handoff plan and launch it (skill
-`handoff`, MCP tool `handoff_start`). The guard hooks (`ldg install-hooks`) warn at ~70% and require it at ~85%
+`handoff`, MCP tool `handoff_start`). The guard hooks (`ldg hooks install`) warn at ~70% and require it at ~85%
 context, or 80% / 90% of a usage limit. At session start, if unreviewed handoff runs exist, resume them first
 (skill `resume-handoff`, tool `handoff_status`).

@@ -47,7 +47,7 @@ ever started — the task stops with an error rather than running the worker uns
 
 - **`verify` and `prepare` commands** run on the host, outside the worker sandbox, because
   they are user-supplied commands the user runs explicitly.
-- **`ldg claude`**, **`ldg run`**, and other interactive sessions talk to Ollama directly and
+- **`ldg claude`**, **`ldg proxy run`**, and other interactive sessions talk to Ollama directly and
   are not gated or sandboxed.
 - **ldg's own operations** (snapshotting, committing, `git status`) run on the host.
 

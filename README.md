@@ -140,7 +140,7 @@ This does four things:
 5. With `--hooks`, installs the token-budget guard and status line into `~/.claude/settings.json`.
 
 Every run first snapshots what it may change (`~/.local/state/ldg/setup-snapshots/<time>`). `scripts/revert-setup.sh`
-(`--dry-run` to preview) undoes it: it removes only ldg's hooks and status line (`ldg uninstall-hooks`; the rest of
+(`--dry-run` to preview) undoes it: it removes only ldg's hooks and status line (`ldg hooks uninstall`; the rest of
 `settings.json` stays), the user-scope MCP entry, the skill symlinks, and the Ollama env, plus the aliases and the
 binary if they didn't exist before.
 
@@ -156,13 +156,13 @@ session, try: *"use local_task to find where we parse config and list every key"
 | `ldg ask "…" -f 'src/**/*.rs'` | One-shot prompt with server-side file attachment (also handy in shell scripts) |
 | `ldg task "…" --cwd repo [--edit]` | Agentic task: headless Claude Code driven by the local model |
 | `ldg claude [--proxy]` | Interactive Claude Code fully on the local model (every tier mapped to local aliases) |
-| `ldg run -- <cmd>` | Run any tool with its model traffic through `ldg proxy` (prefix reuse, first-byte time, tokens) |
+| `ldg proxy run -- <cmd>` | Run any tool with its model traffic through `ldg proxy` (prefix reuse, first-byte time, tokens) |
 | `ldg status` | Models, aliases, what's loaded |
 | `ldg bench` | Benchmark harness: speed, tool calling, quality, **agentic tasks graded by hidden tests**, and **delegation** (can the model supervise and write executable handoff plans?) |
 | `bench/tasks/` | 7 agentic fixtures (bug fix, feature from spec, Rust refactor, Rust feature, rename, bug-report debugging, codebase Q&A) |
 | `bench/delegate/` | Delegation fixtures: the model must write a handoff plan, which is then executed and graded |
 | `bench/results/` | Raw JSON results |
-| `ldg handoff …`, `ldg hook …`, `ldg statusline`, `ldg install-hooks` | Handoff runs and the token-budget guard (below) |
+| `ldg handoff …`, `ldg hooks install|uninstall|run|statusline` | Handoff runs and the token-budget guard (below) |
 | `.claude/skills/` | `delegate-local`, `handoff`, `resume-handoff`, `analyze-delegations`, `evaluate-local-model`, `local-delegate-setup` |
 | `modelfiles/`, `scripts/setup.sh` | Alias definitions and installer |
 | `docs/landscape.md` | Survey: delegation patterns, runtimes, candidate models |
@@ -192,12 +192,12 @@ session, try: *"use local_task to find where we parse config and list every key"
 * **Resume**: `ldg handoff resume [ID] [--note TEXT]` (MCP `handoff_resume`) continues a stopped or failed run in a
   new run: done tasks are not re-run, and the first unfinished task starts from its failed attempt's files with that
   attempt's report and your note in its instructions. The old run is marked reviewed; its branches are kept.
-* **Guard**: `ldg install-hooks` adds, append-only with a backup, a status line that records
+* **Guard**: `ldg hooks install` adds, append-only with a backup, a status line that records
   `context_window.used_percentage` and `rate_limits.five_hour/seven_day.used_percentage` per session (hooks
   don't receive these) and shows handoff progress (`handoff 161128 T4 4/10 ✓3 · 2m18s turn 9`; `QUESTION waiting`
   when a worker asked). It sets `statusLine.refreshInterval` to 10 s unless you set one, so the line keeps moving
   while the session is idle. Plus hooks:
-  * UserPromptSubmit / PostToolUse / Stop → `ldg hook guard` injects "prepare a plan" at 70% context or 80% of a
+  * UserPromptSubmit / PostToolUse / Stop → `ldg hooks run guard` injects "prepare a plan" at 70% context or 80% of a
     usage limit, and "hand off now" at 85% / 90%. At "now", Stop blocks so Claude must act. It fires once per
     level and goes quiet when a run is already active. Thresholds: `LDG_CTX_WARN`, `LDG_CTX_HANDOFF`, `LDG_LIMIT_WARN`, `LDG_LIMIT_HANDOFF`.
   * SessionStart → surfaces unreviewed runs; PreCompact → keeps handoff state in the compaction summary.
@@ -256,7 +256,7 @@ a machine-wide FIFO queue first.
 **What is gated:** `local_task` (including handoff runs and batch tasks), `local_ask`, and `ldg bench` (exclusive, takes
 all slots). Every caller acquires a shared slot (default 1) or, for `bench`, all slots.
 
-**Waiting:** if all slots are busy, the caller queues and polls. `ldg gpu` shows the queue and holders. The wait limit
+**Waiting:** if all slots are busy, the caller queues and polls. `ldg status --gpu` shows the queue and holders. The wait limit
 is `gpu_wait_s` (default 3600 s); beyond that `local_task` returns `status=gpu_busy` and `local_ask` returns an error,
 both naming who holds the GPU. While waiting, progress messages say so: `local_task queued for the GPU 40s: 1 in
 line, behind "batch … T3" (running 4m)`.
@@ -264,7 +264,7 @@ line, behind "batch … T3" (running 4m)`.
 **Configuration:** `LDG_GPU_SLOTS` sets how many slots the gate has (default 1). `LDG_GPU_GATE=off` disables the gate
 entirely. `gpu_wait_s` controls the timeout.
 
-**Not gated:** sessions that talk to Ollama directly (`ldg claude`, `ldg run`, other apps).
+**Not gated:** sessions that talk to Ollama directly (`ldg claude`, `ldg proxy run`, other apps).
 
 ## The tools
 
@@ -375,15 +375,15 @@ previous request's prompt was kept unchanged (what lets the server reuse its cac
 It can force thinking off (`--think-off`). It also works for a *frontier* session, if you opt in:
 
 ```bash
-ldg run --upstream https://api.anthropic.com -- claude   # frontier session; your login passes through, headers never logged
-ldg run -- pi                                          # any tool on the local model (Ollama upstream by default)
+ldg proxy run --upstream https://api.anthropic.com -- claude   # frontier session; your login passes through, headers never logged
+ldg proxy run -- pi                                          # any tool on the local model (Ollama upstream by default)
 ldg claude --proxy [--think-off]                       # interactive Claude Code on the local model, via the proxy
 ```
 
-`ldg run` starts the proxy for the lifetime of the command, sets `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`,
+`ldg proxy run` starts the proxy for the lifetime of the command, sets `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`,
 `OLLAMA_HOST` and `CODEX_OSS_BASE_URL`, passes the exit code through, and prints a summary at the end, e.g.
 `2 requests, prefix kept 100% avg, first byte 0.7s avg, ... (81% of input read from cache)`. Logs go to
-`~/.local/state/ldg/proxy/`. The standalone form is `ldg proxy --port 11435 [--upstream URL] [--log FILE]`.
+`~/.local/state/ldg/proxy/`. The standalone form is `ldg proxy serve --port 11435 [--upstream URL] [--log FILE]`.
 
 Tested with a subscription login on 2026-12-06: the prefix-kept metric matched Anthropic's cache reads (100% / 100%).
 `LDG_PROXY_DUMP=<dir>` saves full request bodies for debugging (they contain the conversation).

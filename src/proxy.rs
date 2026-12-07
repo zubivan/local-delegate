@@ -9,7 +9,7 @@
 //! Each connection carries one request (`Connection: close` both ways), which every client handles.
 //!
 //! The upstream may also be **https** (e.g. `https://api.anthropic.com`), to observe a frontier Claude Code
-//! session: `ldg proxy --upstream https://api.anthropic.com` then `ANTHROPIC_BASE_URL=http://127.0.0.1:11435
+//! session: `ldg proxy serve --upstream https://api.anthropic.com` then `ANTHROPIC_BASE_URL=http://127.0.0.1:11435
 //! claude`. Credentials pass through in headers and are never logged (only body-derived fields are).
 //! Opt-in only: if the proxy dies, that session stalls.
 use anyhow::{Context, Result};
@@ -67,7 +67,7 @@ pub fn start(upstream: &str, o: ProxyOpts) -> Result<Proxy> {
     Ok(Proxy { url, stop })
 }
 
-/// `ldg run` / `ldg claude --proxy`: run `cmd` with its model traffic routed through a proxy that lives
+/// `ldg proxy run` / `ldg claude --proxy`: run `cmd` with its model traffic routed through a proxy that lives
 /// as long as the command, then print a summary of the log. Returns the command's exit code.
 pub fn run_with(upstream: &str, think_off: bool, log: Option<PathBuf>, mut cmd: std::process::Command)
                 -> Result<i32> {

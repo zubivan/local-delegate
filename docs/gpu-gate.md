@@ -41,6 +41,6 @@ The wait limit is `gpu_wait_s` (default 3600) for local_task and local_ask. On t
 
 ## Not covered
 
-* Sessions that talk to Ollama directly (`ldg claude`, `ldg run`, other apps) don't take the gate.
+* Sessions that talk to Ollama directly (`ldg claude`, `ldg proxy run`, other apps) don't take the gate.
 * Model swaps: two queued tasks for different models still make Ollama load and unload models. The gate only
   makes that sequential.

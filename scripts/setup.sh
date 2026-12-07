@@ -139,7 +139,7 @@ fi
 
 if [[ $HOOKS == 1 ]]; then
   say "installing handoff guard hooks + status line into ~/.claude/settings.json (backup kept)"
-  "$LD" install-hooks
+  "$LD" hooks install
 fi
 
 "$LD" status
