@@ -132,6 +132,21 @@ Each task text must be self-contained: the worker sees nothing of this conversat
             }, "required": ["cwd", "tasks"]}
         },
         {
+            "name": "batch_add",
+            "description": "Hand more INDEPENDENT tasks to a batch that is already running: they are appended to its queue and start from the same snapshot the batch began on, each on its own branch. The batch must still be running (a new batch runs otherwise). Default ids continue the T1, T2, ... numbering. Track with batch_status; integrate passed tasks with batch_merge. Each task text must be self-contained.",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": {"type": "string", "description": "Absolute path inside the git repository."},
+                "batch": {"type": "string", "description": "Batch id (default: the running one, else latest)."},
+                "tasks": {"type": "array", "description": "The tasks to add.", "items": {"type": "object", "properties": {
+                    "id": {"type": "string", "description": "Short unique id (letters, digits, - _). Default the next T1, T2, ... after the batch's tasks."},
+                    "task": {"type": "string", "description": "Self-contained instructions and acceptance criteria."},
+                    "verify": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 (run in the task's worktree)."},
+                    "mode": {"type": "string", "enum": ["edit", "read"], "description": "Default edit. read: answer only, no commit."},
+                    "protect": {"type": "array", "items": {"type": "string"}, "description": "Extra protected globs for this task."}
+                }, "required": ["task"]}}
+            }, "required": ["cwd", "tasks"]}
+        },
+        {
             "name": "batch_status",
             "description": "Progress of a batch (default: the latest in the repo): one line with done/passed/failed/queued, \
 elapsed time and an estimate of the time left, the live step of each running task, and the ids of passed and failed \
@@ -189,6 +204,29 @@ first conflict and says which task it was. Review the diffs first (git diff <bas
                 "cwd": {"type": "string"}, "run": {"type": "string"},
                 "delete_branch": {"type": "boolean", "description": "Also delete branch ldg/<id>. Default false."}
             }, "required": ["cwd"]}
+        },
+        {
+            "name": "handoff_resume",
+            "description": "Continue a handoff run that stopped or has failed tasks, in a new run: done tasks are not re-run; \
+the first unfinished task starts from its failed attempt's files (applied as uncommitted changes) with that attempt's \
+report and your note in its instructions. The old run is marked reviewed (its branches are kept). Use it after fixing \
+the cause, or with a note that narrows the task. Track with handoff_status.",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": {"type": "string"}, "run": {"type": "string", "description": "Run id (default: the latest)."},
+                "note": {"type": "string", "description": "Guidance added to the resumed task's instructions."},
+                "model": {"type": "string", "description": "Model for the new run (default: the old run's)."}
+            }, "required": ["cwd"]}
+        },
+        {
+            "name": "handoff_add",
+            "description": "Queue more tasks for a handoff run that is still running: they are appended to the end of the run's \
+plan and run after the current tasks, seeing their work. The run must still be running. Give the tasks as markdown \
+`### [ ] Tn: title` sections. Default ids continue the run's task numbering; duplicate ids are rejected. Track with handoff_status.",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": {"type": "string", "description": "Absolute path inside the git repository."},
+                "run": {"type": "string", "description": "Run id (default: the running one, else latest)."},
+                "tasks": {"type": "string", "description": "Markdown task sections (`### [ ] Tn: title`, optional `Mode:`, `Verify: ` lines)."}
+            }, "required": ["cwd", "tasks"]}
         }
     ])
 }
@@ -209,7 +247,7 @@ fn handoff_start(cfg: &Config, a: &Value) -> Result<String> {
         _ => anyhow::bail!("give `plan` or `plan_path`"),
     };
     handoff::start(cfg, handoff::StartOpts { plan_text, cwd: &cwd(a)?, model: a["model"].as_str().map(String::from),
-                                             in_place: false, foreground: false })
+                                             in_place: false, foreground: false, resume: None })
 }
 
 /// The reply to a request that is answered at once (everything but tools/call), or None: a notification, or
@@ -256,6 +294,7 @@ fn call_tool(cfg: &Config, name: &str, args: &Value, progress: delegate::Progres
         "handoff_start" => handoff_start(cfg, args),
         "handoff_status" => cwd(args).and_then(|c| handoff::status(&c, args["run"].as_str())),
         "batch_start" => batch::start(cfg, args),
+        "batch_add" => cwd(args).and_then(|c| batch::add(&c, args["batch"].as_str(), &args["tasks"])),
         "batch_status" => cwd(args).and_then(|c| batch::status(&c, args["batch"].as_str(), args["task"].as_str())),
         "batch_merge" => cwd(args).and_then(|c| batch::merge(&c, args["batch"].as_str(),
             &args["tasks"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect::<Vec<_>>())),
@@ -264,7 +303,10 @@ fn call_tool(cfg: &Config, name: &str, args: &Value, progress: delegate::Progres
         "handoff_answer" => cwd(args).and_then(|c| handoff::answer(&c, args["run"].as_str(), args["answer"].as_str().unwrap_or(""))),
         "batch_stop" => cwd(args).and_then(|c| batch::stop(&c, args["batch"].as_str())),
         "batch_done" => cwd(args).and_then(|c| batch::done(&c, args["batch"].as_str(), args["delete_branches"].as_bool().unwrap_or(false))),
+        "handoff_resume" => cwd(args).and_then(|c| handoff::resume(cfg, &c, args["run"].as_str(), args["note"].as_str(),
+                                                                   args["model"].as_str().map(String::from))),
         "handoff_done" => cwd(args).and_then(|c| handoff::done(&c, args["run"].as_str(), args["delete_branch"].as_bool().unwrap_or(false))),
+        "handoff_add" => cwd(args).and_then(|c| handoff::add(&c, args["run"].as_str(), args["tasks"].as_str().unwrap_or(""))),
         other => Err(anyhow::anyhow!("unknown tool {other}")),
     };
     match r {
@@ -351,8 +393,9 @@ mod tests {
     fn tools_has_expected_count() {
         let t = tools();
         // Count: local_ask, local_task, local_status, handoff_start, handoff_status,
-        // batch_start, batch_status, batch_merge, batch_stop, batch_done, handoff_done
-        assert_eq!(t.as_array().unwrap().len(), 13);
+        // batch_start, batch_status, batch_merge, batch_stop, batch_done, handoff_done, batch_add,
+        // handoff_add, handoff_resume
+        assert_eq!(t.as_array().unwrap().len(), 16);
     }
 
     #[test]
@@ -457,11 +500,13 @@ mod tests {
         assert!(names.contains("handoff_start"));
         assert!(names.contains("handoff_status"));
         assert!(names.contains("batch_start"));
+        assert!(names.contains("batch_add"));
         assert!(names.contains("batch_status"));
         assert!(names.contains("batch_merge"));
         assert!(names.contains("batch_stop"));
         assert!(names.contains("batch_done"));
         assert!(names.contains("handoff_done"));
+        assert!(names.contains("handoff_add"));
     }
 
     #[test]
@@ -812,6 +857,27 @@ mod tests {
     }
 
     #[test]
+    fn call_tool_handoff_add_missing_cwd_returns_error() {
+        let c = cfg();
+        let args = json!({"tasks": "### [ ] T1: x\nDo a thing."});
+        let result = call_tool(&c, "handoff_add", &args, None);
+        assert!(result["isError"].as_bool().unwrap_or(false));
+    }
+
+    #[test]
+    fn call_tool_handoff_add_non_git_repo_returns_error() {
+        let c = cfg();
+        let tmp = std::env::temp_dir()
+            .join(format!("ldg-mcp-test-handoff-add-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let args = json!({"cwd": tmp.to_str().unwrap(), "tasks": "### [ ] T1: x\nDo a thing."});
+        let result = call_tool(&c, "handoff_add", &args, None);
+        assert!(result["isError"].as_bool().unwrap_or(false));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn respond_tools_list_has_expected_tools_count() {
         let msg = json!({
             "jsonrpc": "2.0",
@@ -822,7 +888,7 @@ mod tests {
         let tools_arr = &reply["result"]["tools"];
         assert!(tools_arr.is_array());
         let tools = tools_arr.as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 16);
     }
 
     #[test]

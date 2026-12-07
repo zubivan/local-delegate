@@ -11,7 +11,7 @@ use crate::handoff::{alive, artifact_excludes, exclude_ldg, git, now, repo_root,
 use crate::{delegate, handoff, progress};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,24 +39,27 @@ fn running_batch(repo: &Path) -> Option<String> {
         .map(|st| st["id"].as_str().unwrap_or("?").to_string())
 }
 
-/// `spec`: {cwd, tasks: [{id?, task, verify?, mode?}], context?, prepare?, verify?, model?, harness?,
-/// concurrency?, timeout_s?, max_turns?}
-pub fn start(cfg: &Config, spec: &Value) -> Result<String> {
-    let cwd = PathBuf::from(spec["cwd"].as_str().context("cwd is required")?);
-    let repo = repo_root(&cwd)?;
-    let tasks = spec["tasks"].as_array().context("tasks must be a list")?;
+/// Validate and normalise one list of task specs (a string or an object `{id?, task, verify?, mode?,
+/// protect?}`). Ids default to T1, T2, ... (continuing from `next`), and ids must be unique within the list and
+/// against the `taken` set already in use. Returns the normalised tasks, each `status` "queued".
+fn normalize_tasks(tasks: &[Value], taken: &mut BTreeSet<String>, next: &mut usize) -> Result<Vec<Value>> {
     if tasks.is_empty() {
         bail!("no tasks");
     }
-    let mut ids = std::collections::BTreeSet::new();
     let mut norm = vec![];
-    for (i, t) in tasks.iter().enumerate() {
+    for t in tasks {
         let (text, t) = match t {
             Value::String(s) => (s.clone(), json!({})),
             _ => (t["task"].as_str().context("each task needs `task` text")?.to_string(), t.clone()),
         };
-        let id = t["id"].as_str().map(String::from).unwrap_or_else(|| format!("T{}", i + 1));
-        if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || !ids.insert(id.clone()) {
+        let id = match t["id"].as_str() {
+            Some(s) => s.to_string(),
+            None => {
+                *next += 1;
+                format!("T{}", *next)
+            }
+        };
+        if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || !taken.insert(id.clone()) {
             bail!("task id {id:?} must be unique and use only letters, digits, - and _");
         }
         let mode = t["mode"].as_str().unwrap_or("edit");
@@ -69,6 +72,18 @@ pub fn start(cfg: &Config, spec: &Value) -> Result<String> {
         norm.push(json!({"id": id, "task": text, "mode": mode, "verify": strs(&t["verify"]),
                          "protect": strs(&t["protect"]), "status": "queued"}));
     }
+    Ok(norm)
+}
+
+/// `spec`: {cwd, tasks: [{id?, task, verify?, mode?}], context?, prepare?, verify?, model?, harness?,
+/// concurrency?, timeout_s?, max_turns?}
+pub fn start(cfg: &Config, spec: &Value) -> Result<String> {
+    let cwd = PathBuf::from(spec["cwd"].as_str().context("cwd is required")?);
+    let repo = repo_root(&cwd)?;
+    let tasks = spec["tasks"].as_array().context("tasks must be a list")?;
+    let mut ids = BTreeSet::new();
+    let mut next = 0usize;
+    let norm = normalize_tasks(tasks, &mut ids, &mut next)?;
     for g in strs(&spec["protect"]) {
         glob::Pattern::new(&g).with_context(|| format!("bad protect glob {g:?}"))?;
     }
@@ -183,9 +198,10 @@ pub fn run(cfg: &Config, dir: &Path) -> Result<()> {
                 };
                 loop {
                     let asked_left = requeue_answered(shared, queue);
+                    let added = ingest_incoming(shared, queue);
                     let next = queue.lock().unwrap().pop_front();
                     let Some(i) = next else {
-                        if asked_left {
+                        if asked_left || added {
                             std::thread::sleep(std::time::Duration::from_secs(5)); // a task waits for an answer
                             continue;
                         }
@@ -203,14 +219,64 @@ pub fn run(cfg: &Config, dir: &Path) -> Result<()> {
         }
     });
 
+    // A final sweep: tasks handed in after the slots emptied are still appended to the state so they show up
+    // (as "not_started") rather than vanishing; only tasks that arrive after the batch is marked finished are
+    // left as files in incoming/ for the next run to report on.
+    let _ = ingest_incoming(&shared, &queue);
+
     shared.update(|st| {
         st["state"] = "finished".into();
         st["finished"] = now().into();
+        let mut ns = vec![];
+        for t in st["tasks"].as_array().into_iter().flatten() {
+            if t["status"] == "queued" {
+                ns.push(t["id"].as_str().unwrap_or("?").to_string());
+            }
+        }
+        if !ns.is_empty() {
+            st["not_started"] = json!({"tasks": ns,
+                "note": "handed in after the runner finished; start a new batch to run them".to_string()});
+        }
     });
     let st = shared.st.lock().unwrap().clone();
     let c = counts(&st);
     handoff::notify(&format!("batch {id} finished: {} passed, {} failed of {}", c.passed, c.failed + c.error, c.total));
     Ok(())
+}
+
+/// Tasks handed in after the batch started: each `incoming/<stamp>-<pid>.json` (written by `add`) holds a
+/// `{tasks}` array already normalised by `add`. They are appended to the state (status `queued`) and their
+/// indexes pushed to the back of the queue, in file order so the first handed in runs first. Returns whether
+/// any were ingested (the loop uses it to keep going rather than finishing).
+fn ingest_incoming(sh: &Shared, queue: &Mutex<VecDeque<usize>>) -> bool {
+    let inc = sh.dir.join("incoming");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&inc).into_iter().flatten().flatten()
+        .map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    if files.is_empty() { return false; }
+    files.sort(); // names start with a timestamp, so earliest first
+    let dir = sh.dir.clone();
+    let mut q = queue.lock().unwrap();
+    let mut sh = sh.st.lock().unwrap();
+    let mut any = false;
+    for p in files {
+        let raw = match std::fs::read_to_string(&p) { Ok(r) => r, Err(_) => continue };
+        let v: Value = match serde_json::from_str(&raw) { Ok(v) => v, Err(_) => continue };
+        let tasks = match v["tasks"].as_array() { Some(t) => t, None => continue };
+        for t in tasks {
+            let base = sh.pointer_mut("/tasks").and_then(|x| x.as_array_mut());
+            if let Some(arr) = base {
+                let new_index = arr.len();
+                arr.push(t.clone());
+                q.push_back(new_index);
+                any = true;
+            }
+        }
+        let _ = std::fs::remove_file(&p); // picked up; drop the file so it is not ingested again
+    }
+    if any {
+        let _ = save_state(&dir, &sh);
+    }
+    any
 }
 
 /// Tasks parked with a question (status `asked`) whose question is answered, or decided by default because nobody
@@ -352,8 +418,7 @@ Its edits are still in place: inspect the files, find the root cause and fix it.
         }
         let touched = protected_changes(wt, &protect);
         (ok, vout) = if !touched.is_empty() {
-            (false, format!("REJECTED: you changed protected files, which must stay exactly as given: {}\n\
-Restore them and make the change in the code instead.", touched.join(", ")))
+            (false, rejected_protected(&touched))
         } else if baseline.is_some() && crate::checkpoint::capture(wt, Some(&artifact_excludes(&sh.dir))) == baseline {
             (false, handoff::NO_CHANGES.to_string())
         } else if mode == "read" || checks.is_empty() {
@@ -446,8 +511,14 @@ fn park(sh: &Shared, wt: &Path, i: usize, q: &crate::question::Question, o: &del
     Ok(())
 }
 
+/// The verification failure for an attempt that changed protected files (batch and handoff).
+pub(crate) fn rejected_protected(touched: &[String]) -> String {
+    format!("REJECTED: you changed protected files, which must stay exactly as given: {}\n\
+Restore them and make the change in the code instead.", touched.join(", "))
+}
+
 /// Paths changed in the worktree (vs. its checkout) that match a protect glob.
-fn protected_changes(wt: &Path, protect: &[String]) -> Vec<String> {
+pub(crate) fn protected_changes(wt: &Path, protect: &[String]) -> Vec<String> {
     if protect.is_empty() {
         return vec![];
     }
@@ -708,6 +779,68 @@ pub fn answer(cwd: &Path, id: Option<&str>, task: Option<&str>, text: &str, add_
     crate::question::touch_lease(&dir);
     Ok(format!("{}. The task goes back to the front of the queue.",
                crate::question::give(&dir, task.filter(|t| !t.is_empty()), text, "parent", add_to_context)?))
+}
+
+/// Write `v` to `dir/incoming/<stamp>-<pid>.json` atomically (a temp file, then rename): the batch runner
+/// owns state.json, so other processes hand it new tasks by dropping files it polls, as question.rs does.
+fn drop_incoming(dir: &Path, v: &Value) -> Result<PathBuf> {
+    let inc = dir.join("incoming");
+    std::fs::create_dir_all(&inc)?;
+    let name = format!("{}-{}.json", now(), std::process::id());
+    let p = inc.join(&name);
+    let tmp = inc.join(format!("{}.tmp", name));
+    std::fs::write(&tmp, serde_json::to_string_pretty(v)?)?;
+    std::fs::rename(&tmp, &p)?;
+    Ok(p)
+}
+
+/// Add tasks to a running batch (docs: tasks handed in after it started). `tasks` is the `tasks` array of a
+/// `batch_start` spec (each a string or `{id?, task, verify?, mode?, protect?}`). The new ids default to the
+/// next free `T<n>` after the ones already in the batch and the ones already waiting in `incoming/`. The batch
+/// must be running: it is what picks the files up. Returns a confirmation listing the ids handed in.
+pub fn add(cwd: &Path, id: Option<&str>, tasks: &Value) -> Result<String> {
+    let dir = find(cwd, id)?;
+    let st = handoff::load_state(&dir)?;
+    let state = handoff::effective_state(&st);
+    if state != "running" {
+        bail!("the batch is {state}: start a new batch");
+    }
+    let arr = tasks.as_array().context("tasks must be a list")?;
+    // Ids already used by the batch, and ids already waiting in incoming/ (a previous add, not yet picked up).
+    let mut taken = BTreeSet::new();
+    let mut maxn = 0usize;
+    for t in st["tasks"].as_array().into_iter().flatten() {
+        if let Some(i) = t["id"].as_str() {
+            taken.insert(i.to_string());
+            if let Some(n) = i.strip_prefix('T').and_then(|s| s.parse::<usize>().ok()) {
+                maxn = maxn.max(n);
+            }
+        }
+    }
+    let inc = dir.join("incoming");
+    for e in std::fs::read_dir(&inc).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "json") {
+            if let Ok(v) = serde_json::from_str::<Value>(
+                &std::fs::read_to_string(&p).unwrap_or_default()) {
+                for t in v["tasks"].as_array().into_iter().flatten() {
+                    if let Some(i) = t["id"].as_str() {
+                        taken.insert(i.to_string());
+                        if let Some(n) = i.strip_prefix('T').and_then(|s| s.parse::<usize>().ok()) {
+                            maxn = maxn.max(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let norm = normalize_tasks(arr, &mut taken, &mut maxn)?;
+    drop_incoming(&dir, &json!({"tasks": norm, "added_at": now()}))?;
+    let ids = norm.iter().map(|t| t["id"].as_str().unwrap_or("?").to_string()).collect::<Vec<_>>();
+    let snap = st["snapshot"].as_str().unwrap_or("").to_string();
+    Ok(format!("added {} task(s) to batch {}: {} — they start from the batch's original snapshot {}",
+               ids.len(), st["id"].as_str().unwrap_or(""), ids.join(", "),
+               &snap[..12.min(snap.chars().count())]))
 }
 
 /// Mark reviewed; remove leftover worktrees; optionally delete the task branches.
@@ -1444,5 +1577,130 @@ mod tests {
         let result = running_batch(&d);
         assert_eq!(result, Some("good".to_string()));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ------------------------------------------------------------------ add / ingest_incoming
+
+    /// A hand-built running batch state: two tasks T1, T2, snapshot S, pid = this process so effective_state is
+    /// "running". `dir` is a git repo so `find` resolves it; the batch dir and its state.json are created under
+    /// `.ldg/batches/btest/`.
+    fn running_batch_state(dir: &Path) -> (Shared, Mutex<VecDeque<usize>>, Value) {
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(dir).output().unwrap(); };
+        g(&["init", "-q"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"]);
+        let bdir = dir.join(".ldg").join("batches").join("btest");
+        std::fs::create_dir_all(&bdir).unwrap();
+        let st = json!({
+            "id": "btest", "kind": "batch", "state": "running", "pid": std::process::id(),
+            "snapshot": "abc123deadbeef", "concurrency": 1,
+            "tasks": [
+                {"id": "T1", "task": "first", "mode": "edit", "status": "running"},
+                {"id": "T2", "task": "second", "mode": "edit", "status": "queued"},
+            ],
+        });
+        handoff::save_state(&bdir, &st).unwrap();
+        let queue = Mutex::new(vec![1usize].into_iter().collect::<VecDeque<_>>()); // T2 still queued
+        (Shared { dir: bdir.to_path_buf(), st: Mutex::new(st.clone()) }, queue, st)
+    }
+
+    #[test]
+    fn add_writes_incoming_file_with_defaults() {
+        let root = crate::test_dir("batch-add-writes");
+        let (sh, q, _st) = running_batch_state(&root);
+        let tasks = json!([{"task": "third"}, {"id": "Z", "task": "fourth", "mode": "read"}]);
+        let out = add(&root, None, &tasks).unwrap();
+        assert!(out.contains("T3"), "default id continues the numbering: {out}");
+        assert!(out.contains("Z"), "given id kept: {out}");
+        assert!(out.contains("snapshot"), "mentions the snapshot: {out}");
+        // Exactly one incoming file, holding the two normalised tasks.
+        let dir = sh.dir.clone();
+        let inc = dir.join("incoming");
+        let files: Vec<_> = std::fs::read_dir(&inc).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(files.len(), 1, "one atomic file handed in");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        let t = v["tasks"].as_array().unwrap();
+        assert_eq!(t[0]["id"], "T3");
+        assert_eq!(t[0]["status"], "queued");
+        assert_eq!(t[1]["id"], "Z");
+        // The original batch state was not touched by add (the runner owns it).
+        let reloaded = handoff::load_state(&dir).unwrap();
+        assert_eq!(reloaded["tasks"].as_array().unwrap().len(), 2);
+        let _ = q;
+    }
+
+    #[test]
+    fn add_rejects_duplicate_id() {
+        let root = crate::test_dir("batch-add-dup");
+        let (sh, q, _st) = running_batch_state(&root);
+        let tasks = json!([{"id": "T2", "task": "duplicate"}]); // T2 already in the batch
+        let err = add(&root, None, &tasks).unwrap_err().to_string();
+        assert!(err.contains("unique"), "duplicate id rejected: {err}");
+        // Nothing was handed in.
+        let inc = sh.dir.join("incoming");
+        assert!(inc.read_dir().map(|mut d| d.next().is_none()).unwrap_or(true));
+        let _ = q;
+    }
+
+    #[test]
+    fn add_continues_defaults_past_waiting_incoming() {
+        let root = crate::test_dir("batch-add-pending");
+        let (sh, q, _st) = running_batch_state(&root);
+        // A previous add left T3 waiting in incoming/.
+        let inc = sh.dir.join("incoming");
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::write(inc.join("1-1.json"), serde_json::to_string_pretty(&json!({"tasks": [
+            {"id": "T3", "task": "prev", "mode": "edit", "status": "queued"}]})).unwrap());
+        let tasks = json!([{"task": "next"}]);
+        let out = add(&root, None, &tasks).unwrap();
+        assert!(out.contains("T4"), "defaults skip the id already waiting: {out}");
+        let _ = q;
+    }
+
+    #[test]
+    fn add_to_finished_batch_fails() {
+        let root = crate::test_dir("batch-add-finished");
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(&root).output().unwrap(); };
+        g(&["init", "-q"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"]);
+        let dir = root.join(".ldg").join("batches").join("btest");
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = json!({"id": "btest", "kind": "batch", "state": "finished",
+                        "pid": 0, "snapshot": "abc", "tasks": [{"id": "T1", "status": "passed"}]});
+        handoff::save_state(&dir, &st).unwrap();
+        let err = add(&root, None, &json!([{"task": "late"}])).unwrap_err().to_string();
+        assert!(err.contains("the batch is finished") && err.contains("start a new batch"), "{err}");
+    }
+
+    #[test]
+    fn ingest_incoming_appends_to_state_and_queue() {
+        let root = crate::test_dir("batch-ingest");
+        let (sh, queue, _st) = running_batch_state(&root);
+        // Hand in two tasks via add (one file with two tasks), then ingest like the runner does.
+        add(&root, None, &json!([{"id": "T3", "task": "c"}, {"id": "T4", "task": "d"}])).unwrap();
+        let any = ingest_incoming(&sh, &queue);
+        assert!(any, "ingest reports it added tasks");
+        // The new tasks are appended to the state, in order, as queued.
+        let tasks = sh.get("/tasks");
+        let arr = tasks.as_array().unwrap();
+        assert_eq!(arr.len(), 4, "two new tasks appended");
+        assert_eq!(arr[2]["id"], "T3");
+        assert_eq!(arr[2]["status"], "queued");
+        assert_eq!(arr[3]["id"], "T4");
+        // Their indexes are pushed to the back of the queue, after the existing T2.
+        let q = queue.lock().unwrap().clone().into_iter().collect::<Vec<_>>();
+        assert_eq!(q, vec![1usize, 2, 3], "new tasks go to the back, after T2");
+        // The incoming file was consumed.
+        assert!(sh.dir.join("incoming").read_dir().unwrap().flatten().count() == 0);
+        // The appended state was persisted.
+        let reloaded = handoff::load_state(&sh.dir).unwrap();
+        assert_eq!(reloaded["tasks"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn ingest_incoming_returns_false_when_empty() {
+        let root = crate::test_dir("batch-ingest-empty");
+        let (sh, queue, _st) = running_batch_state(&root);
+        assert!(!ingest_incoming(&sh, &queue), "nothing to ingest");
+        assert_eq!(sh.get("/tasks").as_array().unwrap().len(), 2, "state unchanged");
     }
 }

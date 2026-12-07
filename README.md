@@ -15,7 +15,10 @@ behind unit-tested helpers (`src/platform.rs`, `src/harness.rs`), so the macOS p
 - **Sandbox:** edit tasks run in an **OS sandbox**. On macOS that is **Seatbelt** (`sandbox-exec` with an
   SBPL profile); on Linux it is **bubblewrap** (`bwrap`). Install it with your package manager (the package
   is `bubblewrap`). Without a supported sandbox on Linux, the task fails with a clear message naming the
-  `bubblewrap` package.
+  `bubblewrap` package. Before it starts *any* sandboxed worker, ldg runs a one-time probe of the OS sandbox and
+  **fails closed**: if the probe fails (no `sandbox-exec`/`bwrap`, or it cannot create its namespaces) no worker
+  is ever started — the task stops with `the OS sandbox is not available …; no worker was started` rather than
+  running the worker unsandboxed.
 - **Network:** on macOS the sandbox blocks all outbound except localhost (Ollama). **On Linux the network
   is not isolated** (workers reach Ollama on localhost, but the worker can also reach the wider network);
   isolating it would need a proxy and is future work.
@@ -145,6 +148,15 @@ session, try: *"use local_task to find where we parse config and list every key"
 
 * **Plan format**: `ldg handoff template`: goal, context (the worker sees nothing else), prepare commands
   (network allowed), verify commands, and `### [ ] T1: …` tasks. Statuses are updated in place (`[x]`, `[!]`, `[~]`).
+* **Task dependencies**: a task may list earlier tasks it needs with a `Depends: T1, T2` line under its heading. When a task
+  fails, only the tasks that depend on it (transitively) are skipped and marked skipped; the rest of the plan still runs,
+  so a failure in one branch does not stop the whole run. A `Depends:` id must name an earlier task (`validate` and `start` reject others). `Policy: stop`
+  still stops at the first failure in plans that use no `Depends:` line.
+* **Protected files**: `Protect: tests/**, *.lock` under a task names globs the worker must leave alone; an
+  attempt that changes a matching file fails with a REJECTED message, as batch `protect` does.
+* **Resume**: `ldg handoff resume [ID] [--note TEXT]` (MCP `handoff_resume`) continues a stopped or failed run in a
+  new run: done tasks are not re-run, and the first unfinished task starts from its failed attempt's files with that
+  attempt's report and your note in its instructions. The old run is marked reviewed; its branches are kept.
 * **Guard**: `ldg install-hooks` adds, append-only with a backup, a status line that records
   `context_window.used_percentage` and `rate_limits.five_hour/seven_day.used_percentage` per session (hooks
   don't receive these), plus hooks:
@@ -153,7 +165,7 @@ session, try: *"use local_task to find where we parse config and list every key"
     level and goes quiet when a run is already active. Thresholds: `LDG_CTX_WARN`, `LDG_CTX_HANDOFF`, `LDG_LIMIT_WARN`, `LDG_LIMIT_HANDOFF`.
   * SessionStart → surfaces unreviewed runs; PreCompact → keeps handoff state in the compaction summary.
   * An existing status line command is preserved: it is chained via `LDG_STATUSLINE_CHAIN`.
-* **CLI**: `ldg handoff start|status|list|stop|done|validate|template`. MCP: `handoff_start`, `handoff_status`, `handoff_done`.
+* **CLI**: `ldg handoff start|status|list|stop|done|add|resume|validate|template` (`validate` also warns about tasks that look too large for one worker). MCP: `handoff_start`, `handoff_status`, `handoff_done`, `handoff_add`, `handoff_resume`. `handoff_add` / `ldg handoff add` append tasks to the end of a running run's plan; they run after the current tasks and see their work.
 * Skills: `handoff` (how to write a plan a blind worker can execute) and `resume-handoff` (how to review and integrate).
 
 ## Many independent tasks at once: batches
@@ -181,10 +193,16 @@ batch_start  cwd="/abs/repo"  context="shared project notes"
   the live step of the running task, and the ids of passed and failed tasks. `task=<id>` adds the branch, diffstat,
   worker report, verification output and transcript ids. The status line, SessionStart and PreCompact hooks mention
   unreviewed batches, and a notification is shown at the end.
+* **Adding tasks:** `batch_add` hands more work to a batch that is already running, without stopping it. It
+  requires a running batch (a finished one refuses: start a new batch), validates the new tasks the same way
+  `start` does, and gives them ids that continue the batch's `T<n>` sequence (skipping ids already in the batch
+  or already waiting in `incoming/`). The runner polls `incoming/` and picks up each dropped file as it comes,
+  appending the tasks as `queued`. Like every batch task they start from the batch's **original snapshot** (the
+  one taken at `start`), so they see the same baseline as the first tasks, not the other tasks' edits.
 * **Integrating:** `batch_merge` cherry-picks passed tasks (or the listed ones) onto your branch in order. It stops
   cleanly at the first one that doesn't apply. `batch_done` marks the batch reviewed and can delete its branches.
 * A batch and a handoff can't run in the same repo at once. Use handoff for steps that build on each other.
-* CLI: `ldg batch start spec.json | status [--task] | merge [--tasks] | stop | done [--delete-branches]`.
+* CLI: `ldg batch start spec.json | add spec.json | status [--task] | merge [--tasks] | stop | done [--delete-branches]`.
 
 Found while testing it, and why `verify` and `protect` exist:
 * One worker made its check (`test -f x`) pass by creating the file.
@@ -284,6 +302,10 @@ the run branch, so later tasks start from working code and `git merge --squash l
 files. Untracked files of 256 KB or more are left out of the starting snapshot (the start message lists them). The
 default turn limit is 40 (`Turns: N` under the plan title). `handoff_status` shows how each attempt ended; review
 "done" tasks whose worker hit a limit first.
+
+**One task, one coherent change.** Each `### Tn` task should be a single verifiable step that fits one worker; the
+validate/start check warns when a task looks too large (its body mentions more than three distinct `src/...` paths or
+runs over 2500 characters): `task T1 looks large for one worker; consider splitting it`.
 
 **ldg adds no tools; it states the limits.** Workers have only what is installed on the machine and what the project
 provides (renderers, converters, test runners). `local_status` lists the limits: which models see images and which

@@ -582,7 +582,7 @@ markdown, exactly in this format (fill in real content, keep the headings):\n\n{
             sh(&work, &["git", "add", "-A"]);
             sh(&work, &["git", "-c", "user.name=bench", "-c", "user.email=bench@localhost", "commit", "-qm", "init"]);
             let started = handoff::start(cfg, handoff::StartOpts { plan_text: plan.clone(), cwd: &work,
-                model: Some(model.to_string()), in_place: false, foreground: true });
+                model: Some(model.to_string()), in_place: false, foreground: true, resume: None });
             match started.and_then(|_| handoff::find_run(&work, None)).and_then(|run| handoff::load_state(&run)) {
                 Ok(st) => {
                     let wt = PathBuf::from(st["worktree"].as_str().unwrap_or(""));

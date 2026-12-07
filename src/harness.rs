@@ -191,6 +191,57 @@ fn bwrap_available() -> bool {
     std::env::split_paths(&path).any(|d| d.join("bwrap").is_file())
 }
 
+/// The probe argv that verifies the OS sandbox works. Pure: returns the same vector on every platform
+/// and can be unit-tested without spawning.
+/// macOS: `/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true`
+/// Linux: `bwrap --ro-bind / / true` (only meaningful when bwrap is available)
+pub fn sandbox_probe_argv() -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        vec![
+            "/usr/bin/sandbox-exec".into(),
+            "-p".into(),
+            "(version 1)(allow default)".into(),
+            "/usr/bin/true".into(),
+        ]
+    } else {
+        vec![
+            "bwrap".into(),
+            "--ro-bind".into(),
+            "/".into(),
+            "/".into(),
+            "true".into(),
+        ]
+    }
+}
+
+/// Run the sandbox probe once per process and cache the result. Returns `Ok(())` if the probe succeeded
+/// or `Err` with a message including the probe's stderr. The probe is never run in tests (they call
+/// `sandbox_probe_argv` directly for its return value).
+fn check_sandbox() -> Result<()> {
+    static PROBE: std::sync::OnceLock<Result<(), anyhow::Error>> = std::sync::OnceLock::new();
+    let cached = PROBE.get_or_init(|| {
+        let argv = sandbox_probe_argv();
+        let prog = argv[0].clone();
+        let rest = &argv[1..];
+        let out = Command::new(&prog).args(rest).output();
+        match out {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                let info = if !stderr.is_empty() { stderr } else { stdout };
+                Err(anyhow::anyhow!("the OS sandbox is not available: {info}; no worker was started"))
+            }
+            Err(e) => Err(anyhow::anyhow!(
+                "the OS sandbox is not available: {e}; no worker was started")),
+        }
+    });
+    match cached {
+        Ok(()) => Ok(()),
+        Err(e) => Err(anyhow::anyhow!("{e}")),
+    }
+}
+
 /// Whether Ollama reports the "vision" capability for `model`.
 pub fn model_has_vision(cfg: &Config, model: &str) -> bool {
     crate::ollama::Ollama::new(&cfg.ollama, std::time::Duration::from_secs(10))
@@ -432,6 +483,7 @@ fn sandbox_command(
     prog: &str,
     args: &[String],
 ) -> Result<Command> {
+    check_sandbox()?;
     let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let mut cmd = Command::new(if cfg!(target_os = "macos") { "/usr/bin/sandbox-exec" } else { "bwrap" });
     if cfg!(target_os = "macos") {
@@ -1261,5 +1313,32 @@ some text
         let j = a.join(" ");
         assert!(j.contains(&format!("--ro-bind /dev/null {}", d.join(".netrc").display())), "{j}");
         assert!(j.contains(&format!("--tmpfs {}", d.join(".ssh").display())), "{j}");
+    }
+
+    // ── sandbox_probe_argv tests ────────────────────────────────────────────
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandbox_probe_argv_macos() {
+        let argv = sandbox_probe_argv();
+        assert_eq!(argv, vec![
+            "/usr/bin/sandbox-exec".to_string(),
+            "-p".to_string(),
+            "(version 1)(allow default)".to_string(),
+            "/usr/bin/true".to_string(),
+        ]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn sandbox_probe_argv_linux() {
+        let argv = sandbox_probe_argv();
+        assert_eq!(argv, vec![
+            "bwrap".to_string(),
+            "--ro-bind".to_string(),
+            "/".to_string(),
+            "/".to_string(),
+            "true".to_string(),
+        ]);
     }
 }

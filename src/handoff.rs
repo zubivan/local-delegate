@@ -54,6 +54,8 @@ Verify: `cargo test -q parser`   <- optional per-task check (in addition to ## V
 Precise instructions and acceptance criteria for this step.
 
 ### [ ] T2: Next step
+Depends: T1          <- optional: run only if T1 succeeded; after a failure only dependents are skipped
+Protect: src/**/tests.rs, tests/**   <- optional: globs the worker must not change (the attempt fails if it does)
 One coherent, verifiable change per task; order tasks so each builds on the last.
 "#;
 
@@ -81,6 +83,12 @@ pub struct Task {
     pub status: char, // ' ' todo, 'x' done, '!' failed, '~' running, '-' skipped
     pub mode: String,
     pub verify: Vec<String>,
+    /// IDs of earlier tasks this one runs only after (a `Depends: T1, T2` line). Empty for
+    /// plans that don't use dependencies; a failed or skipped dependency blocks this task.
+    pub depends: Vec<String>,
+    /// Globs of files the worker must leave as they are (a `Protect: tests/**, *.lock` line); a change to
+    /// one fails the attempt, as batch `protect` does.
+    pub protect: Vec<String>,
     pub body: String,
 }
 
@@ -155,12 +163,22 @@ pub fn parse_plan(text: &str) -> Result<Plan> {
                 let (id, title) = rest.split_once(':').map(|(a, b)| (a.trim(), b.trim()))
                     .with_context(|| format!("line {}: task heading needs `ID: Title`", n + 1))?;
                 p.tasks.push(Task { id: id.into(), title: title.into(), status, mode: "edit".into(),
-                                    verify: vec![], body: String::new() });
+                                    verify: vec![], depends: vec![], protect: vec![], body: String::new() });
                 continue;
             }
             if let Some(task) = p.tasks.last_mut() {
                 if let Some(m) = t.trim().strip_prefix("Mode:") {
                     task.mode = m.split_whitespace().next().unwrap_or("edit").to_lowercase();
+                } else if let Some(v) = t.trim().strip_prefix("Depends:") {
+                    // `<- ...` is the template's annotation, not part of the value
+                    let v = v.split("<-").next().unwrap_or("");
+                    task.depends.extend(v.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+                } else if let Some(v) = t.trim().strip_prefix("Protect:") {
+                    let v = v.split("<-").next().unwrap_or("");
+                    for g in v.split(',').map(|g| g.trim().trim_matches('`')).filter(|s| !s.is_empty()) {
+                        glob::Pattern::new(g).with_context(|| format!("line {}: bad Protect glob {g:?}", n + 1))?;
+                        task.protect.push(g.to_string());
+                    }
                 } else if let Some(v) = t.trim().strip_prefix("Verify:") {
                     task.verify.extend(inline_cmd(v));
                 } else {
@@ -247,6 +265,67 @@ fn set_statuses(text: &str, statuses: &[char]) -> String {
 }
 
 // ------------------------------------------------------------------ run state
+
+/// Whether `task` must not run because one of its `Depends:` targets failed or was skipped.
+/// `statuses` maps a task id to "done", "failed" or "skipped"; the runner registers every task it
+/// skipped as "skipped" there, so dependency chains are resolved transitively by the caller. Returns the
+/// id of the blocking dependency. Pure: unit-tested in isolation.
+fn blocked_by(task: &Task, statuses: &std::collections::HashMap<String, String>) -> Option<String> {
+    for d in &task.depends {
+        match statuses.get(d).map(String::as_str).unwrap_or("") {
+            "failed" | "skipped" => return Some(d.to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The distinct `src/...` paths mentioned anywhere in a task's body (title + body text). A path ends at
+/// the next whitespace or punctuation; the same path counts once. Pure: unit-tested in isolation.
+fn src_paths_in(body: &str) -> Vec<String> {
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut rest = body;
+    while let Some(idx) = rest.find("src/") {
+        let start = idx + 4; // after `src/`
+        // A path runs until the next whitespace or punctuation. `.` is kept so extensions like
+        // `.rs` survive, but a trailing `.` (end of a sentence) is dropped.
+        let raw: String = rest[start..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+            .collect();
+        let token = raw.trim_end_matches('.').to_string();
+        // only treat it as a path if the `src/` was not the tail of a longer identifier
+        let before = &rest[..idx];
+        let ends_word = before.chars().last().map(|c| c.is_alphanumeric() || c == '-' || c == '_').unwrap_or(false);
+        if !token.is_empty() && !ends_word {
+            seen.insert(format!("src/{token}"));
+        }
+        rest = &rest[start..];
+    }
+    seen.into_iter().collect()
+}
+
+/// A warning when a single task looks too large for one worker: it mentions more than three distinct
+/// `src/...` paths or its body is over 2500 characters. Empty string when the task is fine.
+/// Pure: unit-tested in isolation.
+pub(crate) fn task_sizing_warning(task: &Task) -> String {
+    let big = src_paths_in(&task.body).len() > 3 || task.body.chars().count() > 2500;
+    if big { format!("task {} looks large for one worker; consider splitting it", task.id) } else { String::new() }
+}
+
+/// All task-sizing warnings for a plan, one per oversized task. Empty for plans that need no warning.
+pub(crate) fn task_sizing_warnings(plan: &Plan) -> Vec<String> {
+    plan.tasks.iter().map(|t| task_sizing_warning(t)).filter(|s| !s.is_empty()).collect()
+}
+
+/// The start message's / validate's note about tasks that look too large for one worker.
+/// Empty string when no task trips the threshold.
+pub(crate) fn task_sizing_note(plan: &Plan) -> String {
+    let w = task_sizing_warnings(plan);
+    if w.is_empty() { return String::new(); }
+    format!("\n{}", w.join("\n"))
+}
+
 pub(crate) fn repo_root(cwd: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"]).context("not inside a git repository")?))
 }
@@ -364,10 +443,47 @@ pub struct StartOpts<'a> {
     pub model: Option<String>,
     pub in_place: bool,
     pub foreground: bool,
+    /// Continue an earlier run (`resume`) instead of snapshotting the repo.
+    pub resume: Option<ResumeFrom>,
+}
+
+/// Where a resumed run starts: the old run's branch, with a failed task's commit applied as uncommitted changes.
+pub struct ResumeFrom {
+    /// The old run's base, so the new run's diff covers both runs' work.
+    pub base: String,
+    /// The commit the new branch starts from (the old run's branch).
+    pub start: String,
+    /// The failed task's commit, applied to the worktree for the worker to continue from.
+    pub apply: Option<String>,
+}
+
+/// The sentences of the resumed task's note for its earlier work, applied or not.
+const RESUME_APPLIED: &str = "Its changes are already in your working tree (uncommitted): continue from them.";
+fn resume_not_applied(commit: &str) -> String {
+    format!("Its changes could not be applied to the current code: read them with `git show {commit}` and redo what \
+still applies.")
+}
+
+/// Each `Depends:` id must name a task that comes earlier: one of `earlier` (tasks already in the run)
+/// or a task before it in `tasks`. A later, unknown or own id would never be satisfied.
+pub(crate) fn check_depends(tasks: &[Task], earlier: &[String]) -> Result<()> {
+    let mut seen: Vec<&str> = earlier.iter().map(|s| s.as_str()).collect();
+    for t in tasks {
+        for d in &t.depends {
+            if !seen.contains(&d.as_str()) {
+                let later = tasks.iter().any(|x| &x.id == d);
+                bail!("task {} depends on {d}, which {}", t.id,
+                      if later { "is not an earlier task (dependencies must come first)" } else { "is not a task in the plan" });
+            }
+        }
+        seen.push(&t.id);
+    }
+    Ok(())
 }
 
 pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
     let plan = parse_plan(&o.plan_text)?;
+    check_depends(&plan.tasks, &[])?;
     let repo = repo_root(o.cwd)?;
     check_tools(&plan.tools, &repo)?;
     exclude_ldg(&repo);
@@ -391,7 +507,13 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
     std::fs::write(run.join("journal.md"), format!("# Journal: {}\n\nRun {id}\n", plan.goal))?;
 
     let branch = format!("ldg/{id}");
-    let (head, snap, skipped) = snapshot(&repo, &artifact_excludes(&run))?;
+    let (head, snap, skipped) = match &o.resume {
+        Some(r) => (r.base.clone(), r.start.clone(), vec![]),
+        None => snapshot(&repo, &artifact_excludes(&run))?,
+    };
+    if o.resume.is_some() && o.in_place {
+        bail!("a resumed run needs its own worktree (not --in-place)");
+    }
     let wt = if o.in_place {
         git(&repo, &["switch", "-c", &branch])?; // note: dirty changes stay in the working tree
         repo.clone()
@@ -402,6 +524,15 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
         git(&repo, &["worktree", "add", "-q", "-b", &branch, &wt.to_string_lossy(), &snap])?;
         wt
     };
+    if let Some(c) = o.resume.as_ref().and_then(|r| r.apply.as_deref()) {
+        // the worker continues from the failed attempt's files; if they no longer apply, it reads them instead
+        if git(&wt, &["cherry-pick", "-n", c]).and_then(|_| git(&wt, &["reset", "-q"])).is_err() {
+            let _ = git(&wt, &["cherry-pick", "--abort"]);
+            let _ = git(&wt, &["reset", "-q", "--hard", "HEAD"]);
+            let text = o.plan_text.replace(RESUME_APPLIED, &resume_not_applied(c));
+            std::fs::write(run.join("plan.md"), text)?;
+        }
+    }
     let model = match o.model.as_deref() {
         // Unattended runs favour correctness over speed: use the handoff alias when it is installed.
         None | Some("") => {
@@ -447,9 +578,10 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
 worktree: {}\nbranch:   {branch} (from {})\nplan:     {}\n\
 It keeps running after this session ends. Resume later with `ldg handoff status` (or the handoff_status tool).\n\
 If this session stays open: run `ldg handoff wait {id}` as a background shell command now (in Claude Code: Bash with \
-run_in_background); it exits when the run ends, which wakes this session.{}{}",
+run_in_background); it exits when the run ends, which wakes this session.{}{}{}",
         pid, plan.tasks.len(), wt.display(), &snap[..12.min(snap.len())], run.join("plan.md").display(), skipped_note(&skipped),
-        missing_note(&repo, &plan.verify.iter().chain(plan.tasks.iter().flat_map(|t| &t.verify)).cloned().collect::<Vec<_>>(), &plan.tools)))
+        missing_note(&repo, &plan.verify.iter().chain(plan.tasks.iter().flat_map(|t| &t.verify)).cloned().collect::<Vec<_>>(), &plan.tools),
+        task_sizing_note(&plan)))
 }
 
 // ------------------------------------------------------------------ runner
@@ -549,9 +681,38 @@ pub fn run_plan(cfg: &Config, run: &Path) -> Result<()> {
     }
 
     let mut progress = String::new();
-    for (i, t) in plan.tasks.iter().enumerate() {
+    // A status per task id, as the runner learns them: "done", "failed" or "skipped". `blocked_by` reads
+    // this to skip a task whose `Depends:` target failed or was skipped; skipped tasks are registered here
+    // so a chain of dependencies (T3→T2→T1, T1 failed) is resolved transitively to the original failure.
+    let mut dep_status: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // A plan that uses `Depends:` lines skips only the dependents of a failed task and runs the rest;
+    // a plan without any such line keeps the old behaviour (Policy stop halts at the first failure).
+    let uses_depends = plan.tasks.iter().any(|t| !t.depends.is_empty());
+    // `plan` and `statuses` are kept in sync; `take_incoming` appends new tasks to both after each
+    // task finishes so queued tasks run in order after the current ones. A while loop over an index
+    // (not a `for` over `plan.tasks.iter()`) lets the borrow end between iterations so the vector can
+    // be grown.
+    let mut plan = plan;
+    let mut i = 0usize;
+    while i < plan.tasks.len() {
+        let t = plan.tasks[i].clone(); // clone so the borrow on plan.tasks ends immediately
         if t.status == 'x' || t.status == '-' {
             let _ = writeln!(progress, "- {} {} (done earlier)", t.id, t.title);
+            i += 1;
+            continue;
+        }
+        // A task whose dependency failed or was skipped does not run: it would start from broken code.
+        if let Some(blocker) = blocked_by(&t, &dep_status) {
+            let reason = format!("depends on {blocker}, which failed");
+            statuses[i] = '-';
+            text = set_statuses(&text, &statuses);
+            std::fs::write(run.join("plan.md"), &text)?;
+            dep_status.insert(t.id.clone(), "skipped".into());
+            st["tasks"][i] = json!({"id": t.id, "title": t.title, "status": "skipped", "reason": reason.clone()});
+            journal(run, &format!("\n## {} {} — skipped: {reason}\n", t.id, t.title));
+            let _ = writeln!(progress, "- {} {}: SKIPPED ({reason})", t.id, t.title);
+            save_state(run, &st)?;
+            i += 1;
             continue;
         }
         statuses[i] = '~';
@@ -564,9 +725,12 @@ pub fn run_plan(cfg: &Config, run: &Path) -> Result<()> {
         let checks: Vec<String> = t.verify.iter().chain(plan.verify.iter()).cloned().collect();
         let mut base_prompt = format!(
             "OVERALL GOAL: {}\n\nPROJECT CONTEXT:\n{}\n\nPROGRESS SO FAR (earlier tasks, already committed):\n{}\n\
-YOUR TASK — {}: {}\n{}\n\nACCEPTANCE: {}\nDo only this task; later tasks will be handled separately.",
+YOUR TASK — {}: {}\n{}\n\n{}ACCEPTANCE: {}\nDo only this task; later tasks will be handled separately.",
             plan.goal, plan.context, if progress.is_empty() { "(none yet)\n".into() } else { progress.clone() },
             t.id, t.title, t.body.trim(),
+            if t.protect.is_empty() { String::new() } else {
+                format!("Do not modify, create or delete files matching: {} (the task fails if you do).\n\n", t.protect.join(", "))
+            },
             if checks.is_empty() { "complete the task as described.".into() }
             else { format!("these commands must succeed: {}", checks.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")) });
 
@@ -639,7 +803,9 @@ find the root cause and fix it.")
                 attempts -= 1;
                 continue;
             }
-            (ok, vout) = if t.mode == "read" { (o.status == "success", String::new()) }
+            let touched = crate::batch::protected_changes(&wt, &t.protect);
+            (ok, vout) = if !touched.is_empty() { (false, crate::batch::rejected_protected(&touched)) }
+                else if t.mode == "read" { (o.status == "success", String::new()) }
                 else if baseline.is_some() && crate::checkpoint::capture(&wt, Some(&artifact_excludes(run))) == baseline {
                     (false, NO_CHANGES.to_string())
                 } else { verify(&wt, &checks, &tools) };
@@ -649,7 +815,10 @@ find the root cause and fix it.")
             if !ok && t.mode != "read" && !o.checkpoints.is_empty() {
                 let name = format!("{}-{}", st["id"].as_str().unwrap_or(""), t.id);
                 if let Some((turn, out)) = crate::checkpoint::recover(&wt, &o.checkpoints, Some(&artifact_excludes(run)), &name,
-                                                                      Duration::from_secs(600), &mut || verify(&wt, &checks, &tools)) {
+                                                                      Duration::from_secs(600), &mut || {
+                    if crate::batch::protected_changes(&wt, &t.protect).is_empty() { verify(&wt, &checks, &tools) }
+                    else { (false, String::new()) }
+                }) {
                     (ok, vout, restored) = (true, out, Some(turn));
                     journal(run, &format!("\nRestored the files as they were at turn {turn}: the newest snapshot that passes \
 verification (the worker's later edits broke it). Its final state is kept at `refs/ldg/discarded/{name}`."));
@@ -701,8 +870,12 @@ verification (the worker's later edits broke it). Its final state is kept at `re
         let _ = writeln!(progress, "- {} {}: {} — {}", t.id, t.title,
                          if ok { "done" } else { "FAILED (its changes were removed from your files; do not rely on them)" },
                          &summary[..summary.len().min(400)]);
-        save_state(run, &st)?;
-        if !ok && !plan.keep_going {
+        dep_status.insert(t.id.clone(), if ok { "done".to_string() } else { "failed".to_string() });
+        // Pick up tasks queued via `ldg handoff add` (files in <run>/incoming/): their tasks are
+        // appended to the in-memory list, plan.md and state so the growing loop runs them next.
+        let n = take_incoming(run, &mut text, &mut plan, &mut statuses, &mut st)?;
+        if n > 0 { save_state(run, &st)?; }
+        if !ok && !plan.keep_going && !uses_depends {
             for (j, tt) in plan.tasks.iter().enumerate().skip(i + 1) {
                 if tt.status != 'x' { st["tasks"][j]["status"] = "not started".into(); }
             }
@@ -710,6 +883,7 @@ verification (the worker's later edits broke it). Its final state is kept at `re
             st["error"] = format!("{} failed verification after {attempts} attempts", t.id).into();
             break;
         }
+        i += 1;
     }
     if st["state"] == "running" {
         let (ok, out) = verify(&wt, &plan.verify, &tools);
@@ -877,6 +1051,14 @@ first; in earlier runs these were often wrong although their checks passed.");
         let _ = writeln!(o, "Failed tasks' changes are on their own `-failed-` branches, not on the run branch: a squash \
 merge of the run leaves them out.");
     }
+    let skipped: Vec<String> = st["tasks"].as_array().into_iter().flatten()
+        .filter(|t| t["status"].as_str() == Some("skipped"))
+        .map(|t| format!("- {} {} ({})", t["id"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or(""),
+                         t["reason"].as_str().unwrap_or("a dependency failed")))
+        .collect();
+    if !skipped.is_empty() {
+        let _ = writeln!(o, "\nSkipped tasks (a dependency failed or was skipped):\n{}", skipped.join("\n"));
+    }
     if let Some(fv) = st.get("final_verify") {
         let _ = writeln!(o, "\nFinal verification: {}", if fv["ok"] == true { "PASSED" } else { "FAILED" });
         if fv["ok"] != true { let _ = writeln!(o, "```\n{}\n```", fv["output"].as_str().unwrap_or("").trim()); }
@@ -939,6 +1121,240 @@ pub fn done(cwd: &Path, id: Option<&str>, delete_branch: bool) -> Result<String>
     st["reviewed"] = true.into();
     save_state(&run, &st)?;
     Ok(msg + &format!("handoff {} marked reviewed", st["id"].as_str().unwrap_or("")))
+}
+
+// ------------------------------------------------------------------ resume a stopped or failed run
+
+/// The task a resumed run starts at: the first one that is not done or skipped-by-design, and its failed commit.
+fn resume_point(st: &Value) -> Option<(usize, Option<String>)> {
+    let tasks = st["tasks"].as_array()?;
+    let i = tasks.iter().position(|t| t["status"] != "done")?;
+    let c = tasks[i]["failed_branch"].as_str().filter(|b| !b.is_empty())
+        .and(tasks[i]["commit"].as_str()).filter(|c| !c.is_empty()).map(String::from);
+    Some((i, c))
+}
+
+/// The end of the journal's last section for `id` (its latest attempt: the worker's report and the failing check).
+fn last_attempt(journal: &str, id: &str, max: usize) -> String {
+    let head = format!("\n## {id} ");
+    let Some(at) = journal.rfind(&head) else { return String::new() };
+    let sec = &journal[at + 1..];
+    let sec = sec[3..].find("\n## ").map_or(sec, |e| &sec[..e + 3]).trim();
+    let chars: Vec<char> = sec.chars().collect();
+    if chars.len() <= max { sec.to_string() } else { format!("...{}", chars[chars.len() - max..].iter().collect::<String>()) }
+}
+
+/// The plan for the resumed run: done tasks stay `[x]`, every other task is to do again, and the task at `idx`
+/// gets `note` appended to its body.
+fn resume_plan_text(text: &str, st: &Value, idx: usize, note: &str) -> String {
+    let statuses: Vec<char> = st["tasks"].as_array().into_iter().flatten()
+        .map(|t| if t["status"] == "done" { 'x' } else { ' ' }).collect();
+    let text = set_statuses(text, &statuses);
+    // the task's section ends at the next `### ` or `## ` heading (or the end of the plan)
+    let mut seen = 0usize;
+    let mut out = String::with_capacity(text.len() + note.len());
+    let mut inside = false;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim_start();
+        let heading = t.starts_with("### [") || (t.starts_with("## ") && !t.starts_with("### "));
+        if heading && inside {
+            out.push_str(&format!("{note}\n\n"));
+            inside = false;
+        }
+        if t.starts_with("### [") {
+            inside = seen == idx;
+            seen += 1;
+        }
+        out.push_str(line);
+    }
+    if inside {
+        if !out.ends_with('\n') { out.push('\n'); }
+        out.push_str(&format!("\n{note}\n"));
+    }
+    out
+}
+
+/// Start a new run that continues a stopped or failed one: done tasks are not re-run, and the first unfinished
+/// task starts from its failed attempt's files with that attempt's report in its instructions. The old run is
+/// marked reviewed (its branches are kept).
+pub fn resume(cfg: &Config, cwd: &Path, id: Option<&str>, note: Option<&str>, model: Option<String>) -> Result<String> {
+    let repo = repo_root(cwd)?;
+    let run = find_run(&repo, id)?;
+    let st = load_state(&run)?;
+    let old = st["id"].as_str().unwrap_or("").to_string();
+    let state = effective_state(&st);
+    if state == "running" {
+        bail!("handoff {old} is still running; stop it first (ldg handoff stop)");
+    }
+    let Some((idx, failed)) = resume_point(&st) else { bail!("every task of handoff {old} is done: nothing to resume") };
+    let branch = st["branch"].as_str().unwrap_or("");
+    let from = git(&repo, &["rev-parse", branch]).with_context(|| format!("the run's branch {branch} is gone"))?;
+    let task = &st["tasks"][idx];
+    let tid = task["id"].as_str().unwrap_or("");
+    let mut para = String::new();
+    if task["status"] == "failed" {
+        let journal = std::fs::read_to_string(run.join("journal.md")).unwrap_or_default();
+        let report = last_attempt(&journal, tid, 1500);
+        let _ = write!(para, "An earlier attempt (handoff {old}) stopped:\n\n```\n{report}\n```\n\n{}",
+                       if failed.is_some() { RESUME_APPLIED } else { "It left no changes." });
+    }
+    if let Some(n) = note.filter(|n| !n.trim().is_empty()) {
+        let _ = write!(para, "{}Note from the reviewer: {}", if para.is_empty() { "" } else { "\n\n" }, n.trim());
+    }
+    let text = std::fs::read_to_string(run.join("plan.md"))?;
+    let plan_text = if para.is_empty() { resume_plan_text(&text, &st, usize::MAX, "") } else { resume_plan_text(&text, &st, idx, &para) };
+    let model = model.or_else(|| st["model"].as_str().map(String::from));
+    let out = start(cfg, StartOpts { plan_text, cwd: &repo, model, in_place: false, foreground: false,
+        resume: Some(ResumeFrom { base: st["base"].as_str().unwrap_or("").to_string(), start: from, apply: failed }) })?;
+    let closed = done(&repo, Some(&old), false).unwrap_or_else(|e| format!("could not mark {old} reviewed: {e}"));
+    Ok(format!("Resuming handoff {old} at {tid}.\n{out}\n{closed}"))
+}
+
+// ------------------------------------------------------------------ add tasks to a running run
+
+/// Write `content` to `run/incoming/<stamp>-<pid>.md` atomically (a temp file, then rename): the
+/// handoff runner owns `plan.md` and `state.json`, so another process hands it new tasks by dropping
+/// files it can poll, as question.rs does for answers.
+fn drop_incoming(run: &Path, content: &str) -> Result<PathBuf> {
+    let inc = run.join("incoming");
+    std::fs::create_dir_all(&inc)?;
+    let name = format!("{}-{}.md", now(), std::process::id());
+    let p = inc.join(&name);
+    let tmp = inc.join(format!("{}.tmp", name));
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, &p)?;
+    Ok(p)
+}
+
+/// Read `<run>/incoming/*.md` files (oldest first), parse each one into tasks, append those tasks to
+/// `plan`, `statuses`, `plan_text` (the `## Tasks` section of plan.md) and `state`'s task list, then
+/// delete the files. Returns the number of new tasks appended.
+///
+/// `plan` and `statuses` must be in sync (one status per task). `plan_text` is the current plan.md
+/// content; it is updated in-place and written to disk by the caller.
+///
+/// This is called by the runner after each task finishes so that tasks queued via `ldg handoff add`
+/// are picked up and run in the same loop.
+pub(crate) fn take_incoming(
+    run: &Path,
+    plan_text: &mut String,
+    plan: &mut Plan,
+    statuses: &mut Vec<char>,
+    state: &mut Value,
+) -> Result<usize> {
+    let inc = run.join("incoming");
+    if !inc.is_dir() { return Ok(0); }
+    // Sort by file name so the oldest (earliest timestamp) is processed first.
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&inc)
+        .map(|r| r.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.retain(|p| p.extension().is_some_and(|x| x == "md"));
+    files.sort();
+    let mut added = 0usize;
+    for path in &files {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("reading incoming file {}", path.display()))?;
+        let wrapped = format!("# Handoff: incoming\n\n## Tasks\n{content}\n");
+        let p = match parse_plan(&wrapped) {
+            Ok(p) => p,
+            Err(e) => {
+                journal(run, &format!("\n## incoming {}: skipped (parse error: {})",
+                                 path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                                 e.to_string()));
+                let _ = std::fs::remove_file(path);
+                continue;
+            }
+        };
+        // Append each task to the in-memory plan.
+        for t in &p.tasks {
+            plan.tasks.push(t.clone());
+            statuses.push(' '); // todo
+        }
+        // Append the task sections to the plan text, before any trailing content after the last task
+        // (e.g. a final `## Resume checklist`). We insert at the end of the `## Tasks` section.
+        let tasks_block: String = p.tasks.iter().map(|t| {
+            let mut s = format!("### [ ] {}: {}\n", t.id, t.title);
+            if t.mode != "edit" { s.push_str(&format!("Mode: {}\n", t.mode)); }
+            for d in &t.depends { s.push_str(&format!("Depends: {d}\n")); }
+            if !t.protect.is_empty() { s.push_str(&format!("Protect: {}\n", t.protect.join(", "))); }
+            for v in &t.verify { s.push_str(&format!("Verify: `{v}`\n")); }
+            s.push_str(&format!("{}\n", t.body.trim()));
+            s
+        }).collect();
+        // Insert tasks_block just before the last `## ` section after the tasks, or at the end.
+        // Simplest approach: find the position after the last task heading's body ends.
+        // Since set_statuses already handles the `## Tasks` section, we just append at the end
+        // of the plan text and then re-apply set_statuses to keep it clean.
+        *plan_text = format!("{plan_text}\n{tasks_block}");
+        // Add a "todo" entry to state's task list for each new task.
+        let tasks_arr = state["tasks"].as_array_mut().unwrap();
+        for t in &p.tasks {
+            tasks_arr.push(json!({"id": t.id, "title": t.title, "status": "todo"}));
+        }
+        journal(run, &format!("\n## incoming {}: appended {} task(s)",
+                     path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                     p.tasks.len()));
+        let _ = std::fs::remove_file(path);
+        added += p.tasks.len();
+    }
+    if added > 0 {
+        // Re-apply set_statuses so the plan text reflects the updated status array.
+        *plan_text = set_statuses(plan_text, statuses);
+        std::fs::write(run.join("plan.md"), plan_text)?;
+    }
+    Ok(added)
+}
+
+/// Queue more tasks for a handoff run that is still running. `tasks_markdown` is a string of task
+/// sections in the `### [ ] Tn: title` form (it is wrapped in a minimal plan and run through the
+/// existing parser). The run must be running, and the task ids must not already be in the run's
+/// `plan.md` or in files already waiting under `<run>/incoming/`. Returns a confirmation; the file is
+/// written atomically so the running process picks it up after its current task.
+pub fn add(cwd: &Path, id: Option<&str>, tasks_markdown: &str) -> Result<String> {
+    let run = find_run(&repo_root(cwd)?, id)?;
+    let st = load_state(&run)?;
+    if effective_state(&st) != "running" {
+        bail!("the run is {}: start a new run", effective_state(&st));
+    }
+    // Wrap the incoming markdown in a minimal plan so the existing parser can extract the task
+    // sections and validate them the same way it does a full plan.
+    let wrapped = format!("# Handoff: incoming\n\n## Tasks\n{tasks_markdown}\n");
+    let plan = parse_plan(&wrapped)?;
+    if plan.tasks.is_empty() {
+        bail!("no tasks in the markdown (need `### [ ] Tn: title` sections)");
+    }
+    // Reject ids already in the run's plan (its state's task list) or already waiting in incoming/.
+    let mut taken: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for t in st["tasks"].as_array().into_iter().flatten() {
+        if let Some(i) = t["id"].as_str() {
+            taken.insert(i.to_string());
+        }
+    }
+    let inc = run.join("incoming");
+    for e in std::fs::read_dir(&inc).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "md") {
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                if let Ok(p2) = parse_plan(&format!("# Handoff: incoming\n\n## Tasks\n{raw}\n")) {
+                    for t in &p2.tasks {
+                        taken.insert(t.id.clone());
+                    }
+                }
+            }
+        }
+    }
+    for t in &plan.tasks {
+        if taken.contains(&t.id) {
+            bail!("task id {:?} is already in the run's plan or waiting in incoming/", t.id);
+        }
+    }
+    let earlier: Vec<String> = st["tasks"].as_array().into_iter().flatten()
+        .filter_map(|t| t["id"].as_str().map(String::from)).collect();
+    check_depends(&plan.tasks, &earlier)?;
+    drop_incoming(&run, tasks_markdown)?;
+    let ids = plan.tasks.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+    Ok(format!("queued {} task(s) for handoff {}: {} (they run after the current task finishes)",
+               ids.len(), st["id"].as_str().unwrap_or(""), ids.join(", ")))
 }
 
 #[cfg(test)]
@@ -1327,6 +1743,147 @@ mod tests {
         assert_eq!(p.tasks[2].status, '!');
     }
 
+    #[test]
+    fn parse_plan_depends_line() {
+        // `Depends: T1` and a comma-separated list are parsed into task.depends; the body keeps its text.
+        let text = "# Handoff: x\n\n## Tasks\n### [ ] T1: first\nbody\n### [ ] T2: second\n\nDepends: T1\ndo the second thing\n### [ ] T3: third\nDepends: T1, T2\ndo the third thing\n";
+        let p = parse_plan(text).unwrap();
+        assert_eq!(p.tasks[0].depends, Vec::<String>::new());
+        assert_eq!(p.tasks[1].depends, vec!["T1".to_string()]);
+        assert_eq!(p.tasks[2].depends, vec!["T1".to_string(), "T2".to_string()]);
+        // the Depends line is not part of the body
+        assert!(!p.tasks[1].body.contains("Depends"));
+        assert!(p.tasks[1].body.contains("do the second thing"));
+        assert!(p.tasks[2].body.contains("do the third thing"));
+    }
+
+    // ---- blocked_by ----
+
+    fn task_depends(id: &str, deps: &[&str]) -> Task {
+        Task { id: id.into(), title: id.into(), status: ' ', mode: "edit".into(),
+               verify: vec![], depends: deps.iter().map(|s| s.to_string()).collect(), protect: vec![], body: "x\n".into() }
+    }
+
+    #[test]
+    fn blocked_by_direct_dependency_failed() {
+        let t = task_depends("T2", &["T1"]);
+        let mut s = std::collections::HashMap::new();
+        s.insert("T1".to_string(), "failed".to_string());
+        assert_eq!(blocked_by(&t, &s), Some("T1".to_string()));
+    }
+
+    #[test]
+    fn blocked_by_transitive_through_skip() {
+        // T3 -> T2 -> T1; T1 failed. The runner registers T2 as "skipped" so T3 resolves to T1 transitively.
+        let t = task_depends("T3", &["T2"]);
+        let mut s = std::collections::HashMap::new();
+        s.insert("T1".to_string(), "failed".to_string());
+        s.insert("T2".to_string(), "skipped".to_string());
+        assert_eq!(blocked_by(&t, &s), Some("T2".to_string()));
+    }
+
+    #[test]
+    fn blocked_by_none_when_dependency_done() {
+        let t = task_depends("T2", &["T1", "T3"]);
+        let mut s = std::collections::HashMap::new();
+        s.insert("T1".to_string(), "done".to_string());
+        s.insert("T3".to_string(), "done".to_string());
+        assert_eq!(blocked_by(&t, &s), None);
+    }
+
+    #[test]
+    fn blocked_by_no_dependencies() {
+        let t = task_depends("T1", &[]);
+        let mut s = std::collections::HashMap::new();
+        s.insert("T1".to_string(), "failed".to_string());
+        assert_eq!(blocked_by(&t, &s), None);
+    }
+
+    // ---- task sizing warning ----
+
+    fn task_with_body(id: &str, body: &str) -> Task {
+        Task { id: id.into(), title: id.into(), status: ' ', mode: "edit".into(),
+               verify: vec![], depends: vec![], protect: vec![], body: body.into() }
+    }
+
+    #[test]
+    fn src_paths_in_counts_distinct_paths() {
+        let paths = src_paths_in("edit src/a.rs and src/b.rs, also src/a.rs again, but not src/c.txt");
+        assert_eq!(paths, vec!["src/a.rs".to_string(), "src/b.rs".to_string(), "src/c.txt".to_string()]);
+    }
+
+    #[test]
+    fn src_paths_in_empty_when_none() {
+        assert!(src_paths_in("just some prose, no paths here").is_empty());
+    }
+
+    #[test]
+    fn src_paths_in_ignores_word_that_ends_in_src_slash() {
+        // `mysrc/foo` is not a path: the `src/` is the tail of a longer identifier.
+        assert!(src_paths_in("look at mysrc/foo for details").is_empty());
+    }
+
+    #[test]
+    fn task_sizing_warning_trips_on_four_src_paths() {
+        let t = task_with_body("T1", "touch src/a.rs, src/b.rs, src/c.rs and src/d.rs");
+        assert_eq!(task_sizing_warning(&t), "task T1 looks large for one worker; consider splitting it".to_string());
+    }
+
+    #[test]
+    fn task_sizing_warning_fine_at_three_src_paths() {
+        let t = task_with_body("T1", "touch src/a.rs, src/b.rs and src/c.rs only");
+        assert_eq!(task_sizing_warning(&t), String::new());
+    }
+
+    #[test]
+    fn task_sizing_warning_trips_on_long_body() {
+        let big = "x".repeat(2501);
+        let t = task_with_body("T2", &big);
+        assert_eq!(task_sizing_warning(&t), "task T2 looks large for one worker; consider splitting it".to_string());
+    }
+
+    #[test]
+    fn task_sizing_warning_fine_at_2500_chars() {
+        let ok = "x".repeat(2500);
+        let t = task_with_body("T2", &ok);
+        assert_eq!(task_sizing_warning(&t), String::new());
+    }
+
+    #[test]
+    fn task_sizing_warnings_collects_only_big_tasks() {
+        let plan = Plan {
+            goal: "g".into(), keep_going: false, max_turns: 40, context: String::new(),
+            prepare: vec![], verify: vec![], tools: serde_json::Value::Null,
+            tasks: vec![
+                task_with_body("T1", "touch src/a.rs, src/b.rs and src/c.rs only"),
+                task_with_body("T2", "touch src/a.rs, src/b.rs, src/c.rs and src/d.rs"),
+            ],
+        };
+        let w = task_sizing_warnings(&plan);
+        assert_eq!(w, vec!["task T2 looks large for one worker; consider splitting it".to_string()]);
+    }
+
+    #[test]
+    fn task_sizing_note_empty_for_small_plan() {
+        let plan = Plan {
+            goal: "g".into(), keep_going: false, max_turns: 40, context: String::new(),
+            prepare: vec![], verify: vec![], tools: serde_json::Value::Null,
+            tasks: vec![task_with_body("T1", "touch src/a.rs and src/b.rs")],
+        };
+        assert_eq!(task_sizing_note(&plan), String::new());
+    }
+
+    #[test]
+    fn task_sizing_note_lists_big_task() {
+        let plan = Plan {
+            goal: "g".into(), keep_going: false, max_turns: 40, context: String::new(),
+            prepare: vec![], verify: vec![], tools: serde_json::Value::Null,
+            tasks: vec![task_with_body("T1", "touch src/a.rs, src/b.rs, src/c.rs and src/d.rs")],
+        };
+        let n = task_sizing_note(&plan);
+        assert!(n.contains("task T1 looks large for one worker; consider splitting it"));
+    }
+
     // ------------------------------------------------------------------ answer / status question section
 
     /// A minimal handoff run inside a throwaway git repo: the repo dir, and the run dir under it.
@@ -1380,5 +1937,269 @@ mod tests {
         let out = status(&repo, Some("status-default")).unwrap();
         assert!(out.contains("Answered by default"), "default answer not shown:\n{out}");
         assert!(!out.contains("Questions waiting for an answer"), "a defaulted question is not open:\n{out}");
+    }
+
+    // ---- add: queue tasks for a running run ----
+
+    fn add_tasks_md(id: &str) -> String {
+        format!("### [ ] {id}: a new task\ndo the new thing\n")
+    }
+
+    #[test]
+    fn add_rejects_when_run_not_running() {
+        let (repo, _run) = run_dir("add-stopped", &json!({"state": "finished", "pid": 0}));
+        let err = add(&repo, Some("add-stopped"), &add_tasks_md("T2")).unwrap_err().to_string();
+        assert!(err.contains("the run is finished"), "unexpected error: {err}");
+        // nothing was queued
+        assert!(!_run.join("incoming").exists());
+    }
+
+    #[test]
+    fn add_rejects_duplicate_id() {
+        // The id is already in the run's plan task list.
+        let repo = crate::test_dir("handoff-add-dup");
+        let g = |args: &[&str]| git(&repo, args).unwrap();
+        g(&["init", "-q"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
+        let head = g(&["rev-parse", "HEAD"]);
+        let st = json!({
+            "id": "add-dup", "goal": "do it", "repo": repo, "worktree": repo, "branch": "ldg/x",
+            "base": &head, "snapshot": &head, "model": "test", "state": "running",
+            "started": now(), "pid": std::process::id(),
+            "tasks": [{"id": "T2", "title": "old", "status": "todo"}]});
+        let run = runs_dir(&repo).join("add-dup");
+        std::fs::create_dir_all(&run).unwrap();
+        save_state(&run, &st).unwrap();
+        let err = add(&repo, Some("add-dup"), &add_tasks_md("T2")).unwrap_err().to_string();
+        assert!(err.contains("T2"), "unexpected error: {err}");
+        assert!(!run.join("incoming").exists());
+    }
+
+    #[test]
+    fn add_writes_incoming_file() {
+        // A running run (live pid) accepts a new task and drops the file in incoming/.
+        let repo = crate::test_dir("handoff-add-writes");
+        let g = |args: &[&str]| git(&repo, args).unwrap();
+        g(&["init", "-q"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
+        let head = g(&["rev-parse", "HEAD"]);
+        let st = json!({
+            "id": "add-writes", "goal": "do it", "repo": repo, "worktree": repo, "branch": "ldg/x",
+            "base": &head, "snapshot": &head, "model": "test", "state": "running",
+            "started": now(), "pid": std::process::id(), "tasks": []});
+        let run = runs_dir(&repo).join("add-writes");
+        std::fs::create_dir_all(&run).unwrap();
+        save_state(&run, &st).unwrap();
+        let msg = add(&repo, Some("add-writes"), &add_tasks_md("T9")).unwrap();
+        assert!(msg.contains("T9"), "unexpected msg: {msg}");
+        let inc = run.join("incoming");
+        let files: Vec<std::path::PathBuf> = std::fs::read_dir(&inc).unwrap()
+            .flatten().map(|e| e.path()).collect();
+        assert_eq!(files.len(), 1, "exactly one incoming file");
+        assert!(files[0].file_name().unwrap().to_string_lossy().ends_with(".md"));
+        let body = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(body.contains("### [ ] T9"), "incoming file keeps the task markdown:\n{body}");
+        // no temp file was left behind
+        assert!(std::fs::read_dir(&inc).unwrap().flatten().all(|e| !e.path().extension().is_some_and(|x| x == "tmp")));
+    }
+
+    // ---- take_incoming ----
+
+    /// A minimal plan text with one existing task T1.
+    fn simple_plan_text() -> String {
+        "# Handoff: test\n\n## Tasks\n### [ ] T1: first\ndo the first thing\n".to_string()
+    }
+
+    #[test]
+    fn take_incoming_no_incoming_dir_returns_zero() {
+        let run = crate::test_dir("handoff-take-none");
+        let mut text = simple_plan_text();
+        let mut plan = parse_plan(&text).unwrap();
+        let mut statuses = plan.tasks.iter().map(|t| t.status).collect::<Vec<char>>();
+        let mut state = json!({"id": "x", "tasks": [{"id": "T1", "title": "first", "status": "todo"}]});
+        let n = take_incoming(&run, &mut text, &mut plan, &mut statuses, &mut state).unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(plan.tasks.len(), 1);
+    }
+
+    #[test]
+    fn take_incoming_appends_task_to_plan_and_state() {
+        let run = crate::test_dir("handoff-take-append");
+        // Create incoming dir with a task file.
+        let inc = run.join("incoming");
+        std::fs::create_dir_all(&inc).unwrap();
+        let content = "### [ ] T2: second\ndo the second thing\n";
+        std::fs::write(inc.join("1000-1.md"), content).unwrap();
+        let mut text = simple_plan_text();
+        let mut plan = parse_plan(&text).unwrap();
+        let mut statuses = vec![' '];
+        let mut state = json!({"id": "x", "tasks": [{"id": "T1", "title": "first", "status": "todo"}]});
+        let n = take_incoming(&run, &mut text, &mut plan, &mut statuses, &mut state).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(plan.tasks.len(), 2);
+        assert_eq!(plan.tasks[1].id, "T2");
+        assert_eq!(plan.tasks[1].title, "second");
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[1], ' '); // todo
+        // state task list grew
+        let tasks_arr = state["tasks"].as_array().unwrap();
+        assert_eq!(tasks_arr.len(), 2);
+        assert_eq!(tasks_arr[1]["id"], "T2");
+        assert_eq!(tasks_arr[1]["status"], "todo");
+        // incoming file was deleted
+        assert!(!inc.join("1000-1.md").exists());
+        // plan text was updated on disk
+        let disk = std::fs::read_to_string(run.join("plan.md")).unwrap();
+        assert!(disk.contains("### [ ] T2:"), "plan.md on disk should contain T2:\n{disk}");
+    }
+
+    #[test]
+    fn take_incoming_multiple_files_oldest_first() {
+        let run = crate::test_dir("handoff-take-multi");
+        let inc = run.join("incoming");
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::write(inc.join("1000-1.md"), "### [ ] T2: second\ndo it two\n").unwrap();
+        std::fs::write(inc.join("2000-2.md"), "### [ ] T3: third\ndo it three\n").unwrap();
+        let mut text = simple_plan_text();
+        let mut plan = parse_plan(&text).unwrap();
+        let mut statuses = vec![' '];
+        let mut state = json!({"id": "x", "tasks": [{"id": "T1", "title": "first", "status": "todo"}]});
+        let n = take_incoming(&run, &mut text, &mut plan, &mut statuses, &mut state).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(plan.tasks.len(), 3);
+        // oldest first: T2 then T3
+        assert_eq!(plan.tasks[1].id, "T2");
+        assert_eq!(plan.tasks[2].id, "T3");
+        assert_eq!(statuses.len(), 3);
+        assert_eq!(statuses[1], ' ');
+        assert_eq!(statuses[2], ' ');
+        // all incoming files deleted
+        let remaining: Vec<_> = std::fs::read_dir(&inc).unwrap().flatten().map(|e| e.path()).collect();
+        assert!(remaining.is_empty(), "incoming dir should be empty: {remaining:?}");
+    }
+
+    #[test]
+    fn take_incoming_ignores_unparseable_files() {
+        let run = crate::test_dir("handoff-take-bad");
+        let inc = run.join("incoming");
+        std::fs::create_dir_all(&inc).unwrap();
+        // A bad file (no title, no tasks)
+        std::fs::write(inc.join("1000-bad.md"), "this is not a plan\n").unwrap();
+        // A good file
+        std::fs::write(inc.join("2000-good.md"), "### [ ] T2: ok\nbody text\n").unwrap();
+        let mut text = simple_plan_text();
+        let mut plan = parse_plan(&text).unwrap();
+        let mut statuses = vec![' '];
+        let mut state = json!({"id": "x", "tasks": [{"id": "T1", "title": "first", "status": "todo"}]});
+        let n = take_incoming(&run, &mut text, &mut plan, &mut statuses, &mut state).unwrap();
+        assert_eq!(n, 1); // only the good one
+        assert_eq!(plan.tasks.len(), 2);
+        assert_eq!(plan.tasks[1].id, "T2");
+        // both files deleted (the bad one is skipped but still cleaned up)
+        let remaining: Vec<_> = std::fs::read_dir(&inc).unwrap().flatten().map(|e| e.path()).collect();
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn take_incoming_updates_existing_status_in_plan_md() {
+        let run = crate::test_dir("handoff-take-status");
+        let inc = run.join("incoming");
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::write(inc.join("1000-1.md"), "### [ ] T2: second\ndo it\n").unwrap();
+        // T1 is done ('x')
+        let mut text = "# Handoff: test\n\n## Tasks\n### [x] T1: first\ndo the first thing\n".to_string();
+        let mut plan = parse_plan(&text).unwrap();
+        let mut statuses = vec!['x'];
+        let mut state = json!({"id": "x", "tasks": [{"id": "T1", "title": "first", "status": "done"}]});
+        let n = take_incoming(&run, &mut text, &mut plan, &mut statuses, &mut state).unwrap();
+        assert_eq!(n, 1);
+        // T1's status is preserved, T2 is new with ' '
+        assert_eq!(statuses[0], 'x');
+        assert_eq!(statuses[1], ' ');
+        let disk = std::fs::read_to_string(run.join("plan.md")).unwrap();
+        assert!(disk.contains("### [x] T1:"), "T1 status preserved:\n{disk}");
+        assert!(disk.contains("### [ ] T2:"), "T2 added:\n{disk}");
+    }
+
+    #[test]
+    fn check_depends_accepts_earlier_and_rejects_later_unknown_and_self() {
+        let ok = vec![task_depends("T1", &[]), task_depends("T2", &["T1"])];
+        assert!(check_depends(&ok, &[]).is_ok());
+        let fwd = vec![task_depends("T1", &["T2"]), task_depends("T2", &[])];
+        assert!(check_depends(&fwd, &[]).unwrap_err().to_string().contains("not an earlier task"));
+        let unknown = vec![task_depends("T1", &["T9"])];
+        assert!(check_depends(&unknown, &[]).unwrap_err().to_string().contains("T1 depends on T9"));
+        assert!(check_depends(&[task_depends("T1", &["T1"])], &[]).is_err());
+        // tasks added to a running run may depend on the run's existing tasks
+        assert!(check_depends(&[task_depends("T5", &["T1"])], &["T1".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn parse_plan_protect_and_repeated_depends_lines() {
+        let text = "# Handoff: x\n\n## Tasks\n### [ ] T1: a\ndo a\n### [ ] T2: b\ndo b\n### [ ] T3: c\n\
+Depends: T1\nDepends: T2\nProtect: tests/**, src/*_tests.rs\ndo c\n";
+        let p = parse_plan(text).unwrap();
+        assert_eq!(p.tasks[2].depends, vec!["T1".to_string(), "T2".to_string()]);
+        assert_eq!(p.tasks[2].protect, vec!["tests/**".to_string(), "src/*_tests.rs".to_string()]);
+        assert!(!p.tasks[2].body.contains("Protect"));
+        assert!(p.tasks[0].protect.is_empty());
+        let bad = "# Handoff: x\n\n## Tasks\n### [ ] T1: a\nProtect: src/[\ndo a\n";
+        assert!(parse_plan(bad).unwrap_err().to_string().contains("bad Protect glob"));
+    }
+
+    #[test]
+    fn protected_change_in_handoff_worktree_is_reported() {
+        let d = crate::test_dir("handoff-protect");
+        let git = |a: &[&str]| { std::process::Command::new("git").args(a).current_dir(&d).output().unwrap(); };
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(d.join("tests")).unwrap();
+        std::fs::write(d.join("tests/a.rs"), "keep").unwrap();
+        std::fs::write(d.join("lib.rs"), "x").unwrap();
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]);
+        std::fs::write(d.join("lib.rs"), "y").unwrap();
+        let globs = vec!["tests/**".to_string()];
+        assert!(crate::batch::protected_changes(&d, &globs).is_empty());
+        std::fs::write(d.join("tests/a.rs"), "changed").unwrap();
+        let touched = crate::batch::protected_changes(&d, &globs);
+        assert_eq!(touched, vec!["tests/a.rs".to_string()]);
+        assert!(crate::batch::rejected_protected(&touched).starts_with("REJECTED"));
+    }
+
+    #[test]
+    fn resume_point_is_first_unfinished_task_with_its_failed_commit() {
+        let st = json!({"tasks": [
+            {"id": "T1", "status": "done", "commit": "a1"},
+            {"id": "T2", "status": "failed", "commit": "b2", "failed_branch": "ldg/x-failed-T2"},
+            {"id": "T3", "status": "not started"}]});
+        assert_eq!(resume_point(&st), Some((1, Some("b2".to_string()))));
+        let st = json!({"tasks": [{"id": "T1", "status": "done"}, {"id": "T2", "status": "failed", "commit": "", "failed_branch": ""}]});
+        assert_eq!(resume_point(&st), Some((1, None)));
+        let st = json!({"tasks": [{"id": "T1", "status": "done"}]});
+        assert_eq!(resume_point(&st), None);
+    }
+
+    #[test]
+    fn last_attempt_takes_the_latest_section_and_clips_from_the_start() {
+        let j = "# Journal\n\n## T1 a — attempt 1\nfirst\n\n## T2 b — attempt 1\nother\n\n## T1 a — attempt 2\nsecond try\nFAILED x\n";
+        let s = last_attempt(j, "T1", 1500);
+        assert!(s.starts_with("## T1 a — attempt 2") && s.ends_with("FAILED x"), "{s}");
+        assert!(!s.contains("other"));
+        assert_eq!(last_attempt(j, "T1", 8), "...FAILED x");
+        assert_eq!(last_attempt(j, "T9", 100), "");
+    }
+
+    #[test]
+    fn resume_plan_text_keeps_done_resets_others_and_appends_note() {
+        let text = "# Handoff: g\n\n## Tasks\n\n### [x] T1: a\ndo a\n\n### [!] T2: b\ndo b\n\n### [ ] T3: c\ndo c\n";
+        let st = json!({"tasks": [{"id": "T1", "status": "done"}, {"id": "T2", "status": "failed"}, {"id": "T3", "status": "not started"}]});
+        let out = resume_plan_text(text, &st, 1, "NOTE");
+        let p = parse_plan(&out).unwrap();
+        assert_eq!(p.tasks.iter().map(|t| t.status).collect::<String>(), "x  ");
+        assert!(p.tasks[1].body.contains("do b") && p.tasks[1].body.contains("NOTE"), "{out}");
+        assert!(!p.tasks[0].body.contains("NOTE") && !p.tasks[2].body.contains("NOTE"));
+        // the last task's note goes at the end
+        let out = resume_plan_text(text, &st, 2, "LAST");
+        assert!(parse_plan(&out).unwrap().tasks[2].body.contains("LAST"));
     }
 }

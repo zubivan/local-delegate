@@ -51,6 +51,11 @@ it gets. Include:
    - **Precise or tuning-heavy work needs the method, the expected result and a number.** Give the method step
      by step instead of naming it, describe what a correct result looks like, and add a measurable bar the check
      can test. A short description of the goal is not enough: workers then pass weak checks with wrong results.
+   - **Size it to one worker.** One function or one coherent change plus its tests per task. Split wiring
+     (an MCP tool, a CLI subcommand, docs) into separate tasks. Tasks that touch more than about three source
+     files or list several deliverables tend to run out of turns; `ldg handoff validate` warns when a task
+     mentions more than three distinct `src/...` paths or is over ~2500 characters. Use `Depends:` for tasks
+     that build on another task, and `Protect:` for the tests the worker must keep.
 6. `Policy: continue` (under the title) only if tasks are independent; the default stops at the first failure.
 
 ## Launch

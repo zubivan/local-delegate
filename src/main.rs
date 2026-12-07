@@ -228,6 +228,14 @@ enum BatchCmd {
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
     },
+    /// Add tasks to a running batch: a JSON file with {"tasks": [...]}, same fields as batch_start.
+    Add {
+        spec: PathBuf,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
     /// Internal: execute a batch directory.
     #[command(hide = true)]
     Run { dir: PathBuf },
@@ -345,6 +353,26 @@ enum HandoffCmd {
         #[arg(long)]
         delete_branch: bool,
     },
+    /// Continue a stopped or failed run in a new run, from the first unfinished task's failed attempt.
+    Resume {
+        id: Option<String>,
+        /// Guidance added to the resumed task's instructions.
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
+    /// Queue more tasks for a running run (the tasks_markdown is a `### [ ] Tn: title` plan body).
+    Add {
+        #[arg(long)]
+        run: Option<String>,
+        /// A markdown file with `### [ ] Tn: title` task sections
+        tasks: PathBuf,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+    },
     /// Print the plan format.
     Template,
     /// Check that a plan file parses.
@@ -407,6 +435,10 @@ fn main() -> Result<()> {
                     }
                     batch::start(&cfg, &v)
                 }
+                BatchCmd::Add { spec, id, cwd } => {
+                    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&spec)?)?;
+                    batch::add(&cwd, id.as_deref(), &v["tasks"])
+                }
                 BatchCmd::Run { dir } => batch::run(&cfg, &dir).map(|_| String::new()),
                 BatchCmd::Status { id, task, cwd } => batch::status(&cwd, id.as_deref(), task.as_deref()),
                 BatchCmd::Wait { id, cwd, hours } => batch::wait(&cwd, id.as_deref(), std::time::Duration::from_secs(hours * 3600)),
@@ -426,7 +458,7 @@ fn main() -> Result<()> {
         Cmd::Handoff { cmd } => {
             let out = match cmd {
                 HandoffCmd::Start { plan, cwd, model, in_place, foreground } => handoff::start(&cfg, handoff::StartOpts {
-                    plan_text: std::fs::read_to_string(&plan)?, cwd: &cwd, model, in_place, foreground }),
+                    plan_text: std::fs::read_to_string(&plan)?, cwd: &cwd, model, in_place, foreground, resume: None }),
                 HandoffCmd::Run { run_dir } => handoff::run_plan(&cfg, &run_dir).map(|_| String::new()),
                 HandoffCmd::Status { id, cwd } => handoff::status(&cwd, id.as_deref()),
                 HandoffCmd::Wait { id, cwd, hours } => handoff::wait(&cwd, id.as_deref(), std::time::Duration::from_secs(hours * 3600)),
@@ -434,13 +466,19 @@ fn main() -> Result<()> {
                 HandoffCmd::Stop { id, cwd } => handoff::stop(&cwd, id.as_deref()),
                 HandoffCmd::Answer { answer, run, cwd } => handoff::answer(&cwd, run.as_deref(), &answer),
                 HandoffCmd::Done { id, cwd, delete_branch } => handoff::done(&cwd, id.as_deref(), delete_branch),
+                HandoffCmd::Resume { id, note, model, cwd } => handoff::resume(&cfg, &cwd, id.as_deref(), note.as_deref(), model),
+                HandoffCmd::Add { run, tasks, cwd } => handoff::add(&cwd, run.as_deref(), &std::fs::read_to_string(tasks)?),
                 HandoffCmd::Template => Ok(handoff::PLAN_FORMAT.to_string()),
-                HandoffCmd::Validate { plan } => handoff::parse_plan(&std::fs::read_to_string(plan)?).map(|p| {
+                HandoffCmd::Validate { plan } => handoff::parse_plan(&std::fs::read_to_string(plan)?)
+                    .and_then(|p| handoff::check_depends(&p.tasks, &[]).map(|_| p)).map(|p| {
                     let mut s = format!("OK: {} ({} tasks, policy {})\nprepare: {:?}\nverify: {:?}\n", p.goal,
                         p.tasks.len(), if p.keep_going { "continue" } else { "stop" }, p.prepare, p.verify);
-                    for t in p.tasks {
-                        s += &format!("  [{}] {}: {} (mode {}, extra verify {:?})\n", t.status, t.id, t.title, t.mode, t.verify);
+                    for t in &p.tasks {
+                        s += &format!("  [{}] {}: {} (mode {}, extra verify {:?}{}{})\n", t.status, t.id, t.title, t.mode, t.verify,
+                            if t.depends.is_empty() { String::new() } else { format!(", depends on {}", t.depends.join(", ")) },
+                            if t.protect.is_empty() { String::new() } else { format!(", protects {}", t.protect.join(", ")) });
                     }
+                    s += &handoff::task_sizing_note(&p);
                     s
                 }),
             }?;
