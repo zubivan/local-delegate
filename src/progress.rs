@@ -65,7 +65,9 @@ const STUCK_ERR_WINDOW: u64 = 8;
 const STUCK_SAME_ERRORS: usize = 4;
 
 /// A command's identity for "the same thing again": the first 24 characters after any `cd X && `, whitespace
-/// collapsed; inline-code runs (`node -e`, `python3 -c`) are one command whatever their code.
+/// collapsed, plus the numbers in the command; inline-code runs (`node -e`, `python3 -c`) are one command
+/// whatever their code. The numbers and a read's offset/limit are part of it so that paging through a file
+/// (`read f` at another offset, `sed -n '100,200p' f`) counts as progress, not repetition.
 fn signature(name: &str, args: &Value) -> String {
     match name {
         "bash" | "Bash" => {
@@ -79,9 +81,16 @@ fn signature(name: &str, args: &Value) -> String {
                     return format!("bash {prog} {flag}");
                 }
             }
-            format!("bash {}", words.join(" ").chars().take(24).collect::<String>())
+            let nums: Vec<&str> = c.split(|ch: char| !ch.is_ascii_digit()).filter(|n| !n.is_empty()).collect();
+            let head = words.join(" ").chars().take(24).collect::<String>();
+            if nums.is_empty() { format!("bash {head}") } else { format!("bash {head} #{}", nums.join(",")) }
         }
-        _ => format!("{name} {}", args["path"].as_str().or(args["file_path"].as_str()).unwrap_or("")),
+        _ => {
+            let path = args["path"].as_str().or(args["file_path"].as_str()).unwrap_or("");
+            let range = ["offset", "limit"].iter().filter_map(|k| args[*k].as_u64()).map(|n| n.to_string())
+                .collect::<Vec<_>>().join(",");
+            if range.is_empty() { format!("{name} {path}") } else { format!("{name} {path} @{range}") }
+        }
     }
 }
 
@@ -1143,5 +1152,16 @@ mod replay {
             let _ = std::fs::remove_file(&t.status_path);
             let _ = std::fs::remove_file(&t.transcript_path);
         }
+    }
+
+    #[test]
+    fn paging_through_a_file_is_not_repetition() {
+        let r = |o: u64| signature("read", &json!({"path": "src/handoff.rs", "offset": o, "limit": 200}));
+        assert_ne!(r(1), r(201));
+        assert_eq!(r(1), r(1));
+        let b = |c: &str| signature("bash", &json!({"command": c}));
+        assert_ne!(b("nl -ba src/handoff.rs | sed -n '1,100p'"), b("nl -ba src/handoff.rs | sed -n '101,200p'"));
+        assert_eq!(b("cargo test -q parser"), b("cargo test -q parser"));
+        assert_eq!(b("node -e 'console.log(1)'"), b("node -e 'console.log(2)'"));
     }
 }
