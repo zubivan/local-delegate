@@ -25,7 +25,7 @@ Run `ldg status` (or the `local_status` MCP tool) first.
 | `Ollama unreachable` | `open -a Ollama`; check `curl localhost:11434/api/version`. |
 | `ld-coder (MISSING)` | Run `scripts/setup.sh` to create the aliases. |
 | First call slow (5–10 s extra) | Cold load. Set `OLLAMA_KEEP_ALIVE=30m` (`--server-env`). |
-| Every call reloads the model | Something passes a different `num_ctx`; fix it in the Modelfile alias instead. Also check that two models aren't evicting each other (`OLLAMA_MAX_LOADED_MODELS=1`, same model for smart and fast). |
+| Every call reloads the model | Something passes a different `num_ctx`; fix it in the Modelfile alias. Also check that two models aren't evicting each other (`OLLAMA_MAX_LOADED_MODELS=1`, same model for smart and fast). |
 | local_task: `denied tool calls` | In read mode, shell is limited to `allow_commands`. In edit mode with the sandbox, writes outside cwd and network access fail by design: pre-fetch deps (`cargo fetch`, `npm ci`) before delegating. |
 | local_task `error_max_turns` | Task too broad: split it, or raise `max_turns`. |
 | local_task returns nothing / `spawning claude` error | Set `LOCAL_DELEGATE_CLAUDE` to the claude binary path (the MCP server's PATH may lack ~/.local/bin). |
@@ -36,7 +36,7 @@ Run `ldg status` (or the `local_status` MCP tool) first.
 | Memory pressure / swap | One ~25 GB model plus 64K context is the budget on 48 GB. Don't run two big models; lower `num_ctx` in modelfiles/ld-coder.Modelfile. |
 
 Call log: `~/.local/state/local-delegate.jsonl` (when `LOCAL_DELEGATE_LOG` is set) records the model, seconds,
-turns and status of every delegation, so you can see what delegation is actually saving.
+turns and status of every delegation so you can see what delegation is actually saving.
 
 ## Run Claude Code fully locally
 

@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Turn limit of a task's first attempt. A run that passes had its checks green well before the limit, and a
-/// run that reaches the limit is a warning sign: it has been spinning without finishing. Checkpoints
-/// (crate::checkpoint) keep a passing state reached before the limit.
+/// Turn limit of a task's first attempt. A run that passes clears its checks well before the limit;
+/// hitting the limit means the worker spun without finishing, so it is a warning sign.
+/// Checkpoints (crate::checkpoint) keep a passing state reached before the limit.
 const DEFAULT_TURNS: u64 = 40;
 
 pub const PLAN_FORMAT: &str = r#"# Handoff: <one-line goal>
@@ -83,10 +83,10 @@ pub struct Task {
     pub status: char, // ' ' todo, 'x' done, '!' failed, '~' running, '-' skipped
     pub mode: String,
     pub verify: Vec<String>,
-    /// IDs of earlier tasks this one runs only after (a `Depends: T1, T2` line). Empty for
-    /// plans that don't use dependencies; a failed or skipped dependency blocks this task.
+    /// Earlier tasks this one runs only after (a `Depends: T1, T2` line); empty unless the plan uses
+    /// dependencies. A failed or skipped dependency blocks this task.
     pub depends: Vec<String>,
-    /// Globs of files the worker must leave as they are (a `Protect: tests/**, *.lock` line); a change to
+    /// Globs of files the worker must not change (a `Protect: tests/**, *.lock` line); a change to
     /// one fails the attempt, as batch `protect` does.
     pub protect: Vec<String>,
     pub body: String,
@@ -101,7 +101,7 @@ pub struct Plan {
     pub context: String,
     pub prepare: Vec<String>,
     pub verify: Vec<String>,
-    /// `## Tools` (crate::tools shape): `path: <dir>`, `env: KEY=value`, `writable: <dir>` lines
+    /// `## Tools` block (crate::tools shape): `path:`, `env:`, `writable:` lines
     pub tools: Value,
     pub tasks: Vec<Task>,
 }
@@ -170,7 +170,7 @@ pub fn parse_plan(text: &str) -> Result<Plan> {
                 if let Some(m) = t.trim().strip_prefix("Mode:") {
                     task.mode = m.split_whitespace().next().unwrap_or("edit").to_lowercase();
                 } else if let Some(v) = t.trim().strip_prefix("Depends:") {
-                    // `<- ...` is the template's annotation, not part of the value
+                    // `<- ...` is the template's annotation, not the value
                     let v = v.split("<-").next().unwrap_or("");
                     task.depends.extend(v.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(String::from));
                 } else if let Some(v) = t.trim().strip_prefix("Protect:") {
@@ -266,10 +266,9 @@ fn set_statuses(text: &str, statuses: &[char]) -> String {
 
 // ------------------------------------------------------------------ run state
 
-/// Whether `task` must not run because one of its `Depends:` targets failed or was skipped.
-/// `statuses` maps a task id to "done", "failed" or "skipped"; the runner registers every task it
-/// skipped as "skipped" there, so dependency chains are resolved transitively by the caller. Returns the
-/// id of the blocking dependency. Pure: unit-tested in isolation.
+/// The `Depends:` target that blocks `task` because it failed or was skipped, or none.
+/// `statuses` maps an id to "done", "failed" or "skipped"; the caller registers skipped tasks there, so
+/// chains resolve transitively. Pure: unit-tested in isolation.
 fn blocked_by(task: &Task, statuses: &std::collections::HashMap<String, String>) -> Option<String> {
     for d in &task.depends {
         match statuses.get(d).map(String::as_str).unwrap_or("") {
@@ -280,21 +279,20 @@ fn blocked_by(task: &Task, statuses: &std::collections::HashMap<String, String>)
     None
 }
 
-/// The distinct `src/...` paths mentioned anywhere in a task's body (title + body text). A path ends at
-/// the next whitespace or punctuation; the same path counts once. Pure: unit-tested in isolation.
+/// The distinct `src/...` paths mentioned in a task's body; a path ends at the next whitespace or
+/// punctuation. Pure: unit-tested in isolation.
 fn src_paths_in(body: &str) -> Vec<String> {
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut rest = body;
     while let Some(idx) = rest.find("src/") {
         let start = idx + 4; // after `src/`
-        // A path runs until the next whitespace or punctuation. `.` is kept so extensions like
-        // `.rs` survive, but a trailing `.` (end of a sentence) is dropped.
+        // Keep `.` so `.rs` survives, but drop a trailing `.` (end of a sentence).
         let raw: String = rest[start..]
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
             .collect();
         let token = raw.trim_end_matches('.').to_string();
-        // only treat it as a path if the `src/` was not the tail of a longer identifier
+        // Reject when `src/` is the tail of a longer identifier
         let before = &rest[..idx];
         let ends_word = before.chars().last().map(|c| c.is_alphanumeric() || c == '-' || c == '_').unwrap_or(false);
         if !token.is_empty() && !ends_word {
@@ -370,15 +368,13 @@ pub(crate) fn effective_state(st: &Value) -> String {
     }
 }
 
-/// Commit everything in `repo` (incl. untracked, honouring ignores) into a snapshot commit without
-/// touching the user's index or working tree. Returns HEAD itself if the tree is clean.
-/// Untracked files at least this big stay out of the snapshot: they are almost never inputs to the task, and a
-/// squash merge of the run would commit them: a large untracked file (say a photo) is never an input to the
-/// task, and it would land on the run branch.
+/// Commit everything in `repo` (untracked included, ignoring ignored files) into a snapshot commit without
+/// touching the user's index or working tree; returns HEAD itself if the tree is clean.
+/// Untracked files at least this big stay out of the snapshot: a large untracked file (say a photo) is
+/// never an input to the task, and a squash merge would commit it onto the run branch.
 const SNAPSHOT_MAX_UNTRACKED: u64 = 256 * 1024;
 
-/// Commit of HEAD plus the uncommitted work, for runs to start from: (head, snapshot commit, untracked files
-/// left out because of their size).
+/// (head, snapshot commit, untracked files left out for their size): what a run starts from.
 pub(crate) fn snapshot(repo: &Path, excludes: &Path) -> Result<(String, String, Vec<String>)> {
     let head = git(repo, &["rev-parse", "HEAD"]).context("repository has no commits yet")?;
     let idx = std::env::temp_dir().join(format!("ldg-index-{}", std::process::id()));
@@ -391,7 +387,7 @@ pub(crate) fn snapshot(repo: &Path, excludes: &Path) -> Result<(String, String, 
         Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
     run(&["read-tree", "HEAD"])?;
-    // build artifacts (and .ldg/) stay out, as they do in task commits
+    // keep build artifacts (and .ldg/) out, as in task commits
     run(&["-c", &format!("core.excludesFile={}", excludes.display()), "add", "-A"])?;
     let mut skipped = vec![];
     for f in run(&["diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "HEAD"])?.lines() {
@@ -411,8 +407,7 @@ pub(crate) fn snapshot(repo: &Path, excludes: &Path) -> Result<(String, String, 
     Ok((head, c, skipped))
 }
 
-/// The start message's warning about check commands whose programs are not installed (a `Prepare` step may still
-/// provide them).
+/// Warning about check commands whose programs are not installed (a `Prepare` step may still provide them).
 pub(crate) fn missing_note(repo: &Path, checks: &[String], tools: &Value) -> String {
     let m = crate::delegate::missing_programs(repo, checks, &crate::tools::Tools::for_task(tools, repo).unwrap_or_default());
     if m.is_empty() { return String::new(); }
@@ -420,7 +415,7 @@ pub(crate) fn missing_note(repo: &Path, checks: &[String], tools: &Value) -> Str
 those checks will fail.", m.join(", "))
 }
 
-/// Refuse to start with provided tools that are not there (crate::tools), instead of failing every task.
+/// Refuse to start with provided tools that are not there (crate::tools), rather than failing every task.
 pub(crate) fn check_tools(tools: &Value, repo: &Path) -> Result<()> {
     let bad: Vec<String> = crate::tools::Tools::for_task(tools, repo)?.assess().into_iter()
         .filter(|l| l.starts_with("missing")).collect();
@@ -430,7 +425,7 @@ pub(crate) fn check_tools(tools: &Value, repo: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The start message's note about untracked files `snapshot` left out.
+/// Note for the start message about untracked files `snapshot` left out.
 pub(crate) fn skipped_note(skipped: &[String]) -> String {
     if skipped.is_empty() { return String::new(); }
     format!("\nNot copied into the run (untracked and over {} KB; commit them first if the tasks need them): {}",
@@ -488,7 +483,7 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
     let repo = repo_root(o.cwd)?;
     check_tools(&plan.tools, &repo)?;
     exclude_ldg(&repo);
-    // one active run per repo: they would fight over the GPU anyway
+    // one active run per repo: they would fight over the GPU
     if let Ok(rd) = std::fs::read_dir(runs_dir(&repo)) {
         for e in rd.flatten() {
             if let Ok(st) = load_state(&e.path()) {
@@ -535,7 +530,7 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
         }
     }
     let model = match o.model.as_deref() {
-        // Unattended runs favour correctness over speed: use the handoff alias when it is installed.
+        // Unattended runs favour correctness over speed: use the handoff alias when installed.
         None | Some("") => {
             let ol = crate::ollama::Ollama::new(&cfg.ollama, std::time::Duration::from_secs(10));
             if ol.post("/api/show", &json!({"model": cfg.handoff_model})).is_ok() { cfg.handoff_model.clone() }
@@ -559,8 +554,7 @@ pub fn start(cfg: &Config, o: StartOpts) -> Result<String> {
     let log = std::fs::File::create(run.join("run.log"))?;
     use std::os::unix::process::CommandExt;
     let argv = crate::platform::keep_awake(&exe, &["handoff".into(), "run".into(), run.to_string_lossy().into_owned()], "handoff");
-    // argv is the full keep-awake argv: `caffeinate -i <ldg> handoff run <run>` on macOS, or
-    // `systemd-inhibit ... <ldg> handoff run <run>` on Linux. Rebuild the command from it.
+    // argv is the full keep-awake argv (`caffeinate -i …` on macOS, `systemd-inhibit …` on Linux).
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..])
         .current_dir(&repo)
@@ -619,8 +613,8 @@ pub(crate) fn verify(wt: &Path, cmds: &[String], tools: &crate::tools::Tools) ->
     (all, out)
 }
 
-/// Verification output for an edit task whose worker changed no file: it may have stopped after announcing the
-/// work ("Let me write the tests") rather than doing it. Then passing checks prove nothing, so the attempt fails.
+/// Verification output for an edit task that changed no file: the worker may have stopped after announcing
+/// the work ("Let me write the tests") without doing it. Then passing checks prove nothing, so it fails.
 pub(crate) const NO_CHANGES: &str = "NO CHANGES: this is an edit task, but the attempt left every file as it was \
 (the checks passing proves nothing about this task). Do the work the task asks for: make the edits with your tools, \
 then run the checks.";
@@ -682,17 +676,16 @@ pub fn run_plan(cfg: &Config, run: &Path) -> Result<()> {
     }
 
     let mut progress = String::new();
-    // A status per task id, as the runner learns them: "done", "failed" or "skipped". `blocked_by` reads
-    // this to skip a task whose `Depends:` target failed or was skipped; skipped tasks are registered here
-    // so a chain of dependencies (T3→T2→T1, T1 failed) is resolved transitively to the original failure.
+    // A status per task id as the runner learns it: "done", "failed" or "skipped". `blocked_by` reads
+    // this to skip a task whose `Depends:` target failed or was skipped; skipped tasks are registered
+    // here so a dependency chain (T3→T2→T1, T1 failed) resolves transitively.
     let mut dep_status: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    // A plan that uses `Depends:` lines skips only the dependents of a failed task and runs the rest;
-    // a plan without any such line keeps the old behaviour (Policy stop halts at the first failure).
+    // With `Depends:` lines, only the dependents of a failed task are skipped; without them, Policy stop
+    // keeps the old behaviour of halting at the first failure.
     let uses_depends = plan.tasks.iter().any(|t| !t.depends.is_empty());
-    // `plan` and `statuses` are kept in sync; `take_incoming` appends new tasks to both after each
-    // task finishes so queued tasks run in order after the current ones. A while loop over an index
-    // (not a `for` over `plan.tasks.iter()`) lets the borrow end between iterations so the vector can
-    // be grown.
+    // `plan` and `statuses` stay in sync; `take_incoming` appends new tasks to both after each task
+    // so queued tasks run next. A `while` over an index (not a `for` over the iterator) lets the borrow
+    // end between iterations so the vector can grow.
     let mut plan = plan;
     let mut i = 0usize;
     while i < plan.tasks.len() {
@@ -702,7 +695,7 @@ pub fn run_plan(cfg: &Config, run: &Path) -> Result<()> {
             i += 1;
             continue;
         }
-        // A task whose dependency failed or was skipped does not run: it would start from broken code.
+        // A task whose dependency failed or was skipped is skipped: it would start from broken code.
         if let Some(blocker) = blocked_by(&t, &dep_status) {
             let reason = format!("depends on {blocker}, which failed");
             statuses[i] = '-';
@@ -745,9 +738,9 @@ YOUR TASK — {}: {}\n{}\n\n{}ACCEPTANCE: {}\nDo only this task; later tasks wil
         let task_prompt = base_prompt.clone();
         let mut history = crate::question::history(run, &t.id);
         let baseline = if t.mode == "read" { None } else { crate::checkpoint::capture(&wt, Some(&artifact_excludes(run))) };
-        // Retry only a worker that finished on its own and was wrong: then the quoted failure is new information.
-        // After max_turns, timeout or stuck the same spec fails the same way: the retry only helps if the frontier
-        // model changes the spec or rewrites the attempt, which it cannot.
+        // Retry only a worker that finished on its own and was wrong: then the quoted failure is new
+        // information. After a turn limit, timeout or stuck stop the same spec fails the same way, and
+        // the retry cannot help.
         while attempts < 2 && !ok && ended.last().is_none_or(|e| crate::delegate::retryable(e)) {
             attempts += 1;
             let prompt = if attempts == 1 { base_prompt.clone() } else {
@@ -755,7 +748,7 @@ YOUR TASK — {}: {}\n{}\n\n{}ACCEPTANCE: {}\nDo only this task; later tasks wil
 Verification output:\n{vout}\n\nInspect the current state of the files (the previous attempt's edits are still there), \
 find the root cause and fix it.")
             };
-            // the retry gets a smaller budget: if one focused fix doesn't do it, the frontier model should look
+            // the retry gets a smaller budget: if one focused fix does not do it, the frontier model should look
             let (timeout_s, max_turns) = if attempts == 1 { (1200, plan.max_turns) } else { (900, plan.max_turns.div_ceil(2)) };
             let a = json!({"task": prompt, "cwd": wt, "mode": t.mode, "model": model,
                            "timeout_s": timeout_s, "max_turns": max_turns,
@@ -776,8 +769,8 @@ find the root cause and fix it.")
                     (ok, vout) = (false, format!("STOPPED: the worker asked again a question that was already answered: {}", q.question));
                     break;
                 }
-                // Tasks build on each other, so the run waits here: for an answer if someone watches it, else (or
-                // after the timeout) it goes on with the worker's default. The worker's edits stay in place.
+                // Tasks build on each other, so the run waits here: for an answer if someone watches it, else
+                // (or after the timeout) it goes on with the worker's default. The edits stay in place.
                 let n = history.len() + 1;
                 let state_so_far = if checks.is_empty() || t.mode == "read" { String::new() } else {
                     let (ok, out) = verify(&wt, &checks, &tools);
@@ -812,7 +805,7 @@ find the root cause and fix it.")
                 } else { verify(&wt, &checks, &tools) };
             crate::progress::annotate(&o.transcript, json!({"type": "ldg_grade", "source": "handoff verify",
                                                             "passed": ok, "output": vout.chars().take(4000).collect::<String>()}));
-            // the worker may have passed the checks earlier and broken them later: keep that earlier state
+            // the worker may have passed the checks earlier and broken them later: recover that earlier state
             if !ok && t.mode != "read" && !o.checkpoints.is_empty() {
                 let name = format!("{}-{}", st["id"].as_str().unwrap_or(""), t.id);
                 if let Some((turn, out)) = crate::checkpoint::recover(&wt, &o.checkpoints, Some(&artifact_excludes(run)), &name,
@@ -831,7 +824,7 @@ verification (the worker's later edits broke it). Its final state is kept at `re
                 journal(run, &format!("\nVerification ({}):\n```\n{}\n```", if ok { "passed" } else { "FAILED" }, vout.trim()));
             }
         }
-        // commit whatever the task produced, pass or fail, so it's reviewable
+        // commit whatever the task produced, pass or fail, so it is reviewable
         let mut commit = String::new();
         if git(&wt, &["status", "--porcelain"]).map(|s| !s.is_empty()).unwrap_or(false) {
             let msg = format!("ldg {}: {}{}\n\nHandoff run {} (local model {model}). Verification: {}.{}",
@@ -845,8 +838,8 @@ verification (the worker's later edits broke it). Its final state is kept at `re
                 commit = git(&wt, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
             }
         }
-        // Failed work goes to a side branch and off the run branch, so later tasks start from working code and a
-        // squash merge of the run is safe: a failed retune must not overwrite a working version.
+        // Failed work goes to a side branch and off the run branch, so later tasks start from working
+        // code and a squash merge of the run is safe.
         let mut failed_branch = String::new();
         if !ok && !commit.is_empty() {
             let b = format!("{}-failed-{}", st["branch"].as_str().unwrap_or("ldg/run"), t.id);
@@ -871,8 +864,8 @@ verification (the worker's later edits broke it). Its final state is kept at `re
                          if ok { "done" } else { "FAILED (its changes were removed from your files; do not rely on them)" },
                          &summary[..summary.len().min(400)]);
         dep_status.insert(t.id.clone(), if ok { "done".to_string() } else { "failed".to_string() });
-        // Pick up tasks queued via `ldg handoff add` (files in <run>/incoming/): their tasks are
-        // appended to the in-memory list, plan.md and state so the growing loop runs them next.
+        // Pick up tasks queued via `ldg handoff add` (files in <run>/incoming/): they are appended to
+        // the in-memory list, plan.md and state so the growing loop runs them next.
         let n = take_incoming(run, &mut text, &mut plan, &mut statuses, &mut st)?;
         if n > 0 { save_state(run, &st)?; }
         if !ok && !plan.keep_going && !uses_depends {
@@ -937,7 +930,7 @@ pub fn list(cwd: &Path) -> Result<String> {
     Ok(if out.is_empty() { "no handoff runs".into() } else { out })
 }
 
-/// Runs in this repo that a frontier session still needs to look at.
+/// Runs in this repo a frontier session still needs to look at.
 pub fn pending(cwd: &Path) -> Vec<(String, String, String)> {
     let Ok(repo) = repo_root(cwd) else { return vec![] };
     let mut v = vec![];
@@ -954,7 +947,7 @@ pub fn pending(cwd: &Path) -> Vec<(String, String, String)> {
 }
 
 /// One status-line entry per unreviewed run: id, state and, while it runs, progress such as
-/// `161128 T4 4/10 ✓3 ✗0 · 46s turn 3`. `live` is the newest running worker's summary for the current task.
+/// `161128 T4 4/10 ✓3 ✗0 · 46s turn 3`. `live` is the newest running worker's summary.
 pub(crate) fn brief(st: &Value, live: Option<&str>) -> String {
     let id = st["id"].as_str().unwrap_or("");
     let short = id.rsplit('-').next().unwrap_or(id);
@@ -975,7 +968,7 @@ pub(crate) fn brief(st: &Value, live: Option<&str>) -> String {
     format!("{short} {cur} {pos} {tally}{asked}{live}")
 }
 
-/// Status-line entries for the unreviewed handoff runs of the repo at `cwd`.
+/// Status-line entries for the repo's unreviewed runs at `cwd`.
 pub fn briefs(cwd: &Path) -> Vec<String> {
     let Ok(repo) = repo_root(cwd) else { return vec![] };
     let mut runs: Vec<Value> = std::fs::read_dir(runs_dir(&repo)).into_iter().flatten().flatten()
@@ -999,9 +992,9 @@ fn live_summary(prefix: &str) -> Option<String> {
     })
 }
 
-/// Block until the run (default latest) is no longer running, then print its status without the journal.
-/// Meant to be started by the supervising session as a background shell command: Claude Code wakes a session when
-/// a background command it started exits, so the session learns the run finished without the user prompting it.
+/// Block until the run (default latest) stops, then print its status without the journal.
+/// Start it as a background shell command: a session wakes when a command it started exits, so it learns
+/// the run finished without the user prompting it.
 pub fn wait(cwd: &Path, id: Option<&str>, max: Duration) -> Result<String> {
     let repo = repo_root(cwd)?;
     let run = find_run(&repo, id)?; // fixed now: a run started later must not be waited on instead
@@ -1029,7 +1022,7 @@ let it go on with its default; unanswered, it goes on with the default after {}.
     }
 }
 
-/// A status report cut before its journal (the waiting session reads that with `status` when it reviews).
+/// A status report cut before its journal (the waiting session reads it with `status` when it reviews).
 /// The parent answers the question the run waits on.
 pub fn answer(cwd: &Path, id: Option<&str>, text: &str) -> Result<String> {
     let run = find_run(&repo_root(cwd)?, id)?;
@@ -1077,7 +1070,7 @@ pub fn status(cwd: &Path, id: Option<&str>) -> Result<String> {
     let mut warn_limit = false;
     for t in st["tasks"].as_array().into_iter().flatten() {
         let n = |k: &str| t[k].as_f64().map(|v| format!("{v:.0}")).unwrap_or_default(); // secs is stored as 888.0
-        // how each attempt ended: a turn limit or stuck stop is a cheap warning sign even when the checks passed
+        // a turn limit or stuck stop is a cheap warning sign even when the checks passed
         let mut ended: Vec<String> = t["ended"].as_array().into_iter().flatten()
             .map(|e| match e.as_str().unwrap_or("") { "success" => "ok".to_string(), x => x.replace('_', " ") }).collect();
         warn_limit |= t["status"] == "done" && ended.iter().any(|e| e != "ok");
@@ -1134,7 +1127,7 @@ pub fn stop(cwd: &Path, id: Option<&str>) -> Result<String> {
     let mut st = load_state(&run)?;
     let pid = st["pid"].as_u64().unwrap_or(0);
     if alive(pid) {
-        // runner and its claude/caffeinate children share a process group
+        // the runner and its claude/caffeinate children share a process group
         let pgid = sh_out(&repo, "ps", &["-o", "pgid=", "-p", &pid.to_string()]).unwrap_or_default();
         let target = if pgid.trim().is_empty() { pid.to_string() } else { format!("-{}", pgid.trim()) };
         let _ = Command::new("kill").args(["-TERM", "--", &target]).status();
@@ -1171,7 +1164,7 @@ pub fn done(cwd: &Path, id: Option<&str>, delete_branch: bool) -> Result<String>
 
 // ------------------------------------------------------------------ resume a stopped or failed run
 
-/// The task a resumed run starts at: the first one that is not done or skipped-by-design, and its failed commit.
+/// The task a resumed run starts at: the first not done or skipped, and its failed commit.
 fn resume_point(st: &Value) -> Option<(usize, Option<String>)> {
     let tasks = st["tasks"].as_array()?;
     let i = tasks.iter().position(|t| t["status"] != "done")?;
@@ -1180,7 +1173,7 @@ fn resume_point(st: &Value) -> Option<(usize, Option<String>)> {
     Some((i, c))
 }
 
-/// The end of the journal's last section for `id` (its latest attempt: the worker's report and the failing check).
+/// The journal's last section for `id` (its latest attempt: the report and the failing check).
 fn last_attempt(journal: &str, id: &str, max: usize) -> String {
     let head = format!("\n## {id} ");
     let Some(at) = journal.rfind(&head) else { return String::new() };
@@ -1190,13 +1183,13 @@ fn last_attempt(journal: &str, id: &str, max: usize) -> String {
     if chars.len() <= max { sec.to_string() } else { format!("...{}", chars[chars.len() - max..].iter().collect::<String>()) }
 }
 
-/// The plan for the resumed run: done tasks stay `[x]`, every other task is to do again, and the task at `idx`
+/// The plan for the resumed run: done tasks stay `[x]`, the rest are to do again, and the task at `idx`
 /// gets `note` appended to its body.
 fn resume_plan_text(text: &str, st: &Value, idx: usize, note: &str) -> String {
     let statuses: Vec<char> = st["tasks"].as_array().into_iter().flatten()
         .map(|t| if t["status"] == "done" { 'x' } else { ' ' }).collect();
     let text = set_statuses(text, &statuses);
-    // the task's section ends at the next `### ` or `## ` heading (or the end of the plan)
+    // the task's section ends at the next `### ` or `## ` heading, or the end of the plan
     let mut seen = 0usize;
     let mut out = String::with_capacity(text.len() + note.len());
     let mut inside = false;
@@ -1220,9 +1213,9 @@ fn resume_plan_text(text: &str, st: &Value, idx: usize, note: &str) -> String {
     out
 }
 
-/// Start a new run that continues a stopped or failed one: done tasks are not re-run, and the first unfinished
-/// task starts from its failed attempt's files with that attempt's report in its instructions. The old run is
-/// marked reviewed (its branches are kept).
+/// Continue a stopped or failed run: done tasks are not re-run, and the first unfinished task starts from
+/// its failed attempt's files with that attempt's report in its instructions. The old run is marked
+/// reviewed (its branches kept).
 pub fn resume(cfg: &Config, cwd: &Path, id: Option<&str>, note: Option<&str>, model: Option<String>) -> Result<String> {
     let repo = repo_root(cwd)?;
     let run = find_run(&repo, id)?;
@@ -1258,7 +1251,7 @@ pub fn resume(cfg: &Config, cwd: &Path, id: Option<&str>, note: Option<&str>, mo
 
 // ------------------------------------------------------------------ add tasks to a running run
 
-/// Write `content` to `run/incoming/<stamp>-<pid>.md` atomically (a temp file, then rename): the
+/// Write `content` to `run/incoming/<stamp>-<pid>.md` atomically (a temp file, then rename). The
 /// handoff runner owns `plan.md` and `state.json`, so another process hands it new tasks by dropping
 /// files it can poll, as question.rs does for answers.
 fn drop_incoming(run: &Path, content: &str) -> Result<PathBuf> {
@@ -1272,15 +1265,13 @@ fn drop_incoming(run: &Path, content: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
-/// Read `<run>/incoming/*.md` files (oldest first), parse each one into tasks, append those tasks to
+/// Read `<run>/incoming/*.md` files (oldest first), parse each into tasks, append those to
 /// `plan`, `statuses`, `plan_text` (the `## Tasks` section of plan.md) and `state`'s task list, then
 /// delete the files. Returns the number of new tasks appended.
 ///
 /// `plan` and `statuses` must be in sync (one status per task). `plan_text` is the current plan.md
-/// content; it is updated in-place and written to disk by the caller.
-///
-/// This is called by the runner after each task finishes so that tasks queued via `ldg handoff add`
-/// are picked up and run in the same loop.
+/// content, updated in place and written to disk by the caller. The runner calls this after each task
+/// so tasks queued via `ldg handoff add` run in the same loop.
 pub(crate) fn take_incoming(
     run: &Path,
     plan_text: &mut String,
@@ -1290,7 +1281,7 @@ pub(crate) fn take_incoming(
 ) -> Result<usize> {
     let inc = run.join("incoming");
     if !inc.is_dir() { return Ok(0); }
-    // Sort by file name so the oldest (earliest timestamp) is processed first.
+    // sort by name so the oldest (earliest timestamp) is processed first.
     let mut files: Vec<PathBuf> = std::fs::read_dir(&inc)
         .map(|r| r.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
@@ -1311,13 +1302,13 @@ pub(crate) fn take_incoming(
                 continue;
             }
         };
-        // Append each task to the in-memory plan.
+        // append each task to the in-memory plan
         for t in &p.tasks {
             plan.tasks.push(t.clone());
             statuses.push(' '); // todo
         }
-        // Append the task sections to the plan text, before any trailing content after the last task
-        // (e.g. a final `## Resume checklist`). We insert at the end of the `## Tasks` section.
+        // build the task section, appended at the end of the `## Tasks` section so any trailing
+        // content after the last task (e.g. a final `## Resume checklist`) is left alone.
         let tasks_block: String = p.tasks.iter().map(|t| {
             let mut s = format!("### [ ] {}: {}\n", t.id, t.title);
             if t.mode != "edit" { s.push_str(&format!("Mode: {}\n", t.mode)); }
@@ -1327,12 +1318,9 @@ pub(crate) fn take_incoming(
             s.push_str(&format!("{}\n", t.body.trim()));
             s
         }).collect();
-        // Insert tasks_block just before the last `## ` section after the tasks, or at the end.
-        // Simplest approach: find the position after the last task heading's body ends.
-        // Since set_statuses already handles the `## Tasks` section, we just append at the end
-        // of the plan text and then re-apply set_statuses to keep it clean.
+        // append at the end, then re-apply set_statuses; it handles the `## Tasks` section.
         *plan_text = format!("{plan_text}\n{tasks_block}");
-        // Add a "todo" entry to state's task list for each new task.
+        // add a "todo" entry to state's task list for each new task.
         let tasks_arr = state["tasks"].as_array_mut().unwrap();
         for t in &p.tasks {
             tasks_arr.push(json!({"id": t.id, "title": t.title, "status": "todo"}));
@@ -1344,26 +1332,25 @@ pub(crate) fn take_incoming(
         added += p.tasks.len();
     }
     if added > 0 {
-        // Re-apply set_statuses so the plan text reflects the updated status array.
+        // re-apply set_statuses so the plan text reflects the updated status array.
         *plan_text = set_statuses(plan_text, statuses);
         std::fs::write(run.join("plan.md"), plan_text)?;
     }
     Ok(added)
 }
 
-/// Queue more tasks for a handoff run that is still running. `tasks_markdown` is a string of task
-/// sections in the `### [ ] Tn: title` form (it is wrapped in a minimal plan and run through the
-/// existing parser). The run must be running, and the task ids must not already be in the run's
-/// `plan.md` or in files already waiting under `<run>/incoming/`. Returns a confirmation; the file is
-/// written atomically so the running process picks it up after its current task.
+/// Queue more tasks for a running handoff run. `tasks_markdown` is task sections in the
+/// `### [ ] Tn: title` form, wrapped in a minimal plan and run through the existing parser. The run
+/// must be running, and the task ids must not be in the run's `plan.md` or in files waiting under
+/// `<run>/incoming/`. Returns a confirmation; the file is written atomically so the running
+/// process picks it up after its current task.
 pub fn add(cwd: &Path, id: Option<&str>, tasks_markdown: &str) -> Result<String> {
     let run = find_run(&repo_root(cwd)?, id)?;
     let st = load_state(&run)?;
     if effective_state(&st) != "running" {
         bail!("the run is {}: start a new run", effective_state(&st));
     }
-    // Wrap the incoming markdown in a minimal plan so the existing parser can extract the task
-    // sections and validate them the same way it does a full plan.
+    // wrap the incoming markdown in a minimal plan so the parser can extract and validate it as a full plan.
     let wrapped = format!("# Handoff: incoming\n\n## Tasks\n{tasks_markdown}\n");
     let plan = parse_plan(&wrapped)?;
     if plan.tasks.is_empty() {
@@ -1932,8 +1919,8 @@ mod tests {
 
     // ------------------------------------------------------------------ answer / status question section
 
-    /// A minimal handoff run inside a throwaway git repo: the repo dir, and the run dir under it.
-    /// `state` is the run's `state.json` contents. base == branch so the status diff stays empty.
+    /// A minimal handoff run in a throwaway git repo: the repo dir and the run dir under it.
+    /// `state` is the run's `state.json`; base == branch so the status diff stays empty.
     fn run_dir(id: &str, state: &Value) -> (PathBuf, PathBuf) {
         let repo = crate::test_dir(&format!("handoff-answer-{id}"));
         let g = |args: &[&str]| git(&repo, args).unwrap();
@@ -1952,14 +1939,14 @@ mod tests {
 
     #[test]
     fn answer_fails_when_run_not_running() {
-        // A finished run: the effective state is not running, so no answer is picked up.
+        // finished run, state not running: the answer is refused, the question stays open
         let (repo, _run) = run_dir("answer-stopped", &json!({"state": "finished", "pid": 0}));
-        // A question is open, but nobody is running to read it.
+        // a question is open, but nobody is running to read it
         crate::question::post(&_run, "T1", 1,
             &crate::question::Question { question: "port?".into(), default: "8080".into() }, "report", "").unwrap();
         let err = answer(&repo, Some("answer-stopped"), "9443").unwrap_err().to_string();
         assert!(err.contains("nothing would pick the answer up"), "unexpected error: {err}");
-        // The answer was refused: the question is still open, untouched.
+        // the answer was refused: the question stays open
         assert_eq!(crate::question::answer_of(&_run, "T1", 1), None);
     }
 
@@ -2023,7 +2010,7 @@ mod tests {
 
     #[test]
     fn add_writes_incoming_file() {
-        // A running run (live pid) accepts a new task and drops the file in incoming/.
+        // a running run (live pid) accepts a new task, dropping the file in incoming/
         let repo = crate::test_dir("handoff-add-writes");
         let g = |args: &[&str]| git(&repo, args).unwrap();
         g(&["init", "-q"]);
@@ -2045,7 +2032,7 @@ mod tests {
         assert!(files[0].file_name().unwrap().to_string_lossy().ends_with(".md"));
         let body = std::fs::read_to_string(&files[0]).unwrap();
         assert!(body.contains("### [ ] T9"), "incoming file keeps the task markdown:\n{body}");
-        // no temp file was left behind
+        // no temp file left behind
         assert!(std::fs::read_dir(&inc).unwrap().flatten().all(|e| !e.path().extension().is_some_and(|x| x == "tmp")));
     }
 
@@ -2071,7 +2058,7 @@ mod tests {
     #[test]
     fn take_incoming_appends_task_to_plan_and_state() {
         let run = crate::test_dir("handoff-take-append");
-        // Create incoming dir with a task file.
+        // create an incoming dir with a task file
         let inc = run.join("incoming");
         std::fs::create_dir_all(&inc).unwrap();
         let content = "### [ ] T2: second\ndo the second thing\n";
@@ -2141,7 +2128,7 @@ mod tests {
         assert_eq!(n, 1); // only the good one
         assert_eq!(plan.tasks.len(), 2);
         assert_eq!(plan.tasks[1].id, "T2");
-        // both files deleted (the bad one is skipped but still cleaned up)
+        // the bad file is skipped but still cleaned up
         let remaining: Vec<_> = std::fs::read_dir(&inc).unwrap().flatten().map(|e| e.path()).collect();
         assert!(remaining.is_empty());
     }

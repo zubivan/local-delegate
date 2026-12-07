@@ -5,10 +5,10 @@ description: Review transcripts of tasks delegated to the local model (local_tas
 
 # Analyze delegated runs and build rules against bad behaviour
 
-Every `local_task` run (from MCP, the CLI, `ldg handoff` and `ldg bench`) leaves a full transcript in
-`~/.local/state/ldg/transcripts/<id>.jsonl`: the task, the worker's instructions, every model message, tool call
-and tool result (long output cut in the middle), the outcome, and, where known, a **grade**: the benchmark's
-hidden tests or a handoff's verify step. Transcripts can contain code and data from the user's projects: keep them
+Every `local_task` run (from MCP, the CLI, `ldg handoff` and `ldg bench`) writes a transcript to
+`~/.local/state/ldg/transcripts/<id>.jsonl`: the task, worker instructions, every model message, tool call
+and result (long output cut in the middle), the outcome, and, where known, a **grade**: the benchmark's
+hidden tests or a handoff's verify step. Transcripts may contain project code and data: keep them
 local and quote only what a finding needs.
 
 ## 1. Pick the runs
@@ -20,8 +20,8 @@ ldg transcripts <id>                      # compact markdown: task, steps, outco
 ldg transcripts <id> --full               # plus thinking, worker instructions, longer tool output
 ```
 
-Also look at a few runs that *passed* with many turns or long times: wasted effort is a behaviour problem too.
-Read the transcripts yourself. Don't hand the judging to the local model: it is the one being judged.
+Also review passed runs with many turns or long times: wasted effort is a behaviour problem too.
+Read the transcripts yourself—don't hand the judging to the local model: it is the one being judged.
 
 ## 2. Classify what went wrong
 
@@ -42,8 +42,8 @@ Count how often each pattern occurs, and note the transcript ids as evidence.
 
 ## 3. Choose the fix: tool first, prompt second
 
-* **Fix it in ldg when the cause is the environment or the harness** (missing caches, limits, status reporting,
-  preflight checks). A missing dependency cache, for example, is fixed in the tool: no prompt rule can help.
+* **Fix in ldg when the cause is the environment or the harness** (missing caches, limits, status reporting,
+  preflight checks). A missing dependency cache, for example, is a tool fix: no prompt rule can help.
 * **Fix the delegation when the supervisor's task was unclear**: the `delegate-local` and `handoff` skills.
 * **Otherwise add a worker rule.** Rules go in `~/.config/ldg/worker-rules.md` (or the file `LOCAL_DELEGATE_RULES`
   names). ldg appends it to every worker's instructions. Lines starting with `#` or `<!--` are notes for humans and are
@@ -54,18 +54,18 @@ Count how often each pattern occurs, and note the transcript ids as evidence.
   - If the same command fails twice with the same error, stop and report the command and the error.
   ```
 
-  A rule must be short, imperative, and checkable in a transcript. Keep the file under about 15 rules. Each rule costs
-  tokens on every turn, and long rule lists get ignored. Rules that apply to every user belong in ldg's built-in
+  Keep rules short, imperative, and checkable in a transcript. Aim for under 15 rules: each costs
+  tokens on every turn, and long lists get ignored. Rules that apply to every user belong in ldg's built-in
   guidance (`src/delegate.rs`, `guidance`) instead.
 
 ## 4. Check that it helped
 
-A rule that isn't measured is a guess. Re-run the tasks it targets, before and after the change:
+Unmeasured rules are guesses. Re-run the tasks they target, before and after the change:
 
 ```bash
 ldg bench -m ld-coder --suites agent --only <task> --repeat 3
 ```
 
 For patterns seen only in real tasks, check the next transcripts of that kind (`ldg transcripts --source mcp`).
-Remove rules that don't change behaviour. Report to the user: the patterns found (with counts and ids), what was
-changed (tool fix, skill change or rule), and how it was checked.
+Remove rules that don't change behaviour. Report to the user: patterns found (counts and ids), what was
+changed (tool fix, skill change, or rule), and how it was checked.

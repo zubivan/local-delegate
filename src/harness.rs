@@ -1,22 +1,21 @@
-//! Alternative worker harnesses for `local_task`: pi, opencode, qwen-code and Codex, next to the default
+//! Alternative worker harnesses for `local_task`: pi, opencode, qwen-code and Codex, alongside the default
 //! Claude Code (`claude --bare -p`, see delegate.rs).
 //!
-//! Every non-Claude harness runs under an OS sandbox, because pi and opencode have no sandbox of their own
-//! and comparisons need identical confinement:
-//! * writes only to the task directory (edit mode) and to the harness's private home under
+//! Every non-Claude harness runs under an OS sandbox: pi and opencode have none of their own, and comparisons
+//! need identical confinement. The sandbox allows:
+//! * writes only to the task directory (edit mode) and the harness's private home
 //!   `~/.local/state/ldg/hhome/<harness>` (its config, caches and TMPDIR);
-//! * reads of credential stores (~/.ssh, ~/.aws, keychains, ...) denied;
+//! * no reads of credential stores (~/.ssh, ~/.aws, keychains, ...);
 //! * a clean environment: nothing from the parent except PATH/locale/user, so no API keys leak.
 //!
-//! macOS uses Seatbelt (`/usr/bin/sandbox-exec -p <profile>`): the profile denies all writes except cwd/home/extra
-//! dirs and all reads of the secret stores, and permits network only to localhost (Ollama). Outbound is matched
-//! on the *remote* address only, because `(allow network* (local ip "localhost:*"))` together with the mDNSResponder
-//! socket lets ordinary outbound connections through. The harness's own sandbox is disabled (Seatbelt
-//! profiles cannot nest).
+//! macOS: Seatbelt (`/usr/bin/sandbox-exec -p <profile>`) denies all writes except cwd/home/extra dirs and all
+//! reads of the secret stores, and allows network only to localhost (Ollama). Outbound is matched on the *remote*
+//! address only, because `(allow network* (local ip "localhost:*"))` with the mDNSResponder socket lets ordinary
+//! outbound connections through. The harness's own sandbox is off (Seatbelt profiles cannot nest).
 //!
-//! Linux uses bubblewrap (`bwrap`): root is read-only (`--ro-bind / /`), with `/dev` and `/proc` and a private
-//! `/tmp`, cwd (edit mode) and the home/extra writable dirs bound writable, and each secret dir hidden with
-//! `--tmpfs`. Network is *not* isolated on Linux (workers reach Ollama on localhost; isolating it needs a proxy).
+//! Linux: bubblewrap (`bwrap`) makes root read-only (`--ro-bind / /`), with `/dev`, `/proc` and a private `/tmp`,
+//! cwd (edit mode) and the home/extra writable dirs bound writable, and each secret dir hidden with `--tmpfs`.
+//! Network is *not* isolated (workers reach Ollama on localhost; isolating it needs a proxy).
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -29,7 +28,7 @@ pub const HARNESSES: &[&str] = &["claude", "pi", "opencode", "qwen", "codex"];
 /// Validate a harness spec `name[+option...]` (options are handled in delegate::task_run).
 pub const OPTIONS: &[&str] = &["think-off", "out32k", "proxy", "guards"];
 
-/// Loaded into every pi run: default bash timeout + turn limit.
+/// Loaded into every pi run: a default bash timeout and a turn limit.
 const PI_EXTENSION: &str = include_str!("assets/pi-ldg.ts");
 
 pub fn valid_spec(spec: &str) -> bool {
@@ -44,7 +43,7 @@ pub struct Spec<'a> {
     pub guidance: &'a str,
     pub cwd: &'a Path,
     pub edit: bool,
-    /// read mode: allow a shell anyway (the caller listed allow_commands; the sandbox keeps cwd read-only)
+    /// read mode: allow a shell anyway (the caller listed allow_commands; cwd stays read-only)
     pub shell: bool,
     pub max_turns: u64,
     /// pi only: load little-coder's guard extensions (see GUARD_EXTENSIONS)
@@ -55,10 +54,9 @@ pub struct Spec<'a> {
     pub tools: &'a crate::tools::Tools,
 }
 
-/// Result-oriented guards from the `pi-little-coder` package (scripts/setup-harnesses.sh --guards):
+/// Result-oriented guards from the `pi-little-coder` package (`scripts/setup-harnesses.sh --guards`):
 /// repair malformed tool calls, catch empty/looping output, read-before-edit, no whole-file overwrites,
-/// and a client-side thinking cap (Ollama ignores thinking budgets). Read before adoption: no network
-/// or process spawning.
+/// and a client-side thinking cap (Ollama ignores thinking budgets). No network or process spawning.
 pub const GUARD_EXTENSIONS: &[&str] = &["output-parser", "quality-monitor", "read-guard-edit", "write-guard",
                                        "thinking-budget"];
 
@@ -104,8 +102,8 @@ fn sbpl_str(p: &Path) -> String {
 }
 
 /// The Seatbelt profile shared by all non-Claude harnesses.
-/// macOS frameworks some tools use (e.g. ImageIO behind `sips`) write scratch files directly in the per-user
-/// system temp dir, which TMPDIR does not redirect. Allow files at its top level only: its subdirectories hold other apps' state.
+/// macOS frameworks some tools use (e.g. ImageIO behind `sips`) write scratch files in the per-user system
+/// temp dir, which TMPDIR does not redirect. Allow only its top level: subdirectories hold other apps' state.
 fn user_tmp_rule() -> String {
     let Some(t) = crate::platform::user_tmp_dir() else { return String::new(); };
     let real = std::fs::canonicalize(&t).map(|p| p.to_string_lossy().into_owned()).unwrap_or(t.to_string_lossy().into_owned());
@@ -143,19 +141,18 @@ pub fn profile(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf]) -> Str
     )
 }
 
-/// The absolute paths of the credential stores the sandbox keeps unreadable, joined onto `home`.
-/// Shared by the Seatbelt profile (deny-read) and the bubblewrap args (`--tmpfs`), so the two
-/// platforms hide the same stores.
+/// Credential-store paths the sandbox keeps unreadable, joined onto `home`. Shared by the Seatbelt profile
+/// (deny-read) and the bubblewrap args (`--tmpfs`), so both platforms hide the same stores.
 fn secret_paths(home: &Path) -> Vec<PathBuf> {
     [".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", ".docker", ".kube", "Library/Keychains",
      ".claude", ".claude.json", ".cargo/credentials", ".cargo/credentials.toml", ".codex", ".pi", ".qwen", ".config/opencode", ".local/share/opencode"]
         .into_iter().map(|s| home.join(s)).collect()
 }
 
-/// The bubblewrap argv (ending with `--`, so the wrapped command follows) that confines a worker on Linux:
-/// root read-only, with `/dev`, `/proc` and a private `/tmp`, the cwd (edit mode only), the private home and
-/// every extra writable dir bound writable, and each secret dir hidden (`--tmpfs`, so credential stores are
-/// unreadable). Network is shared (not isolated): workers reach Ollama on localhost.
+/// Bubblewrap argv (ending in `--`, so the wrapped command follows) confining a Linux worker:
+/// root read-only, with `/dev`, `/proc` and a private `/tmp`, cwd (edit mode only), the private home and
+/// every extra writable dir bound writable, and each secret dir hidden (`--tmpfs`). Network is shared, not
+/// isolated: workers reach Ollama on localhost.
 pub fn bwrap_args(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf], secrets: &[PathBuf]) -> Vec<String> {
     let mut v = vec![
         "--ro-bind".into(), "/".into(), "/".into(),
@@ -184,17 +181,17 @@ pub fn bwrap_args(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf], sec
     v
 }
 
-/// Whether a `bwrap` binary is on the current PATH. Pure over PATH lookup, so the platform choice in
+/// Whether a `bwrap` binary is on PATH. A pure PATH lookup, so the platform choice in
 /// `sandboxed`/`command` can be reasoned about without spawning on every OS.
 fn bwrap_available() -> bool {
     let path = match std::env::var_os("PATH") { Some(p) => p, None => return false };
     std::env::split_paths(&path).any(|d| d.join("bwrap").is_file())
 }
 
-/// The probe argv that verifies the OS sandbox works. Pure: returns the same vector on every platform
-/// and can be unit-tested without spawning.
+/// The probe argv that verifies the OS sandbox works. Pure: the same vector on every platform,
+/// unit-testable without spawning.
 /// macOS: `/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true`
-/// Linux: `bwrap --ro-bind / / true` (only meaningful when bwrap is available)
+/// Linux: `bwrap --ro-bind / / true` (meaningful only when bwrap is available)
 pub fn sandbox_probe_argv() -> Vec<String> {
     if cfg!(target_os = "macos") {
         vec![
@@ -214,9 +211,8 @@ pub fn sandbox_probe_argv() -> Vec<String> {
     }
 }
 
-/// Run the sandbox probe once per process and cache the result. Returns `Ok(())` if the probe succeeded
-/// or `Err` with a message including the probe's stderr. The probe is never run in tests (they call
-/// `sandbox_probe_argv` directly for its return value).
+/// Run the sandbox probe once per process, caching the result. `Ok(())` on success, `Err` with a
+/// message including the probe's stderr. Never run in tests (they call `sandbox_probe_argv` directly).
 fn check_sandbox() -> Result<()> {
     static PROBE: std::sync::OnceLock<Result<(), anyhow::Error>> = std::sync::OnceLock::new();
     let cached = PROBE.get_or_init(|| {
@@ -249,8 +245,8 @@ pub fn model_has_vision(cfg: &Config, model: &str) -> bool {
         .is_some_and(|v| v["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == "vision")))
 }
 
-/// Build the sandboxed command for `harness`. Returns the command plus the private home (for parsing
-/// side files such as codex's last-message file).
+/// Build the sandboxed command for `harness`. Returns the command plus the private home, for parsing
+/// side files such as codex's last-message file.
 pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBuf)> {
     let home = state_dir().join("hhome").join(harness);
     let tmp = home.join("tmp");
@@ -258,7 +254,7 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
     let home = home.canonicalize()?;
     let tmp = tmp.canonicalize()?;
     let v1 = format!("{}/v1", cfg.ollama);
-    // Harnesses without a system-prompt flag get the guidance in front of the task.
+    // Harnesses without a system-prompt flag get the guidance prepended to the task.
     let with_guidance = format!("{}\n\n{}", s.guidance.trim(), s.prompt);
 
     let (bin, args): (PathBuf, Vec<String>) = match harness {
@@ -266,11 +262,11 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
             anyhow::ensure!(pi_ready(), "pi or its rg/fd tools are missing: run scripts/setup-harnesses.sh");
             let dir = home.join(".pi/agent");
             std::fs::create_dir_all(&dir)?;
-            // vision models get images: pi's read tool attaches png/jpg/gif/webp/bmp only if the model lists "image"
+            // Vision models get images: pi's read tool attaches png/jpg/gif/webp/bmp only if the model lists "image"
             let input = if model_has_vision(cfg, &s.model) { json!(["text", "image"]) } else { json!(["text"]) };
             std::fs::write(dir.join("models.json"), serde_json::to_string_pretty(&json!({"providers": {"ollama": {
                 "api": "openai-completions", "apiKey": "ollama", "baseUrl": v1,
-                // With guards or think-off, pi must be able to switch thinking off (thinking-budget does that on
+                // With guards or think-off, pi must be able to switch thinking off (thinking-budget does it on
                 // overrun), so reasoning effort is sent; otherwise the model's default applies, as in other harnesses.
                 "compat": {"supportsDeveloperRole": false, "supportsReasoningEffort": s.guards || s.think_off,
                            // Ollama ignores max_completion_tokens (pi's default): without this pi runs uncapped.
@@ -296,7 +292,7 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
             } else if s.think_off {
                 a.extend(["--thinking".into(), "off".into()]);
             }
-            // ldg's own extension: default bash timeout and a turn limit (src/assets/pi-ldg.ts)
+            // ldg's own extension: bash timeout and a turn limit (src/assets/pi-ldg.ts)
             let ext = dir.join("ldg-ext.ts");
             std::fs::write(&ext, PI_EXTENSION)?;
             a.extend(["-e".into(), ext.to_string_lossy().into()]);
@@ -348,7 +344,7 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
                 format!("model_context_window = 131072\nmodel_max_output_tokens = {}\n", cfg.max_output))?;
             let last = home.join("last-message.txt");
             let _ = std::fs::remove_file(&last);
-            // codex matches the exact name from /api/tags (aliases are listed as `name:latest`) and
+            // codex matches the exact name from /api/tags (aliases appear as `name:latest`) and
             // otherwise tries to *pull* the model
             let m = if s.model.contains(':') { s.model.to_string() } else { format!("{}:latest", s.model) };
             let a = vec!["exec".into(), "--oss".into(), "--local-provider".into(), "ollama".into(),
@@ -385,7 +381,7 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
         .env("OLLAMA_HOST", &cfg.ollama)
         .env("PI_OFFLINE", "1").env("PI_TELEMETRY", "0").env("PI_SKIP_VERSION_CHECK", "1")
         .env("LDG_MAX_TURNS", s.max_turns.to_string()).env("LDG_BASH_TIMEOUT", "120");
-    // the private bin dir first, so `qwen`/`codex` resolve even when they are not on the user's PATH
+    // private bin dir first, so `qwen`/`codex` resolve even when not on the user's PATH;
     // then the caller's tools (crate::tools), then the user's PATH
     let path = format!("{}:{}", private_bin().display(), s.tools.path_var(&std::env::var("PATH").unwrap_or_default()));
     cmd.env("PATH", path);
@@ -396,9 +392,9 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
 }
 
 /// The environment every sandboxed worker (and `ldg sandbox`) gets: nothing inherited except PATH, locale and
-/// user; a private HOME/TMPDIR/XDG dirs; and the user's real toolchain caches, which the profile leaves readable.
-/// Incident 2026-12-06: a private, empty CARGO_HOME meant every `cargo` call tried to download crates, which the
-/// sandbox (no network) blocks, and the worker spent 50 turns looking for a way around it.
+/// user; private HOME/TMPDIR/XDG dirs; and the user's real toolchain caches, which the profile leaves readable.
+/// 2026-12-06: a private, empty CARGO_HOME made every `cargo` call try to download crates, which the network-less
+/// sandbox blocks, and the worker spent 50 turns trying to work around it.
 fn worker_env(cmd: &mut Command, home: &Path, tmp: &Path) {
     cmd.env_clear();
     for k in ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL"] {
@@ -414,14 +410,14 @@ fn worker_env(cmd: &mut Command, home: &Path, tmp: &Path) {
     }
 }
 
-/// Real toolchain locations and offline switches (the sandbox has no network, so fail fast and clearly).
+/// Real toolchain locations and offline switches (no network in the sandbox, so fail fast and clearly).
 /// Every built-in toolchain applies to any worker, so this iterates `toolchains::all()` rather than the
 /// detected project: a worker may need any of them even when only some are present in the tree.
 pub fn toolchain_env() -> Vec<(&'static str, String)> {
     let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let mut v = vec![];
     // A toolchain's offline switches always apply; its cache locations are read-only under the sandbox and
-    // are set only when the directory exists (a worker that needs it will get a clear "not downloaded" error).
+    // set only when the directory exists (a worker that needs it gets a clear "not downloaded" error).
     for t in crate::toolchains::all() {
         for (var, rel) in t.cache {
             let p = std::env::var_os(var).map(PathBuf::from).unwrap_or(real_home.join(rel));
@@ -467,10 +463,10 @@ pub fn sandboxed(home_name: &str, cwd: &Path, edit: bool, argv: &[String]) -> Re
 }
 
 /// Build the OS sandbox command wrapping `prog` + `args` with cwd, home and writable dirs. macOS uses
-/// Seatbelt (`/usr/bin/sandbox-exec -p <profile>`); Linux uses bubblewrap (`bwrap`, failing clearly if
-/// the `bubblewrap` package is not installed). The wrapped command's own stdio and current_dir are set by
-/// the caller. The private home's secret stores are kept unreadable on both platforms (Seatbelt deny-read
-/// vs. bubblewrap `--tmpfs`), via the shared `secret_paths` list.
+/// Seatbelt (`/usr/bin/sandbox-exec -p <profile>`); Linux uses bubblewrap (`bwrap`, failing clearly if the
+/// `bubblewrap` package is not installed). The caller sets the wrapped command's own stdio and current_dir.
+/// The private home's secret stores stay unreadable on both platforms (Seatbelt deny-read vs.
+/// bubblewrap `--tmpfs`), via the shared `secret_paths` list.
 fn sandbox_command(
     cwd: &Path,
     home: &Path,
@@ -497,8 +493,8 @@ fn sandbox_command(
     Ok(cmd)
 }
 
-/// Checks to run before a sandboxed edit task: (what, argv) for each toolchain the project uses. They catch
-/// dependencies that are not downloaded, which a worker without network cannot fix.
+/// Pre-task checks for a sandboxed edit: (what, argv) per toolchain the project uses. They catch
+/// dependencies not downloaded, which a worker without network cannot fix.
 pub fn preflight_checks(cwd: &Path) -> Vec<(&'static str, Vec<String>)> {
     let mut v = vec![];
     for t in crate::toolchains::detect(cwd) {
@@ -507,7 +503,7 @@ pub fn preflight_checks(cwd: &Path) -> Vec<(&'static str, Vec<String>)> {
             .and_then(|o| crate::toolchains::host_triple_from_output(&o));
         let mut argv: Vec<String> = [prog].map(String::from).into_iter().chain(args.iter().copied().map(String::from)).collect();
         // Only this host's target: `cargo fetch` would unpack every platform's crates into the read-only
-        // cache and fail although the build itself needs none of them.
+        // cache and fail, although the build needs none of them.
         if let Some(h) = host {
             argv.extend(["--filter-platform".into(), h]);
         }
@@ -557,7 +553,7 @@ pub fn parse(harness: &str, stdout: &str, home: &Path) -> Parsed {
                         }
                         cut_off = m["stopReason"] == "length";
                     }
-                    // the last response hit the output limit: what it was writing (often a whole file of edits in one
+                    // Last response hit the output limit: what it was writing (often a whole file of edits in one
                     // tool call) was dropped, and pi ends as if the model had finished
                     Some("agent_end") if p.status.is_empty() => p.status = if cut_off { "truncated" } else { "success" }.into(),
                     _ => {}
@@ -590,7 +586,7 @@ pub fn parse(harness: &str, stdout: &str, home: &Path) -> Parsed {
             }
         }
         "qwen" => {
-            // --output-format json: one JSON document (array of messages, or an object with `response`)
+            // --output-format json: one JSON document (an array of messages, or an object with `response`)
             let v: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
             let items: Vec<Value> = match &v {
                 Value::Array(a) => a.clone(),
@@ -680,7 +676,7 @@ mod tests {
 {"type":"agent_end","messages":[]}"#;
         let p = parse("pi", cut, Path::new("/nonexistent"));
         assert_eq!((p.status.as_str(), p.result.as_str()), ("truncated", "Now let me write the tests."));
-        // cut off earlier but finished normally afterwards: success
+        // cut off earlier but finished normally: success
         let recovered = format!("{}\n{}", cut.replace(r#"{"type":"agent_end","messages":[]}"#, ""),
             r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}}
 {"type":"agent_end","messages":[]}"#);
@@ -711,7 +707,7 @@ mod tests {
 
     #[test]
     fn valid_spec_all_options() {
-        // All options are valid when attached to a valid harness
+        // All options are valid with a valid harness
         assert!(valid_spec(&format!("claude+{}", "think-off")));
         assert!(valid_spec(&format!("claude+{}", "out32k")));
         assert!(valid_spec(&format!("claude+{}", "proxy")));
@@ -801,7 +797,7 @@ mod tests {
     fn sbpl_str_mixed_escapes() {
         let p = Path::new(r#"path\with"both""#);
         let s = sbpl_str(p);
-        // Both backslashes and quotes should be escaped
+        // both backslashes and quotes escaped
         assert!(s.contains(r#"\\"#), "backslashes should be escaped, got: {}", s);
         assert!(s.contains(r#"\""#), "quotes should be escaped, got: {}", s);
     }
@@ -829,7 +825,7 @@ mod tests {
             true,
             &[],
         );
-        // quotes should be escaped inside the profile
+        // quotes escaped inside the profile
         assert!(p.contains(r#"\""#));
     }
 
@@ -851,7 +847,7 @@ mod tests {
     #[test]
     fn profile_deny_secrets() {
         let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[]);
-        // Should deny reading common secret paths
+        // deny reading common secret paths
         assert!(p.contains(".ssh") || p.contains(".aws") || p.contains(".gnupg"));
     }
 
@@ -877,7 +873,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("ldg-test-profile-writable-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let p = profile(Path::new("/w/repo"), Path::new("/h/pi"), false, &[tmp.clone()]);
-        // The writable path should appear as a subpath
+        // the writable path appears as a subpath
         let tmp_canonical = tmp.canonicalize().unwrap();
         assert!(p.contains(&format!("(subpath \"{}\")", tmp_canonical.display())));
         std::fs::remove_dir_all(&tmp).ok();
@@ -1044,7 +1040,7 @@ some text
         let out = r#"{"type":"session"}
 {"type":"agent_end","messages":[]}"#;
         let p = parse("pi", out, Path::new("/nonexistent"));
-        // agent_end with no errors → success
+        // agent_end with no errors is success
         assert_eq!(p.status, "success");
     }
 
@@ -1099,7 +1095,7 @@ some text
     #[test]
     fn parse_opencode_empty() {
         let p = parse("opencode", "", Path::new("/nonexistent"));
-        // opencode defaults to "success" when no error is detected
+        // opencode is "success" when no error is detected
         assert_eq!(p.status, "success");
     }
 
@@ -1153,7 +1149,7 @@ some text
 
     #[test]
     fn parse_qwen_stats_fallback() {
-        // When usage is null, falls back to stats
+        // when usage is null, falls back to stats
         let out = r#"{"type":"result","response":"ok","stats":{"input_tokens":10,"output_tokens":5}}"#;
         let p = parse("qwen", out, Path::new("/nonexistent"));
         assert_eq!(p.in_tokens, 10);
@@ -1171,7 +1167,7 @@ some text
         let out = r#"{"type":"result","response":"a"}
 {"type":"result","response":"b"}"#;
         let p = parse("qwen", out, Path::new("/nonexistent"));
-        // When top-level is not array, falls to jsonl
+        // when top-level is not an array, falls to jsonl
         assert!(p.result.contains("a") || p.result.contains("b"));
     }
 
@@ -1202,7 +1198,7 @@ some text
 
     #[test]
     fn parse_codex_reasoning_not_counted() {
-        // reasoning items should not increment turns
+        // reasoning items do not increment turns
         let out = r#"{"type":"item.completed","item":{"type":"reasoning","text":"thinking"}}
 {"type":"item.completed","item":{"type":"agent_message","text":"done"}}"#;
         let p = parse("codex", out, Path::new("/nonexistent"));
@@ -1273,11 +1269,11 @@ some text
 
     #[test]
     fn parse_pi_only_counts_assistant_messages() {
-        // message_end for user should not count
+        // message_end for user does not count
         let out = r#"{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"hi"}],"usage":{"input":10,"output":0}}}
 {"type":"agent_end","messages":[]}"#;
         let p = parse("pi", out, Path::new("/nonexistent"));
-        // No assistant message, no turns, but agent_end sets success
+        // no assistant message, no turns, but agent_end sets success
         assert_eq!(p.turns, 0);
         assert_eq!(p.status, "success");
     }

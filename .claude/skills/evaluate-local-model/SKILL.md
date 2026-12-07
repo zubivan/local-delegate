@@ -5,15 +5,15 @@ description: Evaluate a new or candidate local model (Ollama tag) for delegation
 
 # Evaluate a local model
 
-Work from the local-delegate repo root. The harness is `ldg bench` (built from this repo).
+Work from the local-delegate repo root. The harness is `ldg bench`.
 
 1. **Find the right tag.** On Apple Silicon prefer MLX tags (`*-nvfp4`, `*-mxfp8`, `*-mlx`): they use the
-   M5 neural accelerators (~1.45x faster prefill than GGUF here). Check the size fits: model plus KV must stay
+   M5 neural accelerators (~1.45x faster prefill than GGUF). Check the size fits: model plus KV must stay
    under about 36 GB on a 48 GB machine. Prefer MoE models (3–5B active) for agentic work: a dense 27–32B model
    decodes at about 1/3 the speed.
 2. **Pull it:** `ollama pull <tag>` (run it in the background; it's 15–25 GB).
 3. **Build and run:** `cargo build --release && ./target/release/ldg bench -m <tag> -m ld-coder --json bench/results/<date>-<short>.json`
-   - The full run is about 10–20 minutes per model. Use `--suites speed,tools,quality` for a 2-minute smoke test,
+   - The full run takes about 10–20 minutes per model. Use `--suites speed,tools,quality` for a 2-minute smoke test,
      and `--only <task>` to rerun one agent fixture.
    - Agent fixtures are single runs, so expect ±1 task of noise. Before declaring a winner on a 1-task
      margin, rerun the agent suite for both models.

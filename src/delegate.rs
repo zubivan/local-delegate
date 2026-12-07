@@ -104,8 +104,8 @@ pub fn ask(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
         Some(c) => PathBuf::from(c),
         None => std::env::current_dir()?,
     };
-    // image files go to the (vision) model as pictures; everything else is inlined as text. ldg converts nothing:
-    // other formats (SVG, PDF) reach the model as their text, and the note says so.
+    // Images go to the (vision) model as pictures; everything else is inlined as text.
+    // ldg converts nothing: SVG/PDF reach the model as text, and the note below says so.
     let vision = crate::harness::model_has_vision(cfg, &model);
     let (imgs, texts): (Vec<String>, Vec<String>) = strs(&a["files"]).into_iter().partition(|f| crate::files::is_image(f));
     let (blob, mut notes) = read_files(&texts, &base, MAX_FILE_CHARS);
@@ -180,13 +180,13 @@ pub struct TaskOutcome {
     pub changes: String,
     pub denials: Vec<String>,
     pub timed_out: bool,
-    /// the task's live log (progress::tasks_dir)
+    /// live step log (progress::tasks_dir)
     pub log: String,
-    /// the task's full transcript (progress::transcripts_dir)
+    /// full transcript (progress::transcripts_dir)
     pub transcript: String,
-    /// worktree snapshots (turn, git tree) when args had `"checkpoint": true`: see crate::checkpoint
+    /// worktree snapshots (turn, git tree) when args set `"checkpoint": true`: see crate::checkpoint
     pub checkpoints: Vec<(u64, String)>,
-    /// status `question`: the worker stopped to ask (crate::question)
+    /// set when the worker stopped to ask (crate::question)
     pub question: Option<crate::question::Question>,
 }
 
@@ -215,8 +215,8 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// `local_task` / `ldg task`. With `verify` commands, ldg runs them itself after the worker stops, and on failure
-/// starts a fresh worker (up to `retries`, default 1) with the failure quoted: `success` then means verified.
+/// `local_task` / `ldg task`. With `verify` commands, ldg runs them after the worker stops and, on failure,
+/// starts a fresh worker (up to `retries`, default 1) with the failure quoted; `success` then means verified.
 /// A worker may stop to ask (crate::question): the result then has status `question` and a task id, and
 /// `continue: <id>` + `answer` starts a fresh worker on the same files with the answer.
 pub fn task(cfg: &Config, a: &Value, progress: Progress) -> Result<String> {
@@ -242,8 +242,8 @@ go on with its own default)")?;
     r
 }
 
-/// A worker that asked: keep the task's record and tell the caller how to answer. A question that was already
-/// answered, asked again, stops the task instead.
+/// A worker that asked: keep the task's record and tell the caller how to answer. A question that was
+/// already answered, asked again, stops the task instead.
 fn finish_question(o: &mut TaskOutcome, orig: &Value, history: &[Value], verify: &str) -> Result<()> {
     let Some(q) = o.question.clone() else { return Ok(()) };
     if crate::question::repeated(history, &q) {
@@ -302,14 +302,14 @@ or use checks this machine can run.", missing.join(", "));
         }
         let (mut ok, mut out) = crate::handoff::verify(&cwd, &checks, &tools);
         if o.status == "question" {
-            // not retried (it would ask again): the checks only tell the caller how far the work got
+            // a question is not retried (it would ask again); the checks only report how far the work got
             (o.turns, o.secs, o.in_tokens, o.out_tokens) = (turns, secs, tin, tout);
             finish_question(&mut o, orig, history, &format!("{}\n{}", if ok { "passed" } else { "FAILED" }, out.trim()))?;
             return Ok(o.render());
         }
         crate::progress::annotate(&o.transcript, json!({"type": "ldg_grade", "source": "local_task verify",
                                                         "passed": ok, "output": out.chars().take(4000).collect::<String>()}));
-        // passed earlier and broke it later: keep the newest snapshot that passes (crate::checkpoint)
+        // it passed earlier and broke later: restore the newest snapshot that passes (crate::checkpoint)
         if !ok && !o.checkpoints.is_empty() {
             let name = format!("task-{}", crate::handoff::now());
             if let Some((turn, vout)) = crate::checkpoint::recover(&cwd, &o.checkpoints, None, &name, Duration::from_secs(600),
@@ -318,7 +318,7 @@ or use checks this machine can run.", missing.join(", "));
 failed verification; they are kept at refs/ldg/discarded/{name}]"));
             }
         }
-        // a worker stopped by max_turns, timeout or stuck fails the same way again with the same task
+        // max_turns, timeout or stuck fail the same way again, so they are not retried
         let worker_status = o.status.clone();
         let hopeless = !retryable(&worker_status);
         if ok || attempt > retries || hopeless {
@@ -341,17 +341,17 @@ Its edits are still in place: inspect the files, find the root cause and fix it.
     unreachable!()
 }
 
-/// Whether a worker that ended with `status` is worth a fresh attempt with the failure quoted. Yes when it finished on
-/// its own (it was wrong, and the verification output is new information), when its last response was cut off at
-/// the output limit (it is told to write smaller edits), or when the model server returned an error (often a tool
-/// call cut off mid-way, e.g. Ollama's "XML syntax error ... unexpected EOF"). Not after max_turns, timeout or
-/// stuck: the same task fails the same way again.
+/// Whether a worker that ended with `status` is worth a fresh attempt with the failure quoted. Yes when it
+/// finished on its own (it was wrong, and the verification output is new information), when its last response
+/// was cut off at the output limit (it is told to write smaller edits), or when the model server returned an
+/// error (often a tool call cut off mid-way, e.g. Ollama's "XML syntax error ... unexpected EOF"). Not after
+/// max_turns, timeout or stuck: the same task fails the same way again.
 pub fn retryable(status: &str) -> bool {
     status == "success" || status == "truncated" || status.starts_with("error:")
 }
 
 /// One worker run. With `"questions": true` in `a`, a worker that finished by asking (crate::question) gets status
-/// `question`; otherwise its question is just part of its report.
+/// `question`; otherwise its question stays part of its report.
 pub fn task_run(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutcome> {
     let mut o = run_worker(cfg, a, progress)?;
     if o.status == "truncated" {
@@ -369,11 +369,10 @@ was writing, usually one very large edit, was lost. Make the change as several s
 }
 
 fn run_worker(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutcome> {
-    // Harness spec: `name[+option...]`, e.g. `claude`, `pi+think-off`, `claude+out32k+proxy`.
-    //   think-off  thinking off (Ollama ignores thinking budgets): pi does it natively, other harnesses
-    //              go through ldg's proxy, which rewrites each request
+    // Harness spec: `name[+option...]`, e.g. `claude`, `pi+think-off`, `claude+out32k+proxy`:
+    //   think-off  thinking off (Ollama ignores thinking budgets): pi does it natively, others via ldg's proxy
     //   out32k     32k output tokens per response instead of 16k (thinking counts against it)
-    //   proxy      route through the proxy only to log prefix reuse / time-to-first-byte (also: LDG_PROXY_LOG)
+    //   proxy      route through the proxy to log prefix reuse / time-to-first-byte (also: LDG_PROXY_LOG)
     let spec = a["harness"].as_str().filter(|h| !h.is_empty()).unwrap_or(&cfg.harness).to_string();
     let mut parts = spec.split('+');
     let harness = parts.next().unwrap_or("claude").to_string();
@@ -429,9 +428,8 @@ fn run_worker(cfg: &Config, a: &Value, progress: Progress) -> Result<TaskOutcome
         allowed.push(format!("Bash({c} *)"));
     }
     if sandbox {
-        // The OS sandbox is the boundary: Claude Code's own command checks would still ask for approval
-        // (= deny, headless) on harmless shapes such as `RUSTFLAGS=.. cargo build` or redirects to
-        // absolute paths, and workers burned turns retrying them.
+        // The OS sandbox is the boundary: Claude Code's own checks would deny (headless) harmless shapes
+        // such as `RUSTFLAGS=.. cargo build` or redirects to absolute paths, and workers burned turns on them.
         allowed.push("Bash".into());
     }
     if edit {
@@ -471,7 +469,7 @@ guessing from the code. "
         },
         tools.guidance() + a["system"].as_str().unwrap_or("")
     );
-    // Review-derived rules for the worker, applied in addition to the default guidance.
+    // Review-derived rules for the worker, added to the default guidance.
     let rules = worker_rules();
     let guidance = if rules.is_empty() { guidance } else {
         format!("{guidance}\n\nRules from reviews of earlier delegated runs:\n{rules}")
@@ -481,8 +479,8 @@ guessing from the code. "
                        "source": a["_source"].as_str().unwrap_or("cli"), "tools": tools.assess(), /* no env values */
                        "checkpoint": a["checkpoint"], "checkpoint_excludes": a["checkpoint_excludes"]});
 
-    // Preflight: a worker in the sandbox has no network, so dependencies that are not downloaded can't be fixed
-    // from inside. Check them as the worker will see them and fail in seconds with the exact error.
+    // Preflight: a sandboxed worker has no network, so missing dependencies can't be fetched from inside.
+    // Check them as the worker will see them and fail in seconds with the exact error.
     if edit && (sandbox || harness != "claude") {
         for (what, argv) in crate::harness::preflight_checks(&cwd) {
             let mut c = crate::harness::sandboxed("preflight", &cwd, true, &argv)?;
@@ -654,8 +652,8 @@ fn other_harness(cfg: &Config, harness: &str, guards: bool, think_off: bool, mod
         out_tokens: p.out_tokens,
         ..Default::default()
     };
-    // ldg's pi extension stops the agent past max_turns, and pi then ends normally: that is not a success
-    // (otherwise a worker that never got its tests to run would be reported as status=success).
+    // pi ends normally past max_turns, so this is not a success: otherwise a worker that never ran
+    // its tests would report status=success.
     if !timed_out && max_turns > 0 && o.turns > max_turns {
         o.status = "max_turns".into();
         o.result = format!("[stopped at the turn limit ({max_turns}) before finishing; the work below is unverified]\n\n{}",
@@ -689,14 +687,14 @@ fn tail(s: &str, n: usize) -> &str {
     &s[i..]
 }
 
-/// Spawn, collect stdout/stderr on threads, kill after `timeout`. Each stdout line also goes to `tracker` as it
-/// arrives (live progress).
+/// Spawn, collect stdout/stderr on threads, kill after `timeout`. Each stdout line also reaches `tracker`
+/// as it arrives (live progress).
 fn run_with_timeout(cmd: Command, timeout: Duration, tracker: Option<&crate::progress::Tracker>)
     -> Result<(String, String, bool)> {
     run_capture(cmd, timeout, tracker).map(|(o, e, t, _)| (o, e, t))
 }
 
-/// Like run_with_timeout, plus whether the command exited successfully.
+/// Like run_with_timeout, plus whether the command succeeded.
 fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::progress::Tracker>)
     -> Result<(String, String, bool, bool)> {
     use std::io::BufRead;
@@ -737,7 +735,7 @@ fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::prog
                 let pg = format!("-{}", child.id());
                 let _ = Command::new("kill").args(["-TERM", "--", &pg]).status();
                 std::thread::sleep(Duration::from_secs(2));
-                // stderr silenced: once TERM worked, only the unreaped leader is left and macOS answers EPERM
+                // silence stderr: after TERM only the unreaped leader remains and macOS replies EPERM
                 let _ = Command::new("kill").args(["-KILL", "--", &pg]).stderr(std::process::Stdio::null()).status();
                 let _ = child.kill();
                 let _ = child.wait();
@@ -751,8 +749,8 @@ fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::prog
 }
 
 // ------------------------------------------------------------------ status
-/// What delegated workers can and cannot do on this machine. ldg adds no tools of its own: whatever a task needs
-/// beyond this (converters, renderers, test runners) must already be installed or come from the project.
+/// What delegated workers can and cannot do on this machine. ldg adds no tools: whatever a task needs beyond
+/// this (converters, renderers, test runners) must already be installed or come from the project.
 fn limits(cfg: &Config) -> String {
     let sees = |m: &str| if crate::harness::model_has_vision(cfg, &cfg.resolve(Some(m))) {
         format!("sees {}", crate::files::IMAGE_EXTS.join("/"))

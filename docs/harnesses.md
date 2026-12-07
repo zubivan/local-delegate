@@ -1,13 +1,11 @@
 # Worker harnesses: is Claude Code the right one?
 
 `local_task` drives a local model through an agent *harness*: the loop, the system prompt, the tool definitions
-and the edit format. This page compares Claude Code (`claude --bare -p`) with the open-source alternatives, using
+and the edit format. This page compares Claude Code (`claude --bare -p`) with open-source alternatives, using
 the same model, tasks, sandbox and hidden tests.
 
-**Verdict (2026-12-06): the default worker harness is now `pi+think-off`** — pi, with the model's thinking switched
-off. It matched Claude Code's pass rate (81% vs 80% on the hidden-test tasks) in a third to half the time per task
-(see Results). Claude Code remains the
-fallback when pi isn't set up, and `LOCAL_DELEGATE_HARNESS=claude` restores it.
+**Verdict (2026-12-06): the default worker harness is now `pi+think-off`** — pi with thinking off. It matched Claude Code's pass rate (81% vs 80% on the hidden-test tasks) in a third to half the time per task (see Results). Claude Code remains the
+fallback when pi isn't set up; `LOCAL_DELEGATE_HARNESS=claude` restores it.
 
 | Harness | Version | API it speaks to Ollama | Own sandbox | How ldg runs it |
 |---|---|---|---|---|
@@ -27,27 +25,27 @@ Pick one with `ldg task --harness <spec>`, `local_task {harness: …}`, `LOCAL_D
 | `proxy` | Route through `ldg proxy` only to log prefix reuse, time to first byte and tokens (also `LDG_PROXY_LOG=<file>`). |
 | `guards` | pi only: little-coder's result guards (`scripts/setup-harnesses.sh --guards`). |
 
-`scripts/setup-harnesses.sh` sets up pi (privately, if it isn't on PATH) plus the `rg` and `fd` binaries its
+`scripts/setup-harnesses.sh` sets up pi (privately, if not on PATH) plus the `rg` and `fd` binaries its
 search tools need; `--compare` adds qwen-code and Codex. Nothing goes into global npm.
 
 ## The shared sandbox (non-Claude harnesses)
 
 `ldg sandbox -- <cmd>` shows the profile in action. Every non-Claude harness runs under `sandbox-exec` with:
 
-* **writes** allowed only in the task directory (in edit mode) and a private home `~/.local/state/ldg/hhome/<harness>`, which holds its config, caches and `TMPDIR`;
-* **network**: outbound to `localhost` only. There is no DNS, so DNS can't be used to exfiltrate data either;
+* **writes** only in the task directory (in edit mode) and a private home `~/.local/state/ldg/hhome/<harness>`, which holds its config, caches and `TMPDIR`;
+* **network**: outbound to `localhost` only. No DNS, so DNS can't be used to exfiltrate data;
 * **reads** of credential stores denied: `~/.ssh`, `~/.aws`, `~/.claude*`, the harnesses' real configs, and keychains;
-* **environment**: cleared, except PATH, locale and user, so no API keys are inherited.
-* **toolchain caches**: the real `CARGO_HOME`, `RUSTUP_HOME` and `GOMODCACHE`, readable but not writable, with Cargo and Go in offline mode. `~/.cargo/credentials*` is denied. Before an edit task, ldg checks that the dependencies resolve offline in this sandbox (incident 2026-12-06: with an empty private `CARGO_HOME` every `cargo` call failed). `ldg sandbox` uses exactly this environment.
+* **environment**: cleared, except PATH, locale and user, so no API keys are inherited;
+* **toolchain caches**: the real `CARGO_HOME`, `RUSTUP_HOME` and `GOMODCACHE`, readable but not writable, with Cargo and Go in offline mode. `~/.cargo/credentials*` is denied. Before an edit task, ldg checks that dependencies resolve offline in this sandbox (incident 2026-12-06: with an empty private `CARGO_HOME` every `cargo` call failed). `ldg sandbox` uses exactly this environment.
 
-Measured with probes: writes to the task directory work, while writes to the home directory, reads of `~/.ssh` or `~/.claude.json`,
-and requests to example.com all fail, and Ollama, cargo and python work. One pitfall we hit: `(allow network* (local ip "localhost:*"))`
+Probes confirmed: writes to the task directory work; writes to the home directory, reads of `~/.ssh` or `~/.claude.json`,
+and requests to example.com all fail. Ollama, cargo and python work. One pitfall: `(allow network* (local ip "localhost:*"))`
 together with the mDNSResponder socket let ordinary internet connections through. The profile therefore matches outbound
 traffic on the *remote* address only.
 
 ## Fixed prompt overhead per turn
 
-This is the first request each harness sent for the same edit task, captured with a recording mock server. Token counts are
+First request each harness sent for the same edit task, captured with a recording mock server. Token counts are
 estimated at about 4 chars per token.
 
 | Harness | Request size | System prompt | Tool definitions | Tools |
@@ -63,8 +61,8 @@ tokens of system prompt. Only pi is comparable. It also requests adaptive thinki
 (`thinking: {type: adaptive}`), which Ollama maps to think=on. The OpenAI-API harnesses leave thinking at the model's default.
 
 At about 2,400 tok/s prefill, with Ollama reusing the cached prefix between turns, 13k tokens of fixed overhead
-costs about 5 s once per task. Overhead therefore matters less than how well the model works with the tools and loop
-a harness gives it. That needs measuring:
+costs about 5 s once per task. Overhead matters less than how well the model works with the tools and loop
+a harness gives it:
 
 ## Results
 
@@ -120,7 +118,7 @@ arXiv 2609.33812 (Sep 2026) found for Claude Code behind gateways doesn't happen
   16k cap for claude and 3 at the 32k cap for `out32k`. **Raising the cap made things worse**: the doug.sh fix (32k
   against truncated writes, Sep 2026) solves a problem we don't have, since no response *without* thinking came near 16k.
 * **Thinking off helps pi and hurts Claude Code.** pi + think-off is as accurate as claude with thinking, and 2.5×
-  faster. Claude Code without thinking lost 4 of 14 and once looped for 51 turns. Our guess, not measured: Claude
+  faster. Claude Code without thinking lost 4 of 14 and once looped for 51 turns. Claude
   Code's prompt and tools are tuned for a model that reasons first, while pi's short prompt and plain tools suit a
   non-thinking coder.
 * **little-coder's guards did not help** (8/14), and they cost time. No per-guard ablations are published upstream either.

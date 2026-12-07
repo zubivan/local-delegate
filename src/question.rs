@@ -23,8 +23,8 @@ pub struct Question {
     pub default: String,
 }
 
-/// `QUESTION:` or `DEFAULT:` marker at the start of a line, allowing markdown decoration (`**QUESTION:**`, `- `,
-/// `> `, `### `) and any case. Returns the text after the marker.
+/// `QUESTION:` or `DEFAULT:` marker at a line start, allowing markdown decoration (`**QUESTION:**`, `- `, `> `,
+/// `### `) and any case. Returns the text after the marker.
 fn marker<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let t = line.trim_start().trim_start_matches(['#', '>', '-', '*', '_', ' ']);
     let head = t.get(..name.len())?;
@@ -37,8 +37,8 @@ fn marker<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// The question that closes a worker's final message, if any. Only a trailing block counts: a QUESTION line
-/// followed by at most a few lines (its continuation and the DEFAULT), so a report that merely mentions
-/// "QUESTION:" in its middle, or quotes one from the task, is not taken for a question.
+/// followed by at most a few lines (its continuation and the DEFAULT). A report that only mentions "QUESTION:"
+/// in its middle, or quotes one from the task, is not a question.
 pub fn parse(result: &str) -> Option<Question> {
     let lines: Vec<&str> = result.lines().filter(|l| !l.trim_start().starts_with("```")).collect();
     let i = lines.iter().rposition(|l| marker(l, "QUESTION").is_some())?;
@@ -167,9 +167,9 @@ pub fn repeated(history: &[Value], q: &Question) -> bool {
 // ------------------------------------------------------------------ questions in batch and handoff runs
 //
 // A runner (batch or handoff) records a question as `<run dir>/questions/<task>-<n>.json`. The parent answers by
-// writing into that file (`answer`), `wait` returns as soon as a new question appears, and the runner picks the
-// answer up by polling. If nobody is watching the run (no `wait` or status call within LEASE_SECS), or nobody
-// answers within the run's answer timeout, the runner answers with the worker's default and says so.
+// writing into that file (`answer`); `wait` returns as soon as a new question appears, and the runner polls for
+// the answer. If nobody watches the run (no `wait` or status call within LEASE_SECS) or nobody answers within the
+// run's answer timeout, the runner answers with the worker's default and says so.
 
 /// How long a `wait` or status call counts as someone watching the run.
 pub const LEASE_SECS: u64 = 600;
@@ -218,8 +218,8 @@ pub fn answer_of(run: &Path, task: &str, n: usize) -> Option<Value> {
 }
 
 /// Answer the open question of `task` (or the only open question when `task` is None). `answer` "default" (or
-/// empty) means: go on with the worker's default. `add_to_context`: the runner also adds the question and answer
-/// to the shared context of tasks that have not started yet (batch only). Returns a confirmation line.
+/// empty) means go on with the worker's default. `add_to_context`: also add the question and answer to the shared
+/// context of tasks that have not started yet (batch only). Returns a confirmation line.
 pub fn give(run: &Path, task: Option<&str>, answer: &str, by: &str, add_to_context: bool) -> Result<String> {
     let open: Vec<(PathBuf, Value)> = all(run).into_iter().filter(|(_, q)| q["answer"].is_null())
         .filter(|(_, q)| task.is_none_or(|t| q["task"] == t)).collect();
@@ -241,7 +241,7 @@ pub fn give(run: &Path, task: Option<&str>, answer: &str, by: &str, add_to_conte
 }
 
 /// Questions not yet shown to a waiting parent; marks them shown, so the next `wait` blocks again instead of
-/// returning at once for a question the parent chose to leave to the default.
+/// returning at once for one the parent left to the default.
 pub fn announce(run: &Path) -> Vec<Value> {
     let mut out = vec![];
     for (p, mut q) in all(run) {
@@ -265,8 +265,8 @@ pub fn attended(run: &Path) -> bool {
         .is_some_and(|t| crate::handoff::now().saturating_sub(t) < LEASE_SECS)
 }
 
-/// The runner's decision about an open question: Some(answer) to go on with, None to keep waiting. Answers with
-/// the default (and records that) when nobody watches the run or the timeout has passed.
+/// The runner's decision on an open question: Some(answer) to go on, None to keep waiting. Answers with the
+/// default (and records that) when nobody watches the run or the timeout has passed.
 pub fn poll(run: &Path, task: &str, n: usize, timeout_s: u64) -> Option<Value> {
     if let Some(a) = answer_of(run, task, n) {
         return Some(a);
@@ -285,7 +285,7 @@ pub fn describe(q: &Value) -> String {
             q["default"].as_str().filter(|d| !d.is_empty()).unwrap_or("none given"))
 }
 
-/// The status section on questions: open ones first, then those that went on with the default.
+/// The status section on questions: open ones first, then those answered by default.
 pub fn status_section(run: &Path, answer_cmd: &str, timeout_s: u64) -> String {
     let qs = all(run);
     let mut o = String::new();

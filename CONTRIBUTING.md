@@ -1,11 +1,10 @@
 # Contributing to local-delegate
 
-Thanks for your interest in contributing.
+Thanks for contributing.
 
 ## Building and testing
 
-ldg is a single Rust binary crate (edition 2024). To build and test on the machine you are
-developing on (macOS or Linux):
+ldg is a single Rust binary crate (edition 2024). On macOS or Linux:
 
 ```sh
 cargo build --release      # must finish without warnings
@@ -13,15 +12,14 @@ cargo test --release       # unit tests; hermetic: no network, no Ollama, no GPU
 cargo install --path .     # installs the `ldg` binary (the MCP server and runners use the installed binary)
 ```
 
-Tests are fully hermetic: they never touch your home directory, `~/.config` or `~/.claude`.
-Scratch files and task logs go to `$TMPDIR/ldg-tests/<pid>/`, which is cleared at the start of
-each test run. Platform-specific tests (for example the Seatbelt profile tests) are compiled only
-on their OS.
+Tests are hermetic: they never touch your home directory, `~/.config` or `~/.claude`.
+Scratch and logs go to `$TMPDIR/ldg-tests/<pid>/`, cleared at the start of each run.
+Platform-specific tests (e.g. the Seatbelt profile tests) compile only on their OS.
 
 ### Linux from a Mac
 
 Cross-compiling does not work (the TLS dependency `aws-lc` needs a Linux C compiler). Use
-Apple's [`container`](https://github.com/apple/container) or any Linux host, VM, or Docker image:
+Apple's [`container`](https://github.com/apple/container), or any Linux host, VM, or Docker image:
 
 ```sh
 # Any Linux host, VM or Docker:
@@ -31,15 +29,15 @@ docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/tmp/target \
 
 ### No warnings
 
-The build must produce **zero** warnings. CI enforces this.
+CI enforces **zero** warnings.
 
 ## Project rules
 
 - **Rust only.** All tooling is in `src/` (Rust). No Python tooling.
 - **Minimal dependencies.** Current runtime deps: `anyhow`, `clap`, `glob`, `serde_json`, `ureq`.
   Do not add new dependencies without discussion.
-- **Tests for changes.** Every behaviour change or bug fix must come with a test.
-- **No warnings.** `cargo build --release` and `cargo clippy` must produce no warnings.
+- **Tests for changes.** Every behaviour change or bug fix needs a test.
+- **No warnings.** `cargo build --release` and `cargo clippy` are warning-free.
 
 ## Benchmarks
 
@@ -57,8 +55,8 @@ they are not run in CI and require GPU access.
 
 ## Running the tools
 
-To use `ldg` interactively (MCP server, `local_task`, batches, handoff) you need Ollama
-running with the models from the *Quick start* section of `README.md`.
+To use `ldg` interactively (MCP server, `local_task`, batches, handoff) run Ollama with the
+models from *Quick start* in `README.md`.
 
 ## Reporting issues
 
@@ -71,5 +69,5 @@ Open a GitHub issue. Include:
 
 ## License
 
-By contributing, you agree that your contribution is licensed under both the Apache License,
-Version 2.0 and the MIT License (see `LICENSE-APACHE` and `LICENSE-MIT`).
+By contributing, you license your contribution under both the Apache License, Version 2.0 and the
+MIT License (`LICENSE-APACHE`, `LICENSE-MIT`).

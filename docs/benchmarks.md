@@ -1,22 +1,18 @@
 # Benchmarks and model choice
 
-Hardware: **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26, Ollama 0.40.21** (MLX runner for
-`nvfp4`/`-mlx` tags, llama.cpp for GGUF). Every number is from `ldg bench` (`src/bench.rs`). Raw data is in
-`bench/results/`. Each model was run alone with nothing else on the GPU.
+Hardware: **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26, Ollama 0.40.21** (MLX runner for `nvfp4`/`-mlx` tags, llama.cpp for GGUF). Numbers from `ldg bench` (`src/bench.rs`). Raw data in `bench/results/`. Each model ran alone on the GPU.
 
 ## Decision
 
 | Alias | Model | Why |
 |---|---|---|
-| `ld-coder` (`local_task`, `local_ask`) | **qwen3.6:35b-a3b-coding-nvfp4** | Fastest by far (7 agentic tasks in 11 min vs 26–41 min for the rest), perfect tool calling, 5/5 at choosing delegation tools. Its misses are fast and cheap to retry under supervision. |
-| `ld-handoff` (unattended `ldg handoff` runs) | **qwen3.8:27b-dflash2-nvfp4** | The only model to pass **all 7** agentic tasks, and it executed the delegated plan correctly. It is dense and about 2.7× slower, which doesn't matter when nobody is waiting. |
-| `ld-fast` | qwen3.6:35b-a3b-coding-nvfp4 | It shares the loaded runner with `ld-coder` (same base, same `num_ctx`), so it causes no reload. |
+| `ld-coder` (`local_task`, `local_ask`) | **qwen3.6:35b-a3b-coding-nvfp4** | Fastest (7 agentic tasks in 11 min vs 26–41 min for the rest). Perfect tool calling, 5/5 at choosing delegation tools. Misses are fast and cheap to retry under supervision. |
+| `ld-handoff` (unattended `ldg handoff` runs) | **qwen3.8:27b-dflash2-nvfp4** | Only model to pass **all 7** agentic tasks; executed the delegated plan correctly. Dense and ~2.7× slower, irrelevant when nobody is waiting. |
+| `ld-fast` | qwen3.6:35b-a3b-coding-nvfp4 | Shares the loaded runner with `ld-coder` (same base, same `num_ctx`), so no reload. |
 
-`ldg handoff` / `handoff_start` default to `ld-handoff` when it is installed, and fall back to `ld-coder` otherwise.
-Override the models with `LD_SMART`, `LD_FAST` and `LD_HANDOFF` in `scripts/setup.sh`.
+`ldg handoff` / `handoff_start` default to `ld-handoff` when installed, `ld-coder` otherwise. Override with `LD_SMART`, `LD_FAST` and `LD_HANDOFF` in `scripts/setup.sh`.
 
-Worker harness for `local_task` and handoff runs: **pi with thinking off** (`pi+think-off`). See
-[harnesses.md](harnesses.md). On it, `ld-handoff` ran the delegated plan in 296 s instead of 731 s.
+Worker harness for `local_task` and handoff: **pi with thinking off** (`pi+think-off`). See [harnesses.md](harnesses.md). On it, `ld-handoff` ran the delegated plan in 296 s instead of 731 s.
 
 ## Results (2026-12-05, `bench/results/2026-12-05-full.json`)
 
@@ -31,7 +27,7 @@ Worker harness for `local_task` and handoff runs: **pi with thinking off** (`pi+
 | qwen3.6:35b-a3b (GGUF Q4_K_M) | 1,524 | 88.4 | 8/10 | 3/4 | 5/7 | 1,584 | **5/5** | 0/1 |
 | gpt-oss:20b | 1,489 | 67.2 | 7/10 | **4/4** | 5/7 | 2,271 | 4/5 | 1/1 † |
 
-† These runs were affected by a harness bug that has since been fixed; see "Delegation" below.
+† Harness bug, now fixed; see "Delegation" below.
 
 Per-task wall time in seconds (✗ = hidden tests failed, T = timed out: 600 s for the py tasks, 900 s for rs):
 
@@ -48,31 +44,22 @@ Per-task wall time in seconds (✗ = hidden tests failed, T = timed out: 600 s f
 
 ### Reading the numbers
 
-* **The speed vs quality trade-off is real, but it is mostly about prefill.** Agent loops re-send a growing
-  context every turn. qwen3.8 27B and muse-glimmer prefill at about 400 tok/s, against about 2,400 for the 3B-active MoE, so each
-  turn on a 24k context waits about 65 s before the first token, against 12 s. Decode speed matters less.
-* **The MLX coding tag beats the GGUF build of the same model**: it is 2.4× faster in total and passes one more task (1.6× prefill,
-  1.1× decode). Always prefer `nvfp4`/`-mlx` tags on M5.
-* **py-feature (an INI parser from a docstring spec) is the discriminating task.** Only 3 of 8 models pass it. The
-  others time out or miss an edge case of the spec.
-* **The misses of the fast model are cheap.** qwen3.6 coding failed only py-bugfix: it missed the nearest-rank percentile at
-  `p=0`, in 36 s. A supervisor with a test catches that and a retry fixes it, all well inside the time the
-  slower models need for the first attempt.
+* **Speed vs quality is mostly about prefill.** Agent loops re-send a growing context every turn. qwen3.8 27B and muse-glimmer prefill at ~400 tok/s, vs ~2,400 for the 3B-active MoE, so each turn on 24k context waits ~65 s before the first token vs 12 s. Decode speed matters less.
+* **MLX coding tag beats GGUF of the same model**: 2.4× faster total, one more task passed (1.6× prefill, 1.1× decode). Prefer `nvfp4`/`-mlx` tags on M5.
+* **py-feature (INI parser from a docstring spec) is the discriminating task.** Only 3 of 8 pass it; the rest time out or miss an edge case.
+* **Fast model misses are cheap.** qwen3.6 coding failed only py-bugfix: missed nearest-rank percentile at `p=0`, in 36 s. A supervisor with a test catches and retries it, well within the time slower models need for their first attempt.
 
 ## Re-run after the harness fixes (2026-12-06, `bench/results/2026-12-06-rerun.json`)
 
-This re-run used the agent and delegate suites only, after the prose-in-Verify fix and with Bash allowed under the sandbox. gemma4 was stopped early to free the
-GPU for the harness comparison.
+This re-run used the agent and delegate suites only, after the prose-in-Verify fix and with Bash allowed under the sandbox. gemma4 was stopped early to free the GPU.
 
 | Model | Agentic tasks | Agent time (s) | Delegation: tool choice | Delegation: plan run |
 |---|---:|---:|---:|---:|
 | qwen3.6:35b-a3b-coding-nvfp4 | 5/7 (py-bugfix, py-feature failed) | 976 | 4/5 | **1/1** (340 s) |
 | qwen3.8:27b-dflash2-nvfp4 | **7/7** again | 1,873 | 2/5 | **1/1** (731 s) |
 
-* **Run-to-run variance is large.** The same model on the same task: py-feature passed in run 1 and failed in run 2, and py-debug took 122 s in
-  one run and 558 s in the other. Single runs can't separate models that are 1 task apart. `ldg bench --repeat N` exists for that.
-  The qwen3.8 result (14/14 across two runs) is the most robust signal we have.
-* With the harness bugs fixed, both picks now pass the plan run.
+* **Run-to-run variance is large.** Same model, same task: py-feature passed in run 1, failed in run 2; py-debug took 122 s in one run and 558 s in the other. Single runs can't separate models 1 task apart. `ldg bench --repeat N` handles that. The qwen3.8 result (14/14 across two runs) is the most robust signal.
+* With harness bugs fixed, both picks now pass the plan run.
 
 ## The suites
 
@@ -86,7 +73,7 @@ GPU for the harness comparison.
 
 ## Delegation (plan-writing) findings
 
-Every model produced a well-formed plan. The differences were in what the plans made the executor do:
+Every model produced a well-formed plan. Differences were in what the plans made the executor do:
 
 | Model | What happened |
 |---|---|
@@ -96,18 +83,12 @@ Every model produced a well-formed plan. The differences were in what the plans 
 | gemma4 † | Wrote prose in `## Prepare` ("(No preparation required…)"), which the harness executed as a command. |
 | gpt-oss † | Wrote prose after the `## Verify` fence ("All tests should exit with status 0."), which was executed as well, so every task "failed" verification and was retried. That took 2.7 h even though the code was right. |
 
-† **Harness bug, fixed in 6bd8b4b:** only fenced lines and `` `backticked` `` lines in Prepare/Verify are commands
-now, and an inline `Verify:` takes the first backticked span. Real supervisors (Opus) write prose there too, so
-this mattered beyond the benchmark.
+† **Harness bug, fixed in 6bd8b4b:** only fenced lines and `` `backticked` `` lines in Prepare/Verify are commands now; an inline `Verify:` takes the first backticked span. Real supervisors (Opus) write prose there too, so this mattered beyond the benchmark.
 
 ## Other harness findings from this run
 
-* In sandboxed edit mode, Claude Code still required approval for some shell shapes, such as `RUSTFLAGS=… cargo …` and redirects to
-  absolute paths. Headless, that approval is a denial, and workers wasted turns retrying. The OS sandbox is the real
-  boundary, so `Bash` is now allowed outright under the sandbox. We verified that writes outside `cwd` and network access are still
-  blocked.
-* `ld-coder` had `num_ctx 65536` while workers compact at 131072 (`LOCAL_DELEGATE_COMPACT`). Ollama would
-  have silently truncated long tasks. The aliases now use 131072.
+* In sandboxed edit mode, Claude Code still required approval for some shell shapes (`RUSTFLAGS=… cargo …`, redirects to absolute paths). Headless, that is a denial; workers wasted turns retrying. The OS sandbox is the real boundary, so `Bash` is now allowed outright under the sandbox. Writes outside `cwd` and network access are still blocked.
+* `ld-coder` had `num_ctx 65536` while workers compact at 131072 (`LOCAL_DELEGATE_COMPACT`). Ollama would silently truncate long tasks. The aliases now use 131072.
 
 ## Reproduce
 
