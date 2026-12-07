@@ -16,6 +16,11 @@ files, mechanical edits, making tests pass) for free, privately, and without spe
 - **Safe by default:** workers run in an OS sandbox (Seatbelt on macOS, bubblewrap on Linux) with no access
   to credentials; ldg refuses to start a worker if the sandbox does not work.
 
+> **How this was built.** Most of the code and documentation was written by AI: Claude, and local
+> models working through ldg itself, directed and reviewed by a human. It is covered by over 700 unit
+> tests and CI on macOS and Linux, but it has not seen much real-world use yet, so expect rough edges
+> and the occasional bug. Issues and pull requests are very welcome.
+
 ## How it works
 
 ```
