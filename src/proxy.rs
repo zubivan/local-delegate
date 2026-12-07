@@ -4,7 +4,7 @@
 //!   response byte, and the usage numbers Ollama reports;
 //! * **rewrite**: force thinking off (`thinking: {type: disabled}` / `reasoning_effort: none`). Claude Code
 //!   cannot send that itself: omitting `thinking` leaves Ollama's default (on), and Ollama ignores
-//!   `budget_tokens` (measured 2026-12-06: budget 1024 still produced 8,000 thinking tokens).
+//!   `budget_tokens` (a finite budget does not cap the thinking: 1024 still produced 8,000 thinking tokens).
 //!
 //! Each connection carries one request (`Connection: close` both ways), which every client handles.
 //!

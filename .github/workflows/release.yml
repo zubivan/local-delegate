@@ -1,0 +1,52 @@
+name: Release
+
+"on":
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Each target is built natively: aws-lc needs the target's C compiler,
+      # so we do not cross-compile.
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          target="${{ matrix.target }}"
+          stage="release-${tag}-${target}"
+          mkdir -p "$stage"
+          cp target/release/ldg "$stage/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$stage/"
+          tar -czf "ldg-${tag}-${target}.tar.gz" "$stage"
+          shasum -a 256 "ldg-${tag}-${target}.tar.gz" > "ldg-${tag}-${target}.tar.gz.sha256"  # sha256sum is missing on macOS
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          target="${{ matrix.target }}"
+          name="ldg-${tag}-${target}.tar.gz"
+          # the three jobs race to create the release: whoever loses finds it created
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --generate-notes || gh release view "$tag" >/dev/null
+          gh release upload "$tag" "${name}" "${name}.sha256" --clobber

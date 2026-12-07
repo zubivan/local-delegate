@@ -36,6 +36,7 @@ pub(crate) fn test_dir(name: &str) -> std::path::PathBuf {
     d
 }
 mod proxy;
+mod toolchains;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

@@ -74,7 +74,7 @@ fn signature(name: &str, args: &Value) -> String {
             let words: Vec<&str> = c.split_whitespace().collect();
             // inline-code experiments (`node -e "..."`, `python3 -c "..."`) count as one command whatever the code
             if let [prog, flag, ..] = words[..] {
-                if matches!(prog, "node" | "python" | "python3" | "ruby" | "perl" | "deno" | "bun")
+                if crate::toolchains::inline_interpreters().as_slice().contains(&prog)
                     && matches!(flag, "-e" | "-c" | "--eval" | "-p") {
                     return format!("bash {prog} {flag}");
                 }
@@ -87,14 +87,14 @@ fn signature(name: &str, args: &Value) -> String {
 
 /// The file a shell command writes, if its first line is a file write: `cat > f <<EOF`, `echo x >> f`, `tee f`,
 /// `sed -i`/`perl -i` on f. Workers often write and edit files through the shell; stuck detection must count those
-/// as edits (handoff 20261206-211837 T19: a worker writing prototype files with `cat > … <<EOF` and `sed -i` was
-/// stopped as stuck). Redirections inside quotes, to /dev/null and of fds (`2>&1`) don't count.
+/// as edits (a worker that writes files with `cat > … <<EOF` and `sed -i` would otherwise be stopped as stuck).
+/// Redirections inside quotes, to /dev/null and of fds (`2>&1`) don't count.
 fn shell_write_target(cmd: &str) -> Option<String> {
     let line = cmd.lines().next().unwrap_or("");
     let line = match line.find(" && ") { Some(i) if line.starts_with("cd ") => &line[i + 4..], _ => line };
     let words: Vec<&str> = line.split_whitespace().collect();
     if let [prog, flag, ..] = words[..] {
-        if matches!(prog, "node" | "python" | "python3" | "ruby" | "perl" | "deno" | "bun")
+        if crate::toolchains::inline_interpreters().as_slice().contains(&prog)
             && matches!(flag, "-e" | "-c" | "--eval" | "-p") {
             return None; // inline code: its `>` are comparisons
         }
@@ -917,7 +917,7 @@ mod tests {
         assert!(k.stuck().is_some_and(|r| r.contains("near-identical")), "{:?}", k.stuck());
         k.finish("stuck", 0, 0, 0, "r", "");
 
-        // writing files through the shell is progress (handoff 20261206-211837 T19 was stopped for this)
+        // writing files through the shell is progress (a shell-write loop must not read as stuck)
         let w = Tracker::new("pi", "m", Path::new("/w"), "x", json!({}));
         for i in 0..10 {
             w.on_line(&json!({"type":"tool_execution_start","toolName":"bash","args":{"command":format!("cd /w && cat > webui/generators/.check/proto{i}.mjs <<'EOF'\nif (a > b) x();\nEOF")}}).to_string());

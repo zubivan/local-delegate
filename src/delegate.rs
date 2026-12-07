@@ -471,7 +471,7 @@ guessing from the code. "
         },
         tools.guidance() + a["system"].as_str().unwrap_or("")
     );
-    // Rules learned from reviewing earlier runs' transcripts (skill analyze-delegations).
+    // Review-derived rules for the worker, applied in addition to the default guidance.
     let rules = worker_rules();
     let guidance = if rules.is_empty() { guidance } else {
         format!("{guidance}\n\nRules from reviews of earlier delegated runs:\n{rules}")
@@ -655,7 +655,7 @@ fn other_harness(cfg: &Config, harness: &str, guards: bool, think_off: bool, mod
         ..Default::default()
     };
     // ldg's pi extension stops the agent past max_turns, and pi then ends normally: that is not a success
-    // (incident 2026-12-06: a worker that never got its tests to run was reported as status=success).
+    // (otherwise a worker that never got its tests to run would be reported as status=success).
     if !timed_out && max_turns > 0 && o.turns > max_turns {
         o.status = "max_turns".into();
         o.result = format!("[stopped at the turn limit ({max_turns}) before finishing; the work below is unverified]\n\n{}",

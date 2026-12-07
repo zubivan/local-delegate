@@ -2,6 +2,12 @@
 name = "local-delegate"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Delegate coding work from Claude to local Ollama models"
+repository = "https://github.com/zubivan/local-delegate"
+readme = "README.md"
+keywords = ["ollama", "local-model", "claude", "code-generation", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1.0.105"

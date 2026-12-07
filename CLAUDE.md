@@ -1,6 +1,6 @@
 # local-delegate
 
-Rust tooling (`ldg`) that lets Claude delegate to local Ollama models on this Mac (M5 Pro, 48 GB).
+Rust tooling (`ldg`) that lets Claude delegate to local Ollama models on the benchmark machine (Apple M5 Pro, 48 GB).
 See README.md for the architecture and docs/ for research and benchmark results.
 
 ## Working rules for this repo

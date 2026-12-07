@@ -1,11 +1,11 @@
 //! Worktree checkpoints: keep the last state that passed verification.
 //!
-//! Handoff 20261206-211837: in 4 of the 6 failed tasks the worker's own run of the checks passed partway through
-//! (turn 6, 9, 14, …); it then kept "improving" the code, broke it, and ran out of turns. That last broken state
-//! was what got verified and committed. Now ldg snapshots the worktree each time the worker is about to run a
-//! command after editing (the moment it tests an edit). When an attempt ends failing verification, ldg tries
-//! those snapshots, newest first, and keeps the newest one that passes. Snapshots are git trees written through a
-//! temporary index: the worktree and the real index are never touched while the worker runs.
+//! A worker often passes its own checks partway through an attempt and then keeps "improving" the code,
+//! breaks it, and runs out of turns: that last broken state is what gets verified and committed. To keep the
+//! last good state, ldg snapshots the worktree each time the worker is about to run a command after editing
+//! (the moment it tests an edit). When an attempt ends failing verification, ldg tries those snapshots, newest
+//! first, and keeps the newest one that passes. Snapshots are git trees written through a temporary index: the
+//! worktree and the real index are never touched while the worker runs.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

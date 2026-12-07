@@ -11,7 +11,7 @@
 //! macOS uses Seatbelt (`/usr/bin/sandbox-exec -p <profile>`): the profile denies all writes except cwd/home/extra
 //! dirs and all reads of the secret stores, and permits network only to localhost (Ollama). Outbound is matched
 //! on the *remote* address only, because `(allow network* (local ip "localhost:*"))` together with the mDNSResponder
-//! socket lets ordinary outbound connections through (measured). The harness's own sandbox is disabled (Seatbelt
+//! socket lets ordinary outbound connections through. The harness's own sandbox is disabled (Seatbelt
 //! profiles cannot nest).
 //!
 //! Linux uses bubblewrap (`bwrap`): root is read-only (`--ro-bind / /`), with `/dev` and `/proc` and a private
@@ -415,28 +415,24 @@ fn worker_env(cmd: &mut Command, home: &Path, tmp: &Path) {
 }
 
 /// Real toolchain locations and offline switches (the sandbox has no network, so fail fast and clearly).
+/// Every built-in toolchain applies to any worker, so this iterates `toolchains::all()` rather than the
+/// detected project: a worker may need any of them even when only some are present in the tree.
 pub fn toolchain_env() -> Vec<(&'static str, String)> {
     let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let dir = |var: &str, default: PathBuf| -> Option<String> {
-        let p = std::env::var_os(var).map(PathBuf::from).unwrap_or(default);
-        p.is_dir().then(|| p.to_string_lossy().into_owned())
-    };
     let mut v = vec![];
-    // Rust: toolchains and the crate cache (registry + git checkouts) read-only; builds go to ./target
-    if let Some(p) = dir("RUSTUP_HOME", real_home.join(".rustup")) {
-        v.push(("RUSTUP_HOME", p));
+    // A toolchain's offline switches always apply; its cache locations are read-only under the sandbox and
+    // are set only when the directory exists (a worker that needs it will get a clear "not downloaded" error).
+    for t in crate::toolchains::all() {
+        for (var, rel) in t.cache {
+            let p = std::env::var_os(var).map(PathBuf::from).unwrap_or(real_home.join(rel));
+            if p.is_dir() {
+                v.push((*var, p.to_string_lossy().into_owned()));
+            }
+        }
+        for (k, val) in t.offline_env {
+            v.push((k, val.to_string()));
+        }
     }
-    if let Some(p) = dir("CARGO_HOME", real_home.join(".cargo")) {
-        v.push(("CARGO_HOME", p));
-    }
-    v.push(("CARGO_NET_OFFLINE", "true".into()));
-    // Go: the module cache read-only, no module proxy; the build cache stays in the private home (XDG_CACHE_HOME)
-    let gopath = std::env::var_os("GOPATH").map(PathBuf::from).unwrap_or(real_home.join("go"));
-    if let Some(p) = dir("GOMODCACHE", gopath.join("pkg/mod")) {
-        v.push(("GOMODCACHE", p));
-    }
-    v.push(("GOPROXY", "off".into()));
-    v.push(("GOTOOLCHAIN", "local".into()));
     v
 }
 
@@ -502,20 +498,20 @@ fn sandbox_command(
 }
 
 /// Checks to run before a sandboxed edit task: (what, argv) for each toolchain the project uses. They catch
-/// dependencies that are not downloaded, which a worker without network cannot fix (incident 2026-12-06).
+/// dependencies that are not downloaded, which a worker without network cannot fix.
 pub fn preflight_checks(cwd: &Path) -> Vec<(&'static str, Vec<String>)> {
     let mut v = vec![];
-    if cwd.ancestors().any(|d| d.join("Cargo.toml").is_file()) {
-        // Only this machine's target: `cargo fetch` would unpack every platform's crates (e.g. UEFI-only
-        // r-efi) into the read-only CARGO_HOME and fail although the build itself needs none of them.
-        let host = Command::new("rustc").arg("-vV").output().ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).lines()
-                .find_map(|l| l.strip_prefix("host: ").map(String::from)));
-        let mut argv: Vec<String> = ["cargo", "metadata", "--offline", "--format-version", "1"].map(String::from).to_vec();
+    for t in crate::toolchains::detect(cwd) {
+        let Some((prog, args)) = t.preflight else { continue };
+        let host = t.host_program.and_then(|hp| Command::new(hp).arg("-vV").output().ok())
+            .and_then(|o| crate::toolchains::host_triple_from_output(&o));
+        let mut argv: Vec<String> = [prog].map(String::from).into_iter().chain(args.iter().copied().map(String::from)).collect();
+        // Only this host's target: `cargo fetch` would unpack every platform's crates into the read-only
+        // cache and fail although the build itself needs none of them.
         if let Some(h) = host {
             argv.extend(["--filter-platform".into(), h]);
         }
-        v.push(("Rust dependencies", argv));
+        v.push((match t.name { "rust" => "Rust dependencies", "go" => "Go dependencies", "node" => "Node dependencies", "bun" => "Bun dependencies", "deno" => "Deno dependencies", other => other }, argv));
     }
     v
 }

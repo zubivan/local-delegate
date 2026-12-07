@@ -296,7 +296,7 @@ pub fn enabled() -> bool {
 }
 
 /// Human-readable lines for `ldg status`, e.g.
-/// "GPU gate (1 slot): busy\n  running 3m12s: batch 2026… T3 (pid 123)\n  queued 1: local_ask · summarise (pid 456, 40s)"
+/// "GPU gate (1 slot): busy\n  running 3m12s: batch abc123 T3 (pid 123)\n  queued 1: local_ask · summarise (pid 456, 40s)"
 /// or "GPU gate (1 slot): free".
 pub fn describe(gate: &Gate, s: &Snapshot) -> String {
     let t = now();

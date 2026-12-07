@@ -1,11 +1,15 @@
 | `docs/benchmarks.md` | Measurements and the model decision |
-| `docs/harnesses.md`, `scripts/setup-harnesses.sh` | Worker harness comparison (Claude Code, pi, opencode, qwen-code, Codex) and the pi setup || `ldg task "…" --cwd repo [--edit] [--harness spec]` | Agentic task: a sandboxed worker agent (pi by default, or headless Claude Code) driven by the local model |# local-delegate
+| `docs/harnesses.md`, `scripts/setup-harnesses.sh` | Worker harness comparison (Claude Code, pi, opencode, qwen-code, Codex) and the pi setup || `ldg task "…" --cwd repo [--edit] [--harness spec]` | Agentic task: a sandboxed worker agent (pi by default, or headless Claude Code) driven by the local model |
+
+# local-delegate
+
+[![CI](https://github.com/local-delegate/local-delegate/actions/workflows/ci.yml/badge.svg)](https://github.com/local-delegate/local-delegate/actions/workflows/ci.yml)
 
 Let Claude (Opus, in Claude Code) **delegate work to a local model** running on your machine's GPU: free,
 private, and fast. The frontier model keeps planning, judgement and review; the local model does the
 grunt work such as bulk reading, mechanical edits, and making tests pass.
 
-Built and measured on an **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26, Ollama 0.40 (MLX backend)**.
+Built and measured on **the benchmark machine (Apple M5 Pro, 48 GB)**, 16-core GPU, macOS 26, Ollama 0.40 (MLX backend).
 
 ## Platforms
 
@@ -89,7 +93,38 @@ the server settings that `scripts/setup.sh --server-env` prints.
                  Ollama (MLX, nvfp4) ── ld-coder ── <model, see below>
 ```
 
+## Releasing
+
+Each release ships one native tarball per platform (a Linux tarball is **not** cross-compiled from
+macOS: the TLS dependency `aws-lc` needs the target's C compiler). To make a release:
+
+```sh
+# 1. bump the version in Cargo.toml (the `[package]` `version`)
+# 2. tag it, then push the tag
+git tag vX.Y.Z
+git push origin vX.Y.Z
+```
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds on `macos-latest` and on the
+Linux runners, packages `ldg` with `README.md` and both `LICENSE` files into
+`ldg-<tag>-<target>.tar.gz` (with a `ldg-<tag>-<target>.tar.gz.sha256` next to it), and uploads both
+to the GitHub release for the tag. Users install from the tarball as shown in *Quick start*.
+
 ## Quick start
+
+**From a release tarball.** The GitHub release for a tag `vX.Y.Z` ships one tarball per
+platform, `ldg-<tag>-<target>.tar.gz`, each next to its `ldg-<tag>-<target>.tar.gz.sha256`
+(a macOS tarball is `aarch64-apple-darwin`; the Linux ones are `x86_64-unknown-linux-gnu`
+and `aarch64-unknown-linux-gnu`):
+
+```sh
+# download the tarball and its .sha256 for your platform, then:
+tar -xzf ldg-<tag>-<target>.tar.gz
+./ldg-<tag>-<target>/ldg --version
+sudo install -m 0755 ldg-<tag>-<target>/ldg /usr/local/bin   # or: mkdir -p ~/.local/bin && cp …/ldg ~/.local/bin/
+```
+
+**From source.** With Ollama running:
 
 ```bash
 scripts/setup.sh --register --server-env --hooks
@@ -424,3 +459,13 @@ model that got everything right.
     the whole suite, protect the files the checks depend on, and review diffs before merging.
 15. **One GPU, many sessions.** Two Claude sessions delegating at the same time slowed every worker turn from 1–3 s to
     20–40 s. The GPU gate now queues local work across sessions.
+
+## License
+
+Distributed under the Apache License, Version 2.0 (see `LICENSE-APACHE`) or the MIT
+license (see `LICENSE-MIT`), at your option.
+
+Contributions: unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you to the copyright holder is licensed under
+both the Apache License, Version 2.0 and the MIT License, without any additional terms
+or conditions.

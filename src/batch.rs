@@ -4,8 +4,8 @@
 //!   * runs as a sandboxed local_task, then its verify commands; one retry with the failure output,
 //!   * is committed on its branch, passed or not, so it can be reviewed and merged one by one.
 //! Tasks run in worktree "slots" (one per concurrent task) that are reused between tasks: tracked and untracked
-//! files are reset, ignored build caches (target/, node_modules/) are kept. Concurrency defaults to 1 until two
-//! workers on one GPU are measured to be faster.
+//! files are reset, ignored build caches (target/, node_modules/) are kept. Concurrency is left at 1 by
+//! default: two workers sharing one GPU do not run faster.
 use crate::config::Config;
 use crate::handoff::{alive, artifact_excludes, exclude_ldg, git, now, repo_root, run_cmd, save_state, snapshot, verify};
 use crate::{delegate, handoff, progress};
@@ -384,8 +384,8 @@ fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Resu
     let baseline = if mode != "edit" { None }
         else if resumed { git(wt, &["rev-parse", &format!("{snap}^{{tree}}")]).ok() } // its earlier edits count
         else { crate::checkpoint::capture(wt, Some(&artifact_excludes(&sh.dir))) };
-    // retry only a worker that finished on its own: after max_turns, timeout or stuck the same task fails the same
-    // way (handoff 20261206-211837: 1 of 7 such retries passed)
+    // Retry only a worker that finished on its own: after max_turns, timeout or stuck the same spec fails the
+    // same way, so a blind retry rarely helps.
     while attempts < 2 && !ok && (attempts == 0 || delegate::retryable(&last_status)) {
         attempts += 1;
         let prompt = if attempts == 1 { base.clone() } else {
@@ -978,7 +978,7 @@ mod tests {
     #[test]
     fn chrono_id_format_is_sortable_iso_date_time() {
         let id = chrono_id();
-        // Format: %Y%m%d-%H%M%S (e.g. 20261207-121501)
+        // Format: YYYYMMDD-HHMMSS, i.e. 8 digits, a dash, 6 digits
         assert!(id.len() >= 15, "chrono_id should be at least 15 chars, got {}", id);
         // Should match pattern: 8 digits, dash, 6 digits
         let digits: Vec<char> = id.chars().filter(|c| c.is_ascii_digit()).collect();

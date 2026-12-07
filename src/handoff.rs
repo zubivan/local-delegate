@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Turn limit of a task's first attempt. Handoff 20261206-211837: every run that hit 60 turns and passed had first
-/// passed its checks by turn 36, and a run that reaches the limit is a warning sign (3 of 8 such were wrong).
-/// Checkpoints (crate::checkpoint) keep a passing state reached before the limit.
+/// Turn limit of a task's first attempt. A run that passes had its checks green well before the limit, and a
+/// run that reaches the limit is a warning sign: it has been spinning without finishing. Checkpoints
+/// (crate::checkpoint) keep a passing state reached before the limit.
 const DEFAULT_TURNS: u64 = 40;
 
 pub const PLAN_FORMAT: &str = r#"# Handoff: <one-line goal>
@@ -373,7 +373,8 @@ pub(crate) fn effective_state(st: &Value) -> String {
 /// Commit everything in `repo` (incl. untracked, honouring ignores) into a snapshot commit without
 /// touching the user's index or working tree. Returns HEAD itself if the tree is clean.
 /// Untracked files at least this big stay out of the snapshot: they are almost never inputs to the task, and a
-/// squash merge of the run would commit them (handoff 20261206-211837: a 980 KB photo landed on the branch).
+/// squash merge of the run would commit them: a large untracked file (say a photo) is never an input to the
+/// task, and it would land on the run branch.
 const SNAPSHOT_MAX_UNTRACKED: u64 = 256 * 1024;
 
 /// Commit of HEAD plus the uncommitted work, for runs to start from: (head, snapshot commit, untracked files
@@ -745,8 +746,8 @@ YOUR TASK — {}: {}\n{}\n\n{}ACCEPTANCE: {}\nDo only this task; later tasks wil
         let mut history = crate::question::history(run, &t.id);
         let baseline = if t.mode == "read" { None } else { crate::checkpoint::capture(&wt, Some(&artifact_excludes(run))) };
         // Retry only a worker that finished on its own and was wrong: then the quoted failure is new information.
-        // After max_turns, timeout or stuck the same spec fails the same way (handoff 20261206-211837: 1 of 7 such
-        // retries passed, ~1.5 h of GPU); the frontier model has to change the spec or do it.
+        // After max_turns, timeout or stuck the same spec fails the same way: the retry only helps if the frontier
+        // model changes the spec or rewrites the attempt, which it cannot.
         while attempts < 2 && !ok && ended.last().is_none_or(|e| crate::delegate::retryable(e)) {
             attempts += 1;
             let prompt = if attempts == 1 { base_prompt.clone() } else {
@@ -845,8 +846,7 @@ verification (the worker's later edits broke it). Its final state is kept at `re
             }
         }
         // Failed work goes to a side branch and off the run branch, so later tasks start from working code and a
-        // squash merge of the run is safe (handoff 20261206-211837: a failed retune committed a metaballs.js that
-        // drew nothing, over a working one).
+        // squash merge of the run is safe: a failed retune must not overwrite a working version.
         let mut failed_branch = String::new();
         if !ok && !commit.is_empty() {
             let b = format!("{}-failed-{}", st["branch"].as_str().unwrap_or("ldg/run"), t.id);
