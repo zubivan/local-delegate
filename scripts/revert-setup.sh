@@ -5,7 +5,7 @@
 #   --dry-run                                only print what would be done
 # Reverts: Claude Code hooks + status line (only ldg's entries are removed, the rest of settings.json is kept),
 # the user-scope MCP registration, the skill symlinks, the Ollama launchctl env, and, if they did not exist
-# before, the ld-* aliases and the ldg binary. Pulled base models are kept (remove them with `ollama rm`).
+# before, the ld-* aliases and the ldg binary (wherever setup installed it). Pulled base models are kept (remove them with `ollama rm`).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DRY=0; SNAP=""
@@ -27,7 +27,11 @@ before() { [[ "$(cat "$SNAP/$1" 2>/dev/null)" == yes ]]; }
 say "reverting with snapshot $SNAP"
 OS=$(uname -s)
 
-LD="$HOME/.cargo/bin/ldg"; [[ -x "$LD" ]] || LD="$ROOT/target/release/ldg"
+# where setup installed ldg (~/.local/bin from a release, ~/.cargo/bin from source; older snapshots: the latter)
+LD=$(cat "$SNAP/ldg-path" 2>/dev/null || echo "$HOME/.cargo/bin/ldg")
+INSTALLED=$LD
+[[ -x "$LD" ]] || LD="$ROOT/ldg"                    # a release bundle
+[[ -x "$LD" ]] || LD="$ROOT/target/release/ldg"     # a clone
 if [[ -x "$LD" ]]; then
   say "removing ldg's hooks and status line from ~/.claude/settings.json"
   run "$LD" hooks uninstall
@@ -42,11 +46,11 @@ else
   run claude mcp remove --scope user local-delegate || true
 fi
 
-say "removing skill symlinks that point into this repo (and were not there before)"
+say "removing skill symlinks that point here (and were not there before)"
 for l in "$HOME"/.claude/skills/*; do
   [[ -L "$l" ]] || continue
   n=$(basename "$l")
-  [[ "$(readlink "$l")" == "$ROOT"/.claude/skills/* ]] || continue
+  case "$(readlink "$l")" in "$ROOT"/.claude/skills/*|"$ROOT"/skills/*) ;; *) continue ;; esac
   if grep -qx "$n" "$SNAP/skills.txt" 2>/dev/null; then echo "   keep $n (existed before)"; continue; fi
   run rm "$l" && echo "   $n"
 done
@@ -76,9 +80,12 @@ for m in ld-coder ld-fast ld-handoff; do
 done
 
 if before ldg-installed; then
-  say "ldg was installed before: left in ~/.cargo/bin"
-else
+  say "ldg was installed before: left at $INSTALLED"
+elif [[ $INSTALLED == "$HOME/.cargo/bin/ldg" ]]; then
   say "uninstalling ldg from ~/.cargo/bin"
   run cargo uninstall local-delegate
+elif [[ -e $INSTALLED ]]; then
+  say "removing $INSTALLED"
+  run rm "$INSTALLED"
 fi
 say "done"

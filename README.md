@@ -1,5 +1,7 @@
 # local-delegate
 
+**Frontier thinking, local grunt work.**
+
 [![CI](https://github.com/zubivan/local-delegate/actions/workflows/ci.yml/badge.svg)](https://github.com/zubivan/local-delegate/actions/workflows/ci.yml)
 
 **ldg** lets Claude Code hand work to a model running on your own GPU through [Ollama](https://ollama.com).
@@ -51,14 +53,15 @@ Requirements: macOS on Apple silicon or Linux (x86_64/arm64), [Ollama](https://o
 about 23 GB; the defaults were chosen on a 48 GB Apple M5 Pro, see [docs/benchmarks.md](docs/benchmarks.md)).
 
 ```sh
-git clone https://github.com/zubivan/local-delegate && cd local-delegate
-scripts/setup.sh --register --server-env --hooks
+curl -fsSL https://github.com/zubivan/local-delegate/releases/latest/download/install.sh | bash -s -- --register --server-env --hooks
 ```
 
-This builds `ldg`, pulls the model and creates its aliases, tunes Ollama, registers the MCP server and the
-skills with Claude Code, and installs the guard hooks. `scripts/revert-setup.sh` undoes it. Prebuilt
-binaries are on the [releases page](https://github.com/zubivan/local-delegate/releases); details, Linux
-notes and what each step changes are in [docs/install.md](docs/install.md) and
+This downloads the latest release (the `ldg` binary with its setup scripts, model definitions and skills),
+pulls the model and creates its aliases, tunes Ollama, registers the MCP server and the skills with Claude
+Code, and installs the guard hooks. The release stays in `~/.local/share/local-delegate`; its
+`scripts/revert-setup.sh` undoes the setup. From a clone,
+`scripts/setup.sh` takes the same options, plus `--from-source` to build `ldg` instead of downloading it.
+Details, Linux notes and what each step changes are in [docs/install.md](docs/install.md) and
 [docs/platforms.md](docs/platforms.md).
 
 ## Use

@@ -150,6 +150,46 @@ fn secret_paths(home: &Path) -> Vec<PathBuf> {
         .into_iter().map(|s| home.join(s)).collect()
 }
 
+/// The system temp dir, canonicalized (`/tmp` on Linux, `/private/tmp` on macOS).
+fn system_tmp_dir() -> PathBuf {
+    std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
+/// A directory that, bound into the sandbox, would replace the private `/tmp` tmpfs with the
+/// host's `/tmp` — and so must never be bound. Only the temp dir itself does that: a worktree
+/// *under* /tmp is fine, since only its own subdirectory is bound and the rest of /tmp stays
+/// the tmpfs (verified live: cwd `/tmp/myproj` sees only `myproj` in `/tmp`). `cwd` is only
+/// bound in edit mode, so it only counts there; `home` and `writable` dirs are always bound.
+/// Returns the offending path, if any.
+fn clobbers_private_tmp(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf]) -> Option<PathBuf> {
+    let tmp = system_tmp_dir();
+    let is_tmp = |p: &Path| {
+        let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        real == tmp || real == Path::new("/tmp")
+    };
+    if edit && is_tmp(cwd) {
+        return Some(cwd.to_path_buf());
+    }
+    if is_tmp(home) {
+        return Some(home.to_path_buf());
+    }
+    writable.iter().find(|p| is_tmp(p)).cloned()
+}
+
+/// Fail closed when a bound dir would replace the sandbox's private /tmp (see
+/// `clobbers_private_tmp`): there is no mount arrangement that both lets the worker read/write
+/// its worktree (/tmp) and keeps the rest of /tmp private, so the task must run from a
+/// subdirectory (or anywhere else) instead. A cwd under /tmp is fine.
+fn ensure_private_tmp(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf]) -> Result<()> {
+    if let Some(p) = clobbers_private_tmp(cwd, home, edit, writable) {
+        anyhow::bail!("{} is the system temp dir itself: binding it into the sandbox would replace \
+                       the private /tmp with the host's /tmp, so the worker could read every other \
+                       process's temp files. Run the task from a subdirectory of /tmp (or anywhere \
+                       else) instead.", p.display());
+    }
+    Ok(())
+}
+
 /// Bubblewrap argv (ending in `--`, so the wrapped command follows) confining a Linux worker:
 /// root read-only, with `/dev`, `/proc` and a private `/tmp`, cwd (edit mode only), the private home and
 /// every extra writable dir bound writable, and each secret dir hidden (`--tmpfs`). The worker gets its
@@ -160,6 +200,10 @@ fn secret_paths(home: &Path) -> Vec<PathBuf> {
 /// interface), cutting the worker off from the model. Real network isolation needs a bridge that
 /// forwards the model traffic into the namespace (a Unix-socket bridge into the sandbox); that is
 /// deliberately not attempted here.
+///
+/// The caller must check `clobbers_private_tmp` first: a `--bind` of `/tmp` itself (cwd in edit mode,
+/// the private home, or a writable dir) would mount the host's `/tmp` over the private tmpfs here,
+/// since mounts apply in order. A cwd *under* /tmp is fine — only that subdirectory is bound.
 pub fn bwrap_args(cwd: &Path, home: &Path, edit: bool, writable: &[PathBuf], secrets: &[PathBuf]) -> Vec<String> {
     let mut v = vec![
         "--ro-bind".into(), "/".into(), "/".into(),
@@ -371,6 +415,7 @@ pub fn command(cfg: &Config, harness: &str, s: &Spec) -> Result<(Command, PathBu
     };
 
     let prog = bin.to_string_lossy().into_owned();
+    ensure_private_tmp(s.cwd, &home, s.edit, &s.tools.writable)?;
     let cmd = sandbox_command(
         s.cwd,
         &home,
@@ -455,6 +500,7 @@ pub fn sandboxed(home_name: &str, cwd: &Path, edit: bool, argv: &[String]) -> Re
     let cwd = cwd.canonicalize()?;
     let (prog, rest) = argv.split_first().context("no command given")?;
     let tools = crate::tools::Tools::for_task(&Value::Null, &cwd)?; // the machine-wide tools.json
+    ensure_private_tmp(&cwd, &home, edit, &tools.writable)?;
     let mut cmd = sandbox_command(
         &cwd,
         &home,
@@ -485,6 +531,8 @@ fn sandbox_command(
     prog: &str,
     args: &[String],
 ) -> Result<Command> {
+    // Callers must check ensure_private_tmp first: a --bind of /tmp itself would mount the
+    // host's /tmp over the private tmpfs in bwrap_args (mounts apply in order).
     check_sandbox()?;
     let real_home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let mut cmd = Command::new(if cfg!(target_os = "macos") { "/usr/bin/sandbox-exec" } else { "bwrap" });
@@ -1320,6 +1368,29 @@ some text
         // read other processes' environment from /proc/*/environ
         assert!(j.contains("--unshare-pid"), "{j}");
         assert!(!j.contains("--unshare-net"), "{j}"); // network stays shared: Ollama is on localhost
+    }
+
+    #[test]
+    fn clobbers_private_tmp_only_for_the_temp_dir_itself() {
+        // cwd == /tmp in edit mode would bind the host's /tmp over the private tmpfs
+        assert_eq!(
+            clobbers_private_tmp(Path::new("/tmp"), Path::new("/h"), true, &[]),
+            Some(PathBuf::from("/tmp"))
+        );
+        // in read mode cwd is not bound, so /tmp stays private
+        assert_eq!(clobbers_private_tmp(Path::new("/tmp"), Path::new("/h"), false, &[]), None);
+        // a worktree *under* /tmp only binds its own subdirectory
+        assert_eq!(clobbers_private_tmp(Path::new("/tmp/myproj"), Path::new("/h"), true, &[]), None);
+        // a writable dir of /tmp is bound in both modes, as is the private home
+        assert_eq!(
+            clobbers_private_tmp(Path::new("/w"), Path::new("/h"), false, &[PathBuf::from("/tmp")]),
+            Some(PathBuf::from("/tmp"))
+        );
+        assert_eq!(
+            clobbers_private_tmp(Path::new("/w"), Path::new("/tmp"), false, &[]),
+            Some(PathBuf::from("/tmp"))
+        );
+        assert_eq!(clobbers_private_tmp(Path::new("/w"), Path::new("/h"), true, &[]), None);
     }
 
     // ── sandbox_probe_argv tests ────────────────────────────────────────────

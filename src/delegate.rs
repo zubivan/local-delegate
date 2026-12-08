@@ -539,8 +539,10 @@ not build or test this project. No worker was started.\n\n$ {} (in {}, worker sa
     };
 
     if harness != "claude" {
-        return other_harness(cfg, &harness, opts.contains(&"guards"), native_off, &model, prompt, &guidance, &cwd, edit,
-                             !strs(&a["allow_commands"]).is_empty(), max_turns, timeout, setup, progress, &tools);
+        let spec = crate::harness::Spec { model: &model, prompt, guidance: &guidance, cwd: &cwd, edit,
+                                          shell: !strs(&a["allow_commands"]).is_empty(), max_turns,
+                                          guards: opts.contains(&"guards"), think_off: native_off, tools: &tools };
+        return other_harness(cfg, &harness, &spec, timeout, setup, progress);
     }
     let mut cmd = Command::new(&cfg.claude);
     cmd.current_dir(&cwd)
@@ -658,12 +660,10 @@ Re-delegate with the missing information (e.g. the exact algorithm or command), 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn other_harness(cfg: &Config, harness: &str, guards: bool, think_off: bool, model: &str, prompt: &str, guidance: &str, cwd: &Path, edit: bool,
-                 shell: bool, max_turns: u64, timeout: u64, setup: Value, progress: Progress,
-                 tools: &crate::tools::Tools) -> Result<TaskOutcome> {
-    let spec = crate::harness::Spec { model, prompt, guidance, cwd, edit, shell, max_turns, guards, think_off, tools };
-    let (cmd, home) = crate::harness::command(cfg, harness, &spec)?;
+fn other_harness(cfg: &Config, harness: &str, spec: &crate::harness::Spec, timeout: u64, setup: Value,
+                 progress: Progress) -> Result<TaskOutcome> {
+    let &crate::harness::Spec { model, prompt, cwd, edit, max_turns, .. } = spec;
+    let (cmd, home) = crate::harness::command(cfg, harness, spec)?;
     let before = git(cwd, &["status", "--porcelain"]);
     let t0 = Instant::now();
     let tracker = crate::progress::Tracker::new(harness, model, cwd, prompt, setup);
@@ -720,7 +720,7 @@ fn tail(s: &str, n: usize) -> &str {
 
 /// TERM then KILL a process group, with `grace` between them. The group is the child's
 /// (run_capture puts it in its own group), so this also kills descendants it spawned.
-pub(crate) fn kill_process_group(pid: u32, grace: Duration) {
+fn kill_process_group(pid: u32, grace: Duration) {
     let pg = format!("-{}", pid);
     let _ = Command::new("kill").args(["-TERM", "--", &pg]).status();
     std::thread::sleep(grace);
@@ -728,82 +728,95 @@ pub(crate) fn kill_process_group(pid: u32, grace: Duration) {
     let _ = Command::new("kill").args(["-KILL", "--", &pg]).stderr(std::process::Stdio::null()).status();
 }
 
-/// Drain whatever the capture readers have sent, without blocking. Returns true when a line
-/// arrived. Sets the `*_done` flags when a reader's channel closes (its pipe hit EOF).
-pub(crate) fn drain_available(rx_out: &std::sync::mpsc::Receiver<String>, rx_err: &std::sync::mpsc::Receiver<String>,
-                   out: &mut String, err: &mut String, out_done: &mut bool, err_done: &mut bool,
-                   tracker: Option<&crate::progress::Tracker>) -> bool {
-    let mut got = false;
-    while !*out_done {
-        match rx_out.try_recv() {
-            Ok(line) => {
-                got = true;
-                if let Some(t) = tracker {
-                    t.on_line(line.trim_end());
-                }
-                out.push_str(&line);
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => break,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => *out_done = true,
-        }
-    }
-    while !*err_done {
-        match rx_err.try_recv() {
-            Ok(chunk) => {
-                got = true;
-                err.push_str(&chunk);
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => break,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => *err_done = true,
-        }
-    }
-    got
+/// A child's stdout and stderr, read on detached threads that send what they read over channels, so
+/// the caller collects it without blocking: a descendant that keeps a pipe open cannot hang it.
+struct Pipes {
+    rx_out: std::sync::mpsc::Receiver<String>,
+    rx_err: std::sync::mpsc::Receiver<String>,
+    out: String,
+    err: String,
+    out_done: bool,
+    err_done: bool,
 }
 
-/// Spawn a detached thread that reads a pipe line by line, sending each line over `tx`.
-/// The thread ends at EOF (or when the receiver is dropped); it never blocks the caller.
-pub(crate) fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(r: R, tx: std::sync::mpsc::Sender<String>) {
-    use std::io::BufRead;
-    std::thread::spawn(move || {
-        let mut r = std::io::BufReader::new(r);
-        let mut buf = Vec::new();
-        while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
-            if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+impl Pipes {
+    fn take(child: &mut std::process::Child) -> Result<Self> {
+        let so = child.stdout.take().ok_or_else(|| anyhow::anyhow!("stdout already taken"))?;
+        let se = child.stderr.take().ok_or_else(|| anyhow::anyhow!("stderr already taken"))?;
+        Ok(Pipes { rx_out: Self::reader(so), rx_err: Self::reader(se), out: String::new(), err: String::new(),
+                   out_done: false, err_done: false })
+    }
+
+    /// A detached thread reading `r` line by line; it ends at EOF or when the receiver is dropped.
+    fn reader<R: std::io::Read + Send + 'static>(r: R) -> std::sync::mpsc::Receiver<String> {
+        use std::io::BufRead;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut r = std::io::BufReader::new(r);
+            let mut buf = Vec::new();
+            while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+                if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                    break;
+                }
+                buf.clear();
+            }
+        });
+        rx
+    }
+
+    /// Collect whatever has arrived, without waiting; each stdout line also reaches `tracker`.
+    /// True if anything arrived.
+    fn poll(&mut self, tracker: Option<&crate::progress::Tracker>) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let mut got = false;
+        while !self.out_done {
+            match self.rx_out.try_recv() {
+                Ok(line) => {
+                    got = true;
+                    if let Some(t) = tracker {
+                        t.on_line(line.trim_end());
+                    }
+                    self.out.push_str(&line);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.out_done = true,
+            }
+        }
+        while !self.err_done {
+            match self.rx_err.try_recv() {
+                Ok(chunk) => {
+                    got = true;
+                    self.err.push_str(&chunk);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.err_done = true,
+            }
+        }
+        got
+    }
+
+    /// After the child (process group `pid`) has exited or been killed: collect the rest, kill the group
+    /// once if the readers stall (a descendant holding a pipe open), and stop waiting after 5s, returning
+    /// (stdout, stderr) as collected. A reader that outlives this ends when its pipe finally closes.
+    fn finish(mut self, pid: u32, tracker: Option<&crate::progress::Tracker>) -> (String, String) {
+        let start = Instant::now();
+        let mut last_data = Instant::now();
+        let mut group_killed = false;
+        loop {
+            if self.poll(tracker) {
+                last_data = Instant::now();
+            }
+            if self.out_done && self.err_done || start.elapsed() > Duration::from_secs(5) {
                 break;
             }
-            buf.clear();
+            if !group_killed && last_data.elapsed() > Duration::from_secs(1) {
+                kill_process_group(pid, Duration::from_millis(500));
+                group_killed = true;
+                last_data = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-    });
-}
-
-/// Bounded drain after a captured child has exited or been killed: collect what the readers
-/// send, kill the child's process group once if they stall (a descendant holding a pipe open
-/// closes it), and stop waiting after 5s, returning with whatever was collected. The reader
-/// threads are detached: they end on their own when their pipes finally close.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn drain_pipes(rx_out: &std::sync::mpsc::Receiver<String>, rx_err: &std::sync::mpsc::Receiver<String>,
-                          out: &mut String, err: &mut String, out_done: &mut bool, err_done: &mut bool,
-                          pid: u32, tracker: Option<&crate::progress::Tracker>) {
-    let drain_start = Instant::now();
-    let mut last_data = Instant::now();
-    let mut group_killed = false;
-    loop {
-        let got = drain_available(rx_out, rx_err, out, err, out_done, err_done, tracker);
-        if *out_done && *err_done {
-            break;
-        }
-        if got {
-            last_data = Instant::now();
-        }
-        if last_data.elapsed() > Duration::from_secs(1) && !group_killed {
-            kill_process_group(pid, Duration::from_millis(500));
-            group_killed = true;
-            last_data = Instant::now();
-        }
-        if drain_start.elapsed() > Duration::from_secs(5) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        (self.out, self.err)
     }
 }
 
@@ -823,26 +836,17 @@ fn run_with_timeout(cmd: Command, timeout: Duration, tracker: Option<&crate::pro
 /// one that outlives the call (a descendant that escaped the group kill, e.g. via setsid)
 /// ends on its own when its pipe finally closes, without holding the GPU guard — the guard
 /// lives in the caller and is released as soon as this returns.
-fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::progress::Tracker>)
+pub(crate) fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::progress::Tracker>)
     -> Result<(String, String, bool, bool)> {
     use std::os::unix::process::CommandExt;
     cmd.process_group(0); // so a timeout kills the harness's children too (node, shells, test runs)
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()); // read below: a caller that forgot made take() panic
     let mut child = cmd.spawn().with_context(|| format!("spawning {:?}", cmd.get_program()))?;
-    let so = child.stdout.take().ok_or_else(|| anyhow::anyhow!("stdout already taken"))?;
-    let se = child.stderr.take().ok_or_else(|| anyhow::anyhow!("stderr already taken"))?;
-    let (tx_out, rx_out) = std::sync::mpsc::channel::<String>();
-    let (tx_err, rx_err) = std::sync::mpsc::channel::<String>();
-    spawn_pipe_reader(so, tx_out);
-    spawn_pipe_reader(se, tx_err);
-    let mut out = String::new();
-    let mut err = String::new();
-    let mut out_done = false;
-    let mut err_done = false;
+    let mut pipes = Pipes::take(&mut child)?;
     let t0 = Instant::now();
     let (mut timed_out, mut success) = (false, false);
     loop {
-        drain_available(&rx_out, &rx_err, &mut out, &mut err, &mut out_done, &mut err_done, tracker);
+        pipes.poll(tracker);
         if let Some(st) = child.try_wait()? {
             success = st.success();
             break;
@@ -860,7 +864,7 @@ fn run_capture(mut cmd: Command, timeout: Duration, tracker: Option<&crate::prog
     // The child is gone, but a descendant may still hold a pipe open: give the readers a
     // bounded grace to finish, kill the child's process group once if they stall (that
     // closes the pipes for any descendant still in the group), then stop waiting.
-    drain_pipes(&rx_out, &rx_err, &mut out, &mut err, &mut out_done, &mut err_done, child.id(), tracker);
+    let (out, err) = pipes.finish(child.id(), tracker);
     Ok((out, err, timed_out, success))
 }
 

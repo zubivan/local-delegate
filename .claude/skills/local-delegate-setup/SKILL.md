@@ -8,7 +8,9 @@ description: Install, configure, or troubleshoot the local-delegate tooling (ldg
 ## Install
 
 ```
-scripts/setup.sh                          # build+install ~/.cargo/bin/ldg, pull model, create aliases
+scripts/setup.sh                          # install ~/.local/bin/ldg from the release, pull model, create aliases
+scripts/setup.sh --from-source            # ...building ~/.cargo/bin/ldg from the checkout instead (needs Rust)
+scripts/setup.sh --version vX.Y.Z         # ...installing that release (default: Cargo.toml's version)
 scripts/setup.sh --register               # + register MCP server (user scope) and symlink skills
 scripts/setup.sh --server-env             # + OLLAMA_KEEP_ALIVE/MAX_LOADED_MODELS/NUM_PARALLEL via launchctl
 scripts/setup.sh --hooks                  # + token-budget guard hooks and status line (ldg hooks install)
@@ -24,6 +26,8 @@ Run `ldg status` (or the `local_status` MCP tool) first.
 |---|---|
 | `Ollama unreachable` | `open -a Ollama`; check `curl localhost:11434/api/version`. |
 | `ld-coder (MISSING)` | Run `scripts/setup.sh` to create the aliases. |
+| setup: `could not download …` | No release for that version (e.g. an unreleased bump on main): `--version <released tag>` or `--from-source`. |
+| Old `ldg` runs after setup | Another `ldg` is earlier on PATH (setup warns): `which -a ldg`; remove the stale one or reorder PATH. |
 | First call slow (5–10 s extra) | Cold load. Set `OLLAMA_KEEP_ALIVE=30m` (`--server-env`). |
 | Every call reloads the model | Something passes a different `num_ctx`; fix it in the Modelfile alias. Also check that two models aren't evicting each other (`OLLAMA_MAX_LOADED_MODELS=1`, same model for smart and fast). |
 | local_task: `denied tool calls` | In read mode, shell is limited to `allow_commands`. In edit mode with the sandbox, writes outside cwd and network access fail by design: pre-fetch deps (`cargo fetch`, `npm ci`) before delegating. |
