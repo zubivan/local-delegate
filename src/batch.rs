@@ -1,8 +1,14 @@
-//! Batches: many independent tasks handed to the local model at once. The caller gets an id back immediately;
+//! Batches: many tasks handed to the local model at once. The caller gets an id back immediately;
 //! a detached runner works through the queue and each task:
 //!   * starts from the same snapshot of the repo (incl. uncommitted work) on its own branch `ldg/b<id>/<task>`,
+//!     or — when it lists `depends` — from its dependencies' work (see `setup_base`),
 //!   * runs as a sandboxed local_task, then its verify commands; one retry with the failure output,
 //!   * is committed on its branch, passed or not, so it can be reviewed and merged one by one.
+//!
+//! Tasks without dependencies are independent and never see each other's edits. A task with
+//! `depends` runs only after its dependencies pass, and starts from their work, so a setup task
+//! (e.g. "add the acceptance tests") can be built on by the tasks that depend on it. If a
+//! dependency fails, errors or is skipped, its dependents are skipped, never run.
 //!
 //! Tasks run in worktree "slots" (one per concurrent task) that are reused between tasks: tracked and untracked
 //! files are reset, ignored build caches (target/, node_modules/) are kept. Concurrency is left at 1 by
@@ -33,6 +39,82 @@ fn strs(v: &Value) -> Vec<String> {
     }
 }
 
+/// A `depends` value: a string ("T1, T2"), an array of ids, or absent. Split on commas and
+/// whitespace, like handoff's `Depends:` line.
+fn dep_ids(v: &Value) -> Vec<String> {
+    strs(v).into_iter().flat_map(|s| s.split([',', ' ']).map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect::<Vec<_>>()).collect()
+}
+
+/// Validate dependencies for tasks given in order (`all`: earlier tasks already in the batch,
+/// then the new ones). Each dependency must name a task in the list, must come earlier in it,
+/// and must not form a cycle. The earlier-only rule is what makes cycles impossible — a cycle
+/// would need a task to depend on a later one — but the cycle check runs first so a cycle is
+/// reported as one, not as a "not an earlier task" error. Pure: unit-tested in isolation.
+fn check_batch_depends(all: &[(String, Vec<String>)]) -> Result<()> {
+    use std::collections::HashMap;
+    let ids: std::collections::HashSet<&str> = all.iter().map(|(id, _)| id.as_str()).collect();
+    for (id, deps) in all {
+        for d in deps {
+            if !ids.contains(d.as_str()) {
+                bail!("task {id} depends on {d}, which is not a task in the batch");
+            }
+        }
+    }
+    // Cycle check (depth-first; `stack` is the path being walked, for the message).
+    fn visit(id: &str, by_id: &HashMap<&str, &[String]>, done: &mut std::collections::HashSet<String>,
+             stack: &mut Vec<String>) -> Result<()> {
+        if stack.iter().any(|x| x == id) {
+            stack.push(id.to_string());
+            bail!("dependency cycle: {}", stack.join(" -> "));
+        }
+        if !done.insert(id.to_string()) {
+            return Ok(());
+        }
+        stack.push(id.to_string());
+        if let Some(deps) = by_id.get(id) {
+            for d in deps.iter() {
+                visit(d, by_id, done, stack)?;
+            }
+        }
+        stack.pop();
+        Ok(())
+    }
+    let by_id: HashMap<&str, &[String]> = all.iter().map(|(id, deps)| (id.as_str(), deps.as_slice())).collect();
+    let mut done = std::collections::HashSet::new();
+    for (id, _) in all {
+        visit(id, &by_id, &mut done, &mut vec![])?;
+    }
+    // Earlier check: a dependency must already have run (or be running) by the time its dependent starts.
+    let pos: HashMap<&str, usize> = all.iter().enumerate().map(|(i, (id, _))| (id.as_str(), i)).collect();
+    for (i, (id, deps)) in all.iter().enumerate() {
+        for d in deps {
+            if pos[d.as_str()] >= i {
+                bail!("task {id} depends on {d}, which is not an earlier task (dependencies must come first)");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The dependency of `t` that blocks it because it failed, errored or was skipped, or none.
+/// `statuses` maps task id to its current status; a dependency with no entry yet (handed in but
+/// not ingested) is still pending, so it blocks nothing here — it only stops the task from
+/// being eligible to run. Pure: unit-tested in isolation.
+fn blocked_by_value(t: &Value, statuses: &std::collections::HashMap<String, String>) -> Option<String> {
+    for d in dep_ids(&t["depends"]) {
+        match statuses.get(&d).map(String::as_str).unwrap_or("") {
+            "failed" | "error" | "skipped" => return Some(d),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether every dependency of `t` has passed. A dependency with no entry yet is not passed.
+fn deps_passed(t: &Value, statuses: &std::collections::HashMap<String, String>) -> bool {
+    dep_ids(&t["depends"]).iter().all(|d| statuses.get(d).map(String::as_str) == Some("passed"))
+}
+
 fn running_batch(repo: &Path) -> Option<String> {
     std::fs::read_dir(batches_dir(repo)).into_iter().flatten().flatten()
         .filter_map(|e| handoff::load_state(&e.path()).ok())
@@ -41,12 +123,16 @@ fn running_batch(repo: &Path) -> Option<String> {
 }
 
 /// Validate and normalise one list of task specs (a string or an object `{id?, task, verify?, mode?,
-/// protect?}`). Ids default to T1, T2, ... (continuing from `next`), and ids must be unique within the list and
-/// against the `taken` set already in use. Returns the normalised tasks, each `status` "queued".
-fn normalize_tasks(tasks: &[Value], taken: &mut BTreeSet<String>, next: &mut usize) -> Result<Vec<Value>> {
+/// protect?, depends?}`). Ids default to T1, T2, ... (continuing from `next`), and ids must be unique within the list and
+/// against the `taken` set already in use. `earlier` is the batch's existing tasks, in order — a new
+/// task may depend on them (and on tasks earlier in this list), never on a later or unknown one.
+/// Returns the normalised tasks, each `status` "queued", with `depends` kept as a list of ids.
+fn normalize_tasks(tasks: &[Value], taken: &mut BTreeSet<String>, next: &mut usize,
+                   earlier: &[(String, Vec<String>)]) -> Result<Vec<Value>> {
     if tasks.is_empty() {
         bail!("no tasks");
     }
+    let mut assigned: Vec<(String, Vec<String>)> = vec![];
     let mut norm = vec![];
     for t in tasks {
         let (text, t) = match t {
@@ -70,13 +156,20 @@ fn normalize_tasks(tasks: &[Value], taken: &mut BTreeSet<String>, next: &mut usi
         for g in strs(&t["protect"]) {
             glob::Pattern::new(&g).with_context(|| format!("task {id}: bad protect glob {g:?}"))?;
         }
+        let depends = dep_ids(&t["depends"]);
+        assigned.push((id.clone(), depends.clone()));
         norm.push(json!({"id": id, "task": text, "mode": mode, "verify": strs(&t["verify"]),
-                         "protect": strs(&t["protect"]), "status": "queued"}));
+                         "protect": strs(&t["protect"]), "depends": depends, "status": "queued"}));
     }
+    // Dependencies are checked after ids are assigned, so a task may depend on a defaulted
+    // T<n> id — but only on one that comes earlier in the batch.
+    let mut all = earlier.to_vec();
+    all.extend(assigned);
+    check_batch_depends(&all)?;
     Ok(norm)
 }
 
-/// `spec`: {cwd, tasks: [{id?, task, verify?, mode?}], context?, prepare?, verify?, model?, harness?,
+/// `spec`: {cwd, tasks: [{id?, task, verify?, mode?, depends?}], context?, prepare?, verify?, model?, harness?,
 /// concurrency?, timeout_s?, max_turns?}
 pub fn start(cfg: &Config, spec: &Value) -> Result<String> {
     let cwd = PathBuf::from(spec["cwd"].as_str().context("cwd is required")?);
@@ -84,7 +177,7 @@ pub fn start(cfg: &Config, spec: &Value) -> Result<String> {
     let tasks = spec["tasks"].as_array().context("tasks must be a list")?;
     let mut ids = BTreeSet::new();
     let mut next = 0usize;
-    let norm = normalize_tasks(tasks, &mut ids, &mut next)?;
+    let norm = normalize_tasks(tasks, &mut ids, &mut next, &[])?;
     for g in strs(&spec["protect"]) {
         glob::Pattern::new(&g).with_context(|| format!("bad protect glob {g:?}"))?;
     }
@@ -134,11 +227,14 @@ pub fn start(cfg: &Config, spec: &Value) -> Result<String> {
     let slots = crate::gpu::Gate::machine().map(|g| g.slots as u64).unwrap_or(1).max(1);
     Ok(format!(
         "Batch {id} started in the background: {} tasks, model {model}, {concurrency} at a time.\n\
-Each task starts from {} on its own branch ldg/b{id}/<task>.\n\
+Each task starts from {} on its own branch ldg/b{id}/<task>{}.\n\
 Track it with batch_status (ldg batch status {id}); it keeps running after this session ends.\n\
 To be woken when it ends, run `ldg batch wait {id}` as a background shell command (in Claude Code: Bash with \
 run_in_background) instead of polling.{}{}{}{}",
         norm.len(), &snap[..12.min(snap.len())],
+        if norm.iter().any(|t| !t["depends"].as_array().is_some_and(|d| d.is_empty())) {
+            "; a task with `depends` instead starts from its dependencies' work, and runs only after they pass"
+        } else { "" },
         if strs(&spec["verify"]).is_empty() && norm.iter().any(|t| t["mode"] == "edit") {
             "\nNote: no batch-wide `verify` was given, so each task is checked only by its own commands; a worker that \
 breaks unrelated code would still pass. Review diffs before merging."
@@ -173,6 +269,78 @@ impl Shared {
     }
 }
 
+/// Pick the next runnable task index from the queue, or None when nothing can run right now.
+/// A task whose dependency failed, errored or was skipped is marked skipped (with the reason)
+/// and dropped from the queue, never run — so a failed dependency skips its dependents
+/// transitively. A task whose dependencies have not all passed yet stays queued. The caller
+/// sleeps and retries when this returns None with tasks still queued: progress is guaranteed,
+/// because a task with no dependencies is always eligible, and a dependency that fails skips
+/// everything waiting on it instead of leaving it blocked forever.
+fn take_eligible(sh: &Shared, queue: &Mutex<VecDeque<usize>>) -> Option<usize> {
+    let statuses: std::collections::HashMap<String, String> = {
+        let st = sh.st.lock().unwrap_or_else(|e| e.into_inner());
+        st["tasks"].as_array().into_iter().flatten()
+            .filter_map(|t| Some((t["id"].as_str()?.to_string(), t["status"].as_str().unwrap_or("").to_string())))
+            .collect()
+    };
+    let mut to_skip: Vec<(usize, String)> = vec![];
+    let mut chosen: Option<usize> = None;
+    {
+        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        for &idx in q.iter() {
+            let t = sh.get(&format!("/tasks/{idx}"));
+            if let Some(blocker) = blocked_by_value(&t, &statuses) {
+                let how = statuses.get(&blocker).map(String::as_str).unwrap_or("failed");
+                to_skip.push((idx, format!("depends on {blocker}, which {how}")));
+            } else if chosen.is_none() && deps_passed(&t, &statuses) {
+                chosen = Some(idx);
+            }
+        }
+        for (idx, _) in &to_skip {
+            q.retain(|&x| x != *idx);
+        }
+        if let Some(idx) = chosen {
+            q.retain(|&x| x != idx);
+        }
+    }
+    for (idx, reason) in to_skip {
+        sh.update(|s| {
+            s["tasks"][idx]["status"] = "skipped".into();
+            s["tasks"][idx]["reason"] = reason.into();
+            s["tasks"][idx]["finished"] = now().into();
+        });
+    }
+    chosen
+}
+
+/// Mark queued tasks whose dependency already failed, errored or was skipped as skipped.
+/// Used once, when the runner finishes, for tasks that never reached a slot.
+fn skip_blocked(sh: &Shared) {
+    let statuses: std::collections::HashMap<String, String> = {
+        let st = sh.st.lock().unwrap_or_else(|e| e.into_inner());
+        st["tasks"].as_array().into_iter().flatten()
+            .filter_map(|t| Some((t["id"].as_str()?.to_string(), t["status"].as_str().unwrap_or("").to_string())))
+            .collect()
+    };
+    let mut to_skip: Vec<(usize, String)> = vec![];
+    {
+        let st = sh.st.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, t) in st["tasks"].as_array().into_iter().flatten().enumerate() {
+            if t["status"] == "queued" && let Some(blocker) = blocked_by_value(t, &statuses) {
+                let how = statuses.get(&blocker).map(String::as_str).unwrap_or("failed");
+                to_skip.push((i, format!("depends on {blocker}, which {how}")));
+            }
+        }
+    }
+    for (idx, reason) in to_skip {
+        sh.update(|s| {
+            s["tasks"][idx]["status"] = "skipped".into();
+            s["tasks"][idx]["reason"] = reason.into();
+            s["tasks"][idx]["finished"] = now().into();
+        });
+    }
+}
+
 pub fn run(cfg: &Config, dir: &Path) -> Result<()> {
     let mut st = handoff::load_state(dir)?;
     st["state"] = "running".into();
@@ -200,13 +368,18 @@ pub fn run(cfg: &Config, dir: &Path) -> Result<()> {
                 loop {
                     let asked_left = requeue_answered(shared, queue);
                     let added = ingest_incoming(shared, queue);
-                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-                    let Some(i) = next else {
+                    let Some(i) = take_eligible(shared, queue) else {
                         if asked_left || added {
                             std::thread::sleep(std::time::Duration::from_secs(5)); // a task waits for an answer
                             continue;
                         }
-                        break;
+                        if queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                            break;
+                        }
+                        // Nothing is runnable, but tasks remain: they all wait on a dependency
+                        // still running (or asked) on another slot. Sleep and re-check; do not spin.
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        continue;
                     };
                     if let Err(e) = run_task(cfg, shared, &wt, slot, i) {
                         shared.update(|st| {
@@ -224,6 +397,8 @@ pub fn run(cfg: &Config, dir: &Path) -> Result<()> {
     // (as "not_started") rather than vanishing; only tasks that arrive after the batch is marked finished are
     // left as files in incoming/ for the next run to report on.
     let _ = ingest_incoming(&shared, &queue);
+    // Any task still queued whose dependency failed is skipped, not left queued forever.
+    skip_blocked(&shared);
 
     shared.update(|st| {
         st["state"] = "finished".into();
@@ -321,32 +496,107 @@ fn make_slot(repo: &Path, id: &str, slot: usize, snap: &str) -> Result<PathBuf> 
     Ok(wt)
 }
 
+/// How a task's branch is based: ready on a base commit, or blocked because its dependencies
+/// cannot be combined.
+enum BaseSetup {
+    Ready(String),
+    Conflict(String),
+}
+
+/// The ref a dependency contributes to a dependent's base: its branch head, or its commit when
+/// the branch is gone. None when the dependency produced no changes (a read task, or an edit
+/// task that changed nothing): it contributes nothing to the base.
+fn dep_head(repo: &Path, bid: &str, dep: &Value) -> Option<String> {
+    let branch = format!("ldg/b{bid}/{}", dep["id"].as_str().unwrap_or(""));
+    if git(repo, &["rev-parse", "--verify", "-q", &format!("{branch}^{{commit}}")]).is_ok() {
+        return Some(branch);
+    }
+    dep["commit"].as_str().filter(|c| !c.is_empty()).and_then(|c| {
+        git(repo, &["rev-parse", "--verify", "-q", &format!("{c}^{{commit}}")]).ok().map(|_| c.to_string())
+    })
+}
+
+/// Check out the task's branch in `wt` on top of its base and return that base commit.
+/// No dependencies: the batch snapshot. Otherwise the first dependency's head, with further
+/// dependencies merged in order. Merge, not cherry-pick: a dependency branch can hold several
+/// commits (a parked question commit plus the final one, or its own merge commit), and a merge
+/// combines whole branches, including their history — cherry-picking one commit would lose the
+/// rest. The task's own commit then sits on top of the merged base, so `batch_merge` can still
+/// cherry-pick it (its diff is only its own changes) once its dependencies are merged.
+/// A merge conflict returns `Conflict` naming the dependencies and the files; the worktree is
+/// left on the first dependency's head with the merge aborted.
+fn setup_base(wt: &Path, repo: &Path, bid: &str, tid: &str, deps: &[String], tasks: &[Value],
+              snap: &str) -> Result<BaseSetup> {
+    let branch = format!("ldg/b{bid}/{tid}");
+    let mut heads: Vec<(String, String)> = vec![];
+    for d in deps {
+        let Some(dep) = tasks.iter().find(|t| t["id"].as_str() == Some(d)) else { continue }; // validated at start/add
+        if let Some(r) = dep_head(repo, bid, dep) {
+            heads.push((d.clone(), r));
+        }
+    }
+    let Some((_, first)) = heads.first() else {
+        git(wt, &["checkout", "-q", "-f", "-B", &branch, snap])?;
+        git(wt, &["clean", "-fdq"])?;
+        return Ok(BaseSetup::Ready(snap.to_string()));
+    };
+    git(wt, &["checkout", "-q", "-f", "-B", &branch, first])?;
+    git(wt, &["clean", "-fdq"])?; // untracked files from the slot's previous task must not block the merges
+    for (dep, r) in &heads[1..] {
+        if git(wt, &["-c", "user.name=ldg (local model)", "-c", "user.email=ldg@localhost",
+                     "merge", "-q", "--no-edit", r]).is_err() {
+            let files = git(wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+            let _ = git(wt, &["merge", "--abort"]);
+            return Ok(BaseSetup::Conflict(format!(
+                "cannot combine dependencies {} and {dep}: merge conflict in {}",
+                heads[0].0,
+                files.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(", "))));
+        }
+    }
+    Ok(BaseSetup::Ready(git(wt, &["rev-parse", "HEAD"])?))
+}
+
 fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Result<()> {
     let st = sh.st.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let t = &st["tasks"][i];
     let (bid, tid) = (st["id"].as_str().unwrap_or(""), t["id"].as_str().unwrap_or(""));
     let branch = format!("ldg/b{bid}/{tid}");
     let snap = st["snapshot"].as_str().unwrap_or("");
+    let repo = PathBuf::from(st["repo"].as_str().unwrap_or(""));
+    let deps: Vec<String> = dep_ids(&t["depends"]);
     // A task that asked and got its answer goes on from its own work in progress (committed on its branch when it
     // was parked, since this slot's worktree is reused): check that out and unstage it, so the worker sees its
-    // edits as changes. Otherwise a fresh start from the snapshot; ignored build caches stay.
+    // edits as changes. The base it was set up on is stored in the state (recomputing it would make a new
+    // merge commit); resetting to the snapshot instead would make its dependencies' edits look like its own.
+    // Otherwise a fresh start: the snapshot, or its dependencies' work (see setup_base).
     let history = crate::question::history(&sh.dir, tid);
     let resumed = !history.is_empty();
+    let base_commit: String;
     if resumed {
         git(wt, &["checkout", "-q", "-f", &branch])?;
-        git(wt, &["reset", "-q", snap])?;
+        base_commit = t["base"].as_str().map(String::from).unwrap_or_else(|| snap.to_string());
+        git(wt, &["reset", "-q", &base_commit])?;
     } else {
-        git(wt, &["checkout", "-q", "-f", "-B", &branch, snap])?;
+        match setup_base(wt, &repo, bid, tid, &deps, st["tasks"].as_array().map(|a| a.as_slice()).unwrap_or(&[]), snap)? {
+            BaseSetup::Ready(b) => base_commit = b,
+            BaseSetup::Conflict(reason) => {
+                // The task never ran a worker: skip it, and anything waiting on it, with the reason.
+                sh.update(|s| {
+                    s["tasks"][i]["status"] = "skipped".into();
+                    s["tasks"][i]["reason"] = reason.into();
+                    s["tasks"][i]["finished"] = now().into();
+                });
+                return Ok(());
+            }
+        }
     }
     let tools = crate::tools::Tools::for_run(&st["tools"], wt, st["repo"].as_str().map(Path::new))?;
-    if !resumed {
-        git(wt, &["clean", "-fdq"])?;
-    }
     sh.update(|s| {
         s["tasks"][i]["status"] = "running".into();
         s["tasks"][i]["started"] = now().into();
         s["tasks"][i]["slot"] = slot.into();
         s["tasks"][i]["branch"] = branch.clone().into();
+        s["tasks"][i]["base"] = base_commit.clone().into();
     });
     for c in strs(&st["prepare"]) {
         let (ok, out) = run_cmd(wt, &c, Duration::from_secs(1800), &tools);
@@ -369,7 +619,7 @@ fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Resu
     };
     let may_ask = history.len() < st["max_questions"].as_u64().unwrap_or(crate::question::MAX_QUESTIONS as u64) as usize;
     let base = format!(
-        "{}YOUR TASK ({tid}):\n{}\n\n{}This task is one of several independent tasks handled separately: change only what it needs.",
+        "{}YOUR TASK ({tid}):\n{}\n\n{}{}",
         match st["context"].as_str().unwrap_or("").trim() { "" => String::new(), c => format!("PROJECT CONTEXT:\n{c}\n\n") },
         task_text,
         if checks.is_empty() { String::new() } else {
@@ -377,6 +627,12 @@ fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Resu
                     checks.iter().map(|c| format!("  {c}")).collect::<Vec<_>>().join("\n"))
         } + &if protect.is_empty() { String::new() } else {
             format!("Do not modify, create or delete files matching: {} (the task fails if you do).\n\n", protect.join(", "))
+        },
+        if deps.is_empty() {
+            "This task is one of several independent tasks handled separately: change only what it needs.".to_string()
+        } else {
+            format!("This task builds on {}: their changes are already in your working tree — do not redo them, \
+and change only what this task needs.", deps.join(", "))
         });
     let (mut ok, mut vout, mut report) = (false, String::new(), String::new());
     let (mut turns, mut secs, mut attempts) = (0u64, 0f64, 0u64);
@@ -384,7 +640,7 @@ fn run_task(cfg: &Config, sh: &Shared, wt: &Path, slot: usize, i: usize) -> Resu
     let mut last_status = String::new();
     let mut restored: Option<u64> = None;
     let baseline = if mode != "edit" { None }
-        else if resumed { git(wt, &["rev-parse", &format!("{snap}^{{tree}}")]).ok() } // its earlier edits count
+        else if resumed { git(wt, &["rev-parse", &format!("{base_commit}^{{tree}}")]).ok() } // its earlier edits count
         else { crate::checkpoint::capture(wt, Some(&artifact_excludes(&sh.dir))) };
     // Retry only a worker that finished on its own: after max_turns, timeout or stuck the same spec fails the
     // same way, so a blind retry rarely helps.
@@ -467,7 +723,8 @@ Its edits are still in place: inspect the files, find the root cause and fix it.
         }
     }
     let diffstat = if commit.is_empty() { String::new() } else {
-        git(wt, &["diff", "--stat", &format!("{snap}..HEAD")]).unwrap_or_default()
+        // The task's own changes only: a dependent's branch also holds its dependencies' work.
+        git(wt, &["diff", "--stat", &format!("{base_commit}..HEAD")]).unwrap_or_default()
     };
     sh.update(|s| {
         let x = &mut s["tasks"][i];
@@ -540,6 +797,7 @@ struct Counts {
     passed: usize,
     failed: usize,
     error: usize,
+    skipped: usize,
     running: usize,
     queued: usize,
     asked: usize,
@@ -553,6 +811,7 @@ fn counts(st: &Value) -> Counts {
             "passed" => c.passed += 1,
             "failed" => c.failed += 1,
             "error" => c.error += 1,
+            "skipped" => c.skipped += 1,
             "running" => c.running += 1,
             "asked" => c.asked += 1,
             _ => c.queued += 1,
@@ -640,7 +899,11 @@ pub fn status(cwd: &Path, id: Option<&str>, task: Option<&str>) -> Result<String
     if let Some(tid) = task.filter(|t| !t.is_empty()) {
         let t = tasks.iter().find(|t| t["id"] == tid).with_context(|| format!("no task {tid}"))?;
         let mut o = format!("batch {} task {tid}: {}\n", st["id"].as_str().unwrap_or(""), t["status"].as_str().unwrap_or("?"));
-        for k in ["branch", "commit", "attempts", "turns", "secs", "worker_status", "error"] {
+        let deps = dep_ids(&t["depends"]);
+        if !deps.is_empty() {
+            let _ = writeln!(o, "depends on: {}", deps.join(", "));
+        }
+        for k in ["branch", "commit", "attempts", "turns", "secs", "worker_status", "error", "reason"] {
             if !t[k].is_null() && t[k] != "" {
                 let _ = writeln!(o, "{k}: {}", t[k].as_str().map(String::from).unwrap_or(t[k].to_string()));
             }
@@ -669,7 +932,7 @@ pub fn status(cwd: &Path, id: Option<&str>, task: Option<&str>) -> Result<String
         return Ok(o);
     }
     let c = counts(&st);
-    let done = c.passed + c.failed + c.error;
+    let done = c.passed + c.failed + c.error + c.skipped;
     let started = st["started"].as_u64().unwrap_or(0);
     let end = st["finished"].as_u64().unwrap_or_else(now);
     let el = end.saturating_sub(started);
@@ -680,9 +943,10 @@ pub fn status(cwd: &Path, id: Option<&str>, task: Option<&str>) -> Result<String
         let slots = crate::gpu::Gate::machine().map(|g| g.slots as u64).unwrap_or(1).max(1);
         format!(" · about {} left", fmt_secs(avg * (c.queued + c.running + c.asked) as u64 / n.min(slots)))
     } else { String::new() };
-    let mut o = format!("batch {} · {state} · {done}/{} done: {} passed, {} failed{} · {} running, {} queued{} · {}{eta}\n",
+    let mut o = format!("batch {} · {state} · {done}/{} done: {} passed, {} failed{}{} · {} running, {} queued{} · {}{eta}\n",
         st["id"].as_str().unwrap_or(""), c.total, c.passed, c.failed,
         if c.error > 0 { format!(", {} errors", c.error) } else { String::new() },
+        if c.skipped > 0 { format!(", {} skipped", c.skipped) } else { String::new() },
         c.running, c.queued, if c.asked > 0 { format!(", {} waiting for an answer", c.asked) } else { String::new() },
         fmt_secs(el));
     let bid = st["id"].as_str().unwrap_or("");
@@ -702,10 +966,15 @@ pub fn status(cwd: &Path, id: Option<&str>, task: Option<&str>) -> Result<String
         tasks.iter().filter(|t| t["status"] == status).map(|t| t["id"].as_str().unwrap_or("?").to_string())
             .collect::<Vec<_>>().join(" ")
     };
-    for (s, label) in [("failed", "failed (verification)"), ("error", "errors"), ("passed", "passed")] {
+    for (s, label) in [("failed", "failed (verification)"), ("error", "errors"), ("skipped", "skipped"), ("passed", "passed")] {
         let l = list(s);
         if !l.is_empty() {
             let _ = writeln!(o, "{label}: {l}");
+        }
+    }
+    for t in tasks.iter().filter(|t| t["status"] == "skipped") {
+        if let Some(r) = t["reason"].as_str().filter(|r| !r.is_empty()) {
+            let _ = writeln!(o, "  {} skipped: {r}", t["id"].as_str().unwrap_or("?"));
         }
     }
     if done > 0 {
@@ -795,9 +1064,11 @@ fn drop_incoming(dir: &Path, v: &Value) -> Result<PathBuf> {
 }
 
 /// Add tasks to a running batch (docs: tasks handed in after it started). `tasks` is the `tasks` array of a
-/// `batch_start` spec (each a string or `{id?, task, verify?, mode?, protect?}`). The new ids default to the
-/// next free `T<n>` after the ones already in the batch and the ones already waiting in `incoming/`. The batch
-/// must be running: it is what picks the files up. Returns a confirmation listing the ids handed in.
+/// `batch_start` spec (each a string or `{id?, task, verify?, mode?, protect?, depends?}`). The new ids default to the
+/// next free `T<n>` after the ones already in the batch and the ones already waiting in `incoming/`. A new task
+/// may depend on any task already in the batch (finished or not) or on an earlier task in the same add;
+/// dependencies are validated against that full list. The batch must be running: it is what picks the files up.
+/// Returns a confirmation listing the ids handed in.
 pub fn add(cwd: &Path, id: Option<&str>, tasks: &Value) -> Result<String> {
     let dir = find(cwd, id)?;
     let st = handoff::load_state(&dir)?;
@@ -809,36 +1080,45 @@ pub fn add(cwd: &Path, id: Option<&str>, tasks: &Value) -> Result<String> {
     // Ids already used by the batch, and ids already waiting in incoming/ (a previous add, not yet picked up).
     let mut taken = BTreeSet::new();
     let mut maxn = 0usize;
+    // Tasks a new task may depend on, in batch order: the batch's own tasks, then the ones
+    // already waiting in incoming/ (they are ingested before this add's tasks).
+    let mut earlier: Vec<(String, Vec<String>)> = vec![];
     for t in st["tasks"].as_array().into_iter().flatten() {
         if let Some(i) = t["id"].as_str() {
             taken.insert(i.to_string());
+            earlier.push((i.to_string(), dep_ids(&t["depends"])));
             if let Some(n) = i.strip_prefix('T').and_then(|s| s.parse::<usize>().ok()) {
                 maxn = maxn.max(n);
             }
         }
     }
     let inc = dir.join("incoming");
-    for e in std::fs::read_dir(&inc).into_iter().flatten().flatten() {
-        let p = e.path();
-        if !p.extension().is_some_and(|x| x == "json") { continue; }
+    let mut inc_files: Vec<PathBuf> = std::fs::read_dir(&inc).into_iter().flatten().flatten()
+        .map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    inc_files.sort();
+    for p in &inc_files {
         let Ok(v) = serde_json::from_str::<Value>(
-            &std::fs::read_to_string(&p).unwrap_or_default()) else { continue; };
+            &std::fs::read_to_string(p).unwrap_or_default()) else { continue; };
         for t in v["tasks"].as_array().into_iter().flatten() {
             if let Some(i) = t["id"].as_str() {
                 taken.insert(i.to_string());
+                earlier.push((i.to_string(), dep_ids(&t["depends"])));
                 if let Some(n) = i.strip_prefix('T').and_then(|s| s.parse::<usize>().ok()) {
                     maxn = maxn.max(n);
                 }
             }
         }
     }
-    let norm = normalize_tasks(arr, &mut taken, &mut maxn)?;
+    let norm = normalize_tasks(arr, &mut taken, &mut maxn, &earlier)?;
     drop_incoming(&dir, &json!({"tasks": norm, "added_at": now()}))?;
     let ids = norm.iter().map(|t| t["id"].as_str().unwrap_or("?").to_string()).collect::<Vec<_>>();
     let snap = st["snapshot"].as_str().unwrap_or("").to_string();
-    Ok(format!("added {} task(s) to batch {}: {} — they start from the batch's original snapshot {}",
+    Ok(format!("added {} task(s) to batch {}: {} — they start from the batch's original snapshot {}{}",
                ids.len(), st["id"].as_str().unwrap_or(""), ids.join(", "),
-               &snap[..12.min(snap.chars().count())]))
+               &snap[..12.min(snap.chars().count())],
+               if norm.iter().any(|t| !t["depends"].as_array().is_some_and(|d| d.is_empty())) {
+                   "; a task with `depends` instead starts from its dependencies' work, once they pass"
+               } else { "" }))
 }
 
 /// Mark reviewed; remove leftover worktrees; optionally delete the task branches.
@@ -1548,6 +1828,214 @@ mod tests {
         assert_eq!(c.queued, 1);
         assert_eq!(c.passed, 1);
         assert_eq!(c.failed, 0);
+    }
+
+    // ------------------------------------------------------------------ depends
+
+    #[test]
+    fn dep_ids_splits_strings_arrays_and_commas() {
+        assert_eq!(dep_ids(&json!("T1, T2")), vec!["T1".to_string(), "T2".to_string()]);
+        assert_eq!(dep_ids(&json!(["T1", "T2"])), vec!["T1".to_string(), "T2".to_string()]);
+        assert_eq!(dep_ids(&json!(["T1, T2"])), vec!["T1".to_string(), "T2".to_string()]);
+        assert!(dep_ids(&json!(null)).is_empty());
+        assert!(dep_ids(&json!("")).is_empty());
+    }
+
+    fn deps_list(items: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+        items.iter().map(|(id, ds)| (id.to_string(), ds.iter().map(|s| s.to_string()).collect())).collect()
+    }
+
+    #[test]
+    fn check_batch_depends_accepts_earlier_tasks() {
+        let ok = deps_list(&[("T1", &[]), ("T2", &["T1"]), ("T3", &["T1", "T2"])]);
+        assert!(check_batch_depends(&ok).is_ok());
+        assert!(check_batch_depends(&[]).is_ok());
+    }
+
+    #[test]
+    fn check_batch_depends_rejects_unknown_later_self_and_cycles() {
+        let unknown = deps_list(&[("T1", &["T9"])]);
+        assert!(check_batch_depends(&unknown).unwrap_err().to_string().contains("not a task in the batch"));
+        let later = deps_list(&[("T1", &["T2"]), ("T2", &[])]);
+        assert!(check_batch_depends(&later).unwrap_err().to_string().contains("not an earlier task"));
+        let self_dep = deps_list(&[("T1", &["T1"])]);
+        assert!(check_batch_depends(&self_dep).unwrap_err().to_string().contains("cycle"));
+        let cycle = deps_list(&[("T1", &["T2"]), ("T2", &["T1"])]);
+        assert!(check_batch_depends(&cycle).unwrap_err().to_string().contains("cycle"));
+    }
+
+    #[test]
+    fn normalize_tasks_keeps_depends_and_rejects_bad_depends() {
+        let mut taken = BTreeSet::new();
+        let mut next = 0usize;
+        let norm = normalize_tasks(json!([
+            {"id": "T1", "task": "add tests"},
+            {"id": "T2", "task": "use the tests", "depends": ["T1"]},
+            {"id": "T3", "task": "also use them", "depends": "T1, T2"},
+        ]).as_array().unwrap(), &mut taken, &mut next, &[]).unwrap();
+        assert_eq!(norm[0]["id"], "T1");
+        assert_eq!(norm[1]["id"], "T2");
+        assert_eq!(norm[1]["depends"], json!(["T1"]));
+        assert_eq!(norm[2]["depends"], json!(["T1", "T2"]));
+        // Unknown, later and self dependencies are rejected.
+        let mut taken = BTreeSet::new();
+        let mut next = 0usize;
+        let err = normalize_tasks(json!([{"task": "x", "depends": ["T9"]}]).as_array().unwrap(),
+            &mut taken, &mut next, &[]).unwrap_err().to_string();
+        assert!(err.contains("not a task in the batch"), "{err}");
+        let mut taken = BTreeSet::new();
+        let mut next = 0usize;
+        let err = normalize_tasks(json!([{"task": "x", "depends": ["T2"]}, {"task": "y"}]).as_array().unwrap(),
+            &mut taken, &mut next, &[]).unwrap_err().to_string();
+        assert!(err.contains("not an earlier task"), "{err}");
+    }
+
+    #[test]
+    fn normalize_tasks_validates_depends_against_earlier_batch_tasks() {
+        // add() passes the batch's existing tasks as `earlier`.
+        let earlier = deps_list(&[("T1", &[]), ("T2", &["T1"])]);
+        let mut taken: BTreeSet<String> = ["T1", "T2"].iter().map(|s| s.to_string()).collect();
+        let mut next = 2usize;
+        let norm = normalize_tasks(json!([{"task": "build on both", "depends": ["T1", "T2"]}]).as_array().unwrap(),
+            &mut taken, &mut next, &earlier).unwrap();
+        assert_eq!(norm[0]["id"], "T3");
+        assert_eq!(norm[0]["depends"], json!(["T1", "T2"]));
+        let mut taken: BTreeSet<String> = ["T1", "T2"].iter().map(|s| s.to_string()).collect();
+        let mut next = 2usize;
+        let err = normalize_tasks(json!([{"task": "x", "depends": ["T9"]}]).as_array().unwrap(),
+            &mut taken, &mut next, &earlier).unwrap_err().to_string();
+        assert!(err.contains("not a task in the batch"), "{err}");
+    }
+
+    #[test]
+    fn blocked_by_value_and_deps_passed() {
+        let mut statuses = std::collections::HashMap::new();
+        statuses.insert("T1".to_string(), "passed".to_string());
+        statuses.insert("T2".to_string(), "failed".to_string());
+        statuses.insert("T3".to_string(), "queued".to_string());
+        let t = json!({"depends": ["T1"]});
+        assert_eq!(blocked_by_value(&t, &statuses), None);
+        assert!(deps_passed(&t, &statuses));
+        let t = json!({"depends": ["T2"]});
+        assert_eq!(blocked_by_value(&t, &statuses), Some("T2".to_string()));
+        assert!(!deps_passed(&t, &statuses));
+        let t = json!({"depends": ["T3"]});
+        assert_eq!(blocked_by_value(&t, &statuses), None); // still pending: not blocked, not passed
+        assert!(!deps_passed(&t, &statuses));
+        let t = json!({"depends": ["T9"]}); // handed in but not ingested yet
+        assert_eq!(blocked_by_value(&t, &statuses), None);
+        assert!(!deps_passed(&t, &statuses));
+        let t = json!({"depends": []});
+        assert!(deps_passed(&t, &statuses));
+    }
+
+    #[test]
+    fn take_eligible_runs_ready_skips_blocked_and_waits_on_pending() {
+        let dir = crate::test_dir("batch-take-eligible");
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = json!({
+            "id": "btest", "state": "running",
+            "tasks": [
+                {"id": "T0", "task": "fails", "status": "failed"},
+                {"id": "T1", "task": "passes", "status": "passed"},
+                {"id": "T2", "task": "uses T1", "status": "queued", "depends": ["T1"]},
+                {"id": "T3", "task": "uses T0", "status": "queued", "depends": ["T0"]},
+                {"id": "T4", "task": "uses T2", "status": "queued", "depends": ["T2"]},
+            ],
+        });
+        handoff::save_state(&dir, &st).unwrap();
+        let sh = Shared { dir: dir.clone(), st: Mutex::new(st) };
+        let queue: Mutex<VecDeque<usize>> = Mutex::new(vec![2usize, 3, 4].into_iter().collect());
+        assert_eq!(take_eligible(&sh, &queue), Some(2), "T2's dependency passed: runnable");
+        // T3 was skipped (its dependency failed); T4 stays queued, waiting on T2.
+        assert_eq!(sh.get("/tasks/3/status").as_str().unwrap(), "skipped");
+        assert!(sh.get("/tasks/3/reason").as_str().unwrap().contains("T0"), "reason names the failed dependency");
+        assert_eq!(queue.lock().unwrap().clone().into_iter().collect::<Vec<_>>(), vec![4]);
+        assert_eq!(take_eligible(&sh, &queue), None, "T4 waits on T2, which has not passed yet");
+        assert_eq!(sh.get("/tasks/4/status").as_str().unwrap(), "queued");
+    }
+
+    /// A git repo with one committed file, plus `wt` as a detached worktree at the snapshot.
+    /// Returns (repo, worktree, snapshot commit).
+    fn chain_repo(dir: &Path) -> (PathBuf, PathBuf, String) {
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(dir).output().unwrap(); };
+        g(&["init", "-q"]);
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base file"]);
+        let snap = git(dir, &["rev-parse", "HEAD"]).unwrap();
+        let wt = dir.join("wt");
+        g(&["worktree", "add", "-q", "--detach", &wt.to_string_lossy(), &snap]);
+        (dir.to_path_buf(), wt, snap)
+    }
+
+    /// A branch `ldg/btest/<tid>` from `snap` that writes `content` to `file` and commits it.
+    fn chain_branch(repo: &Path, snap: &str, tid: &str, file: &str, content: &str) {
+        let g = |args: &[&str]| { Command::new("git").args(args).current_dir(repo).output().unwrap(); };
+        g(&["checkout", "-q", "-B", &format!("ldg/btest/{tid}"), snap]);
+        std::fs::write(repo.join(file), content).unwrap();
+        g(&["add", "-A"]);
+        g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", tid]);
+        g(&["checkout", "-q", "--detach", snap]);
+    }
+
+    #[test]
+    fn setup_base_chains_one_and_two_dependencies() {
+        let dir = crate::test_dir("batch-setup-base");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (repo, wt, snap) = chain_repo(&dir);
+        chain_branch(&repo, &snap, "T1", "a.txt", "a\n");
+        chain_branch(&repo, &snap, "T2", "b.txt", "b\n");
+        let tasks = vec![json!({"id": "T1"}), json!({"id": "T2"})];
+        // One dependency: the base is that dependency's branch head, with its file present.
+        let base = match setup_base(&wt, &repo, "test", "T3", &["T1".to_string()], &tasks, &snap).unwrap() {
+            BaseSetup::Ready(b) => b,
+            BaseSetup::Conflict(r) => panic!("unexpected conflict: {r}"),
+        };
+        assert_eq!(base, git(&repo, &["rev-parse", "ldg/btest/T1"]).unwrap());
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "a\n");
+        assert!(!wt.join("b.txt").exists());
+        // Two dependencies: both files present, base is a merge commit of the two heads.
+        let base = match setup_base(&wt, &repo, "test", "T4", &["T1".to_string(), "T2".to_string()], &tasks, &snap).unwrap() {
+            BaseSetup::Ready(b) => b,
+            BaseSetup::Conflict(r) => panic!("unexpected conflict: {r}"),
+        };
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "a\n");
+        assert_eq!(std::fs::read_to_string(wt.join("b.txt")).unwrap(), "b\n");
+        assert!(git(&wt, &["rev-parse", "HEAD^2"]).is_ok(), "base is a merge commit");
+        assert_ne!(base, snap);
+        // No dependencies: the snapshot, with neither file.
+        let base = match setup_base(&wt, &repo, "test", "T5", &[], &tasks, &snap).unwrap() {
+            BaseSetup::Ready(b) => b,
+            BaseSetup::Conflict(r) => panic!("unexpected conflict: {r}"),
+        };
+        assert_eq!(base, snap);
+        assert!(!wt.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_base_conflict_between_dependencies_is_reported_not_silent() {
+        let dir = crate::test_dir("batch-setup-base-conflict");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (repo, wt, snap) = chain_repo(&dir);
+        chain_branch(&repo, &snap, "T1", "base.txt", "from T1\n");
+        chain_branch(&repo, &snap, "T2", "base.txt", "from T2\n");
+        let tasks = vec![json!({"id": "T1"}), json!({"id": "T2"})];
+        let out = setup_base(&wt, &repo, "test", "T3", &["T1".to_string(), "T2".to_string()], &tasks, &snap).unwrap();
+        match out {
+            BaseSetup::Conflict(r) => {
+                assert!(r.contains("T1") && r.contains("T2"), "names both dependencies: {r}");
+                assert!(r.contains("base.txt"), "names the conflicting file: {r}");
+            }
+            BaseSetup::Ready(b) => panic!("conflicting dependencies merged silently onto {b}"),
+        }
+        // The worktree is left clean on the first dependency's head, merge aborted.
+        assert_eq!(std::fs::read_to_string(wt.join("base.txt")).unwrap(), "from T1\n");
+        assert!(git(&wt, &["status", "--porcelain"]).unwrap().is_empty(), "no merge left half-done");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

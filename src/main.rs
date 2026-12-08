@@ -157,7 +157,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: HandoffCmd,
     },
-    /// Many independent tasks queued at once, each verified and committed on its own branch.
+    /// Many tasks queued at once, each verified and committed on its own branch.
     Batch {
         #[command(subcommand)]
         cmd: BatchCmd,
