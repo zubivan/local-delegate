@@ -10,8 +10,8 @@ files, mechanical edits, making tests pass) for free, privately, and without spe
 
 - **One-off help:** `local_ask` answers a question about files; `local_task` runs a sandboxed agent that
   reads or edits a directory and checks its own result.
-- **Many tasks at once:** `batch_start` queues independent tasks, each on its own git branch, verified and
-  committed separately for you to merge.
+- **Many tasks at once:** `batch_start` queues many tasks, each on its own git branch, verified and
+  committed separately for you to merge; a task can depend on earlier tasks and build on their work.
 - **Keep working after your session ends:** `handoff_start` runs a written plan unattended; a later Claude
   session reviews and merges the result. Guard hooks remind Claude to hand off before its context or
   usage limit runs out.
@@ -80,7 +80,7 @@ ldg status                                   # Ollama, models, what is loaded
 ldg ask "summarise the errors" -f build.log  # one-shot question with files attached
 ldg task "make cargo test pass" --cwd . --edit --verify "cargo test"
 ldg handoff start plan.md                    # unattended run of a plan (ldg handoff template)
-ldg batch start tasks.json                   # independent tasks, one branch each
+ldg batch start tasks.json                   # many tasks, one branch each (depends: build on earlier tasks)
 ```
 
 ## Documentation
@@ -89,7 +89,7 @@ ldg batch start tasks.json                   # independent tasks, one branch eac
 |---|---|
 | [docs/tools.md](docs/tools.md) | Every MCP tool and CLI command, verification, questions from workers, configuration |
 | [docs/handoff.md](docs/handoff.md) | Handoff plans, the budget guard, resuming a run |
-| [docs/batches.md](docs/batches.md) | Batches of independent tasks |
+| [docs/batches.md](docs/batches.md) | Batches of tasks, with dependencies |
 | [docs/gpu-gate.md](docs/gpu-gate.md) | The machine-wide GPU queue |
 | [docs/install.md](docs/install.md), [docs/platforms.md](docs/platforms.md) | Installing, macOS and Linux specifics, building and testing |
 | [docs/architecture.md](docs/architecture.md) | Repository layout and commands |

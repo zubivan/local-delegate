@@ -103,12 +103,15 @@ verification, journal of worker reports, diffstat, and the resume checklist. Cal
         },
         {
             "name": "batch_start",
-            "description": "Queue many INDEPENDENT tasks for the local model at once (e.g. 50 test files to write, \
+            "description": "Queue many tasks for the local model at once (e.g. 50 test files to write, \
 lint fixes per module, per-endpoint docs). Returns a batch id immediately; a detached runner works through the queue \
 and keeps going after this session ends. Each task starts from the same snapshot of the repo (uncommitted work \
 included) in an isolated worktree, runs as a sandboxed local_task, is checked with its verify commands, retried once \
-with the failure output, and committed on its own branch ldg/b<id>/<task>, so tasks never see each other's edits. \
-Track with batch_status; integrate passed tasks with batch_merge. For tasks that build on each other use handoff_start. \
+with the failure output, and committed on its own branch ldg/b<id>/<task>. A task may list `depends` (ids of earlier \
+tasks): it runs only after they pass, starting from their work, so a setup task (e.g. add the acceptance tests) can \
+be built on by the tasks that depend on it; if a dependency fails, its dependents are skipped. Tasks without \
+`depends` never see each other's edits. Track with batch_status; integrate passed tasks with batch_merge. For a long \
+sequential plan with a supervisor handover use handoff_start. \
 Each task text must be self-contained: the worker sees nothing of this conversation.",
             "inputSchema": {"type": "object", "properties": {
                 "cwd": {"type": "string", "description": "Absolute path inside the git repository."},
@@ -117,6 +120,7 @@ Each task text must be self-contained: the worker sees nothing of this conversat
                     "task": {"type": "string", "description": "Self-contained instructions and acceptance criteria."},
                     "verify": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 (run in the task's worktree)."},
                     "mode": {"type": "string", "enum": ["edit", "read"], "description": "Default edit. read: answer only, no commit."},
+                    "depends": {"type": "array", "items": {"type": "string"}, "description": "Ids of earlier tasks this task builds on: it runs only after they pass, starting from their work. A dependency that fails skips this task."},
                     "protect": {"type": "array", "items": {"type": "string"}, "description": "Extra protected globs for this task."}
                 }, "required": ["task"]}},
                 "context": {"type": "string", "description": "Shared project context prepended to every task."},
@@ -133,7 +137,7 @@ Each task text must be self-contained: the worker sees nothing of this conversat
         },
         {
             "name": "batch_add",
-            "description": "Hand more INDEPENDENT tasks to a batch that is already running: they are appended to its queue and start from the same snapshot the batch began on, each on its own branch. The batch must still be running (a new batch runs otherwise). Default ids continue the T1, T2, ... numbering. Track with batch_status; integrate passed tasks with batch_merge. Each task text must be self-contained.",
+            "description": "Hand more tasks to a batch that is already running: they are appended to its queue and start from the same snapshot the batch began on, each on its own branch — unless a task lists `depends` (ids of tasks already in the batch), in which case it starts from those tasks' work once they pass. The batch must still be running (a new batch runs otherwise). Default ids continue the T1, T2, ... numbering. Track with batch_status; integrate passed tasks with batch_merge. Each task text must be self-contained.",
             "inputSchema": {"type": "object", "properties": {
                 "cwd": {"type": "string", "description": "Absolute path inside the git repository."},
                 "batch": {"type": "string", "description": "Batch id (default: the running one, else latest)."},
@@ -142,6 +146,7 @@ Each task text must be self-contained: the worker sees nothing of this conversat
                     "task": {"type": "string", "description": "Self-contained instructions and acceptance criteria."},
                     "verify": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that must exit 0 (run in the task's worktree)."},
                     "mode": {"type": "string", "enum": ["edit", "read"], "description": "Default edit. read: answer only, no commit."},
+                    "depends": {"type": "array", "items": {"type": "string"}, "description": "Ids of tasks already in the batch this task builds on: it runs only after they pass, starting from their work."},
                     "protect": {"type": "array", "items": {"type": "string"}, "description": "Extra protected globs for this task."}
                 }, "required": ["task"]}}
             }, "required": ["cwd", "tasks"]}
@@ -263,7 +268,7 @@ fn respond(msg: &Value) -> Option<Value> {
             "serverInfo": {"name": "local-delegate", "version": env!("CARGO_PKG_VERSION")},
             "instructions": "Offload work to a local model to save your own context and tokens. Delegate \
 well-specified, verifiable, or bulk-reading work; keep design decisions and subtle debugging yourself. \
-Always review what comes back. For many independent tasks use batch_start (one call, tracked with batch_status) \
+Always review what comes back. For many tasks use batch_start (one call, tracked with batch_status) \
 instead of many local_task calls. The local model can see images: a local_task worker that opens a png/jpg with \
 its read tool sees the picture, so visual output can be checked by rendering it (coarse checks; review taste yourself). \
 Before your session's context or usage budget runs out, hand the remaining work \

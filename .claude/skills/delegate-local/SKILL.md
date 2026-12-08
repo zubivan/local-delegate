@@ -19,7 +19,7 @@ A local model (alias `ld-coder`, see `local_status`) runs on this Mac's GPU and 
 | Implement a function/module from a precise spec + tests | `local_task` mode `edit` |
 | Bulk work on files of any kind: convert, reformat, fill in templates, update many documents | `local_task` mode `edit` |
 | Architecture, API design, security-sensitive code, vague bugs | **do it yourself** |
-| Many independent tasks (tests per module, a fix per package, 5+) | `batch_start`, then `batch_status` / `batch_merge` |
+| Many tasks (tests per module, a fix per package, 5+) | `batch_start`, then `batch_status` / `batch_merge` |
 | Session budget running low / user leaving, with work remaining | `handoff_start` (skill `handoff`) |
 
 ## The worker can see images
@@ -49,8 +49,8 @@ In a long session, most of your cost is re-reading your own context, so delegati
 
 ## Batches
 
-For many independent tasks, `batch_start` instead of many `local_task` calls: it returns at once, and each task is
-isolated on its own branch, verified, retried once and committed. Write each like a `local_task` (self-contained, with its own `verify`); add a batch-wide `verify` running the whole test suite, and `protect` the tests you wrote: workers do make narrow checks pass by deleting unrelated code or by creating what the check looks for. To be told when it ends, start `ldg batch wait <id>` as a background shell command (Bash with `run_in_background`); it exits when the batch ends (or a worker stops to ask: answer with `batch_answer`, then wait again), waking your session, while `batch_status` shows progress; then review the passed tasks' diffs (`batch_status task=<id>`, `git diff`), `batch_merge`, `batch_done`, and re-delegate or fix failed ones yourself.
+For many tasks, `batch_start` instead of many `local_task` calls: it returns at once, and each task is
+isolated on its own branch, verified, retried once and committed. Write each like a `local_task` (self-contained, with its own `verify`); add a batch-wide `verify` running the whole test suite, and `protect` the tests you wrote: workers do make narrow checks pass by deleting unrelated code or by creating what the check looks for. A task can depend on earlier tasks with `depends: ["T1"]`: it runs only after they pass, starting from their work — use this for a setup task the rest build on (e.g. T1 adds the acceptance tests, the others depend on T1), instead of a separate handoff. If a dependency fails, its dependents are skipped. To be told when it ends, start `ldg batch wait <id>` as a background shell command (Bash with `run_in_background`); it exits when the batch ends (or a worker stops to ask: answer with `batch_answer`, then wait again), waking your session, while `batch_status` shows progress; then review the passed tasks' diffs (`batch_status task=<id>`, `git diff`), `batch_merge`, `batch_done`, and re-delegate or fix failed ones yourself.
 
 ## After it returns
 
