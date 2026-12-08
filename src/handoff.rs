@@ -582,41 +582,14 @@ run_in_background); it exits when the run ends, which wakes this session.{}{}{}"
 
 // ------------------------------------------------------------------ runner
 pub(crate) fn run_cmd(cwd: &Path, cmd: &str, timeout: Duration, tools: &crate::tools::Tools) -> (bool, String) {
-    use std::os::unix::process::CommandExt;
     let mut c = Command::new("sh");
-    c.args(["-c", cmd]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    c.process_group(0); // a timeout kills the command's children too, not just the shell
+    c.args(["-c", cmd]).current_dir(cwd).stdin(Stdio::null());
     tools.apply(&mut c); // checks see the same provided tools as the worker
-    let child = c.spawn();
-    let Ok(mut child) = child else { return (false, format!("could not run: {cmd}")) };
-    let Some(so) = child.stdout.take() else { return (false, format!("could not capture stdout: {cmd}")) };
-    let Some(se) = child.stderr.take() else { return (false, format!("could not capture stderr: {cmd}")) };
-    // Readers send over channels and the caller collects them, so a descendant holding a
-    // pipe open cannot hang verification past its timeout (same machinery as delegate::run_capture).
-    let (tx_out, rx_out) = std::sync::mpsc::channel::<String>();
-    let (tx_err, rx_err) = std::sync::mpsc::channel::<String>();
-    crate::delegate::spawn_pipe_reader(so, tx_out);
-    crate::delegate::spawn_pipe_reader(se, tx_err);
-    let mut out = String::new();
-    let mut err = String::new();
-    let mut out_done = false;
-    let mut err_done = false;
-    let t0 = Instant::now();
-    let ok = loop {
-        crate::delegate::drain_available(&rx_out, &rx_err, &mut out, &mut err, &mut out_done, &mut err_done, None);
-        if let Ok(Some(s)) = child.try_wait() { break s.success(); }
-        if t0.elapsed() > timeout {
-            crate::delegate::kill_process_group(child.id(), Duration::from_secs(2));
-            let _ = child.kill();
-            let _ = child.wait();
-            break false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    // run_capture kills the command's whole process group on timeout, and a descendant holding a pipe
+    // open cannot hang it
+    let Ok((out, err, _timed_out, ok)) = crate::delegate::run_capture(c, timeout, None) else {
+        return (false, format!("could not run: {cmd}"));
     };
-    // Bounded drain after the child is gone: a descendant holding a pipe open gets the
-    // group killed once, then this returns with what was collected.
-    crate::delegate::drain_pipes(&rx_out, &rx_err, &mut out, &mut err, &mut out_done, &mut err_done,
-                                 child.id(), None);
     let out = format!("{out}{err}");
     let tail: String = out.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
     (ok, format!("$ {cmd}\n{tail}"))

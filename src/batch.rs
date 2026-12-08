@@ -416,7 +416,14 @@ Its edits are still in place: inspect the files, find the root cause and fix it.
                 ok = false;
                 break;
             }
-            return park(sh, wt, i, &q, &o, &checks, &tools, history.len() + 1, (turns, secs, attempts, transcripts));
+            // how far the work got, for the parent deciding on an answer
+            let progress = if checks.is_empty() { String::new() } else {
+                let (ok, out) = verify(wt, &checks, &tools);
+                format!("{}\n{}", if ok { "passed" } else { "FAILED" }, out.trim())
+            };
+            let n = history.len() + 1;
+            crate::question::post(&sh.dir, tid, n, &q, &o.result, &progress)?;
+            return park(sh, wt, i, n, &o, (turns, secs, attempts, transcripts));
         }
         let touched = protected_changes(wt, &protect);
         (ok, vout) = if !touched.is_empty() {
@@ -481,18 +488,11 @@ Its edits are still in place: inspect the files, find the root cause and fix it.
     Ok(())
 }
 
-/// A worker stopped to ask: record the question, keep its edits as a commit on the task branch (the slot's worktree
-/// goes to the next task), and set the task aside as `asked` until requeue_answered puts it back.
-#[allow(clippy::too_many_arguments)]
-fn park(sh: &Shared, wt: &Path, i: usize, q: &crate::question::Question, o: &delegate::TaskOutcome, checks: &[String],
-        tools: &crate::tools::Tools, n: usize, (turns, secs, attempts, transcripts): (u64, f64, u64, Vec<String>)) -> Result<()> {
+/// A worker stopped to ask its `n`th question (already posted): keep its edits as a commit on the task branch (the
+/// slot's worktree goes to the next task), and set the task aside as `asked` until requeue_answered puts it back.
+fn park(sh: &Shared, wt: &Path, i: usize, n: usize, o: &delegate::TaskOutcome,
+        (turns, secs, attempts, transcripts): (u64, f64, u64, Vec<String>)) -> Result<()> {
     let tid = sh.get(&format!("/tasks/{i}/id")).as_str().unwrap_or("").to_string();
-    // how far the work got, for the parent deciding on an answer
-    let vout = if checks.is_empty() { String::new() } else {
-        let (ok, out) = verify(wt, checks, tools);
-        format!("{}\n{}", if ok { "passed" } else { "FAILED" }, out.trim())
-    };
-    crate::question::post(&sh.dir, &tid, n, q, &o.result, &vout)?;
     let ex = artifact_excludes(&sh.dir);
     let _ = git(wt, &["-c", &format!("core.excludesFile={}", ex.display()), "add", "-A"]);
     git(wt, &["-c", "user.name=ldg (local model)", "-c", "user.email=ldg@localhost", "commit", "-q", "--no-verify",
