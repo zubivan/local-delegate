@@ -1,5 +1,7 @@
 # local-delegate
 
+**Frontier thinking, local grunt work.**
+
 [![CI](https://github.com/zubivan/local-delegate/actions/workflows/ci.yml/badge.svg)](https://github.com/zubivan/local-delegate/actions/workflows/ci.yml)
 
 **ldg** lets Claude Code hand work to a model running on your own GPU through [Ollama](https://ollama.com).
