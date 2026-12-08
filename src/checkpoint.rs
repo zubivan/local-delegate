@@ -13,10 +13,19 @@ use std::time::{Duration, Instant};
 
 /// Git tree of the worktree's current files (tracked and untracked, minus ignored and `excludes`), or None when
 /// `wt` is not a git worktree or git fails.
+///
+/// The snapshot is taken through a fresh, empty temporary index, not a copy of the worktree's real index:
+/// a copied index lets `git add` trust the stat cache, and git only compares mtimes at second granularity,
+/// so a file rewritten in place, in the same second and with the same size and inode as its index entry,
+/// is silently treated as unchanged and the snapshot keeps the old blob (racy git — reproduced as
+/// `recover_keeps_the_newest_passing_snapshot_and_restores_on_failure` failing ~7% of runs, where
+/// recover's first capture returned the base content for a file the worker had rewritten). With an empty
+/// index every file is hashed, so a capture always reflects the worktree. The cost is re-hashing unchanged
+/// files on every capture (measured: ~60 ms on a 122-file repo), which correctness is worth.
 pub fn capture(wt: &Path, excludes: Option<&Path>) -> Option<String> {
-    let index = git(wt, &["rev-parse", "--path-format=absolute", "--git-path", "index"], None).ok()?;
+    // Not a git worktree (or git fails): no snapshot.
+    git(wt, &["rev-parse", "--path-format=absolute", "--git-path", "index"], None).ok()?;
     let tmp = std::env::temp_dir().join(format!("ldg-ckpt-{}-{}.index", std::process::id(), seq()));
-    let _ = std::fs::copy(index.trim(), &tmp); // a copy keeps git's stat cache: only changed files get hashed
     let ex = excludes.map(|e| format!("core.excludesFile={}", e.display()));
     let mut add = vec![];
     if let Some(e) = &ex {
@@ -344,6 +353,42 @@ mod tests {
         // Restore the same tree should succeed silently
         let result = restore(&d, &tree, None);
         assert!(result.is_ok(), "restore matching tree should succeed");
+    }
+
+    /// capture sees a same-size rewrite even when the file's stat matches its index entry (racy git).
+    ///
+    /// Regression test for `recover_keeps_the_newest_passing_snapshot_and_restores_on_failure`
+    /// failing ~7% of runs: capture copied the real index, and git only compares mtimes/ctimes at
+    /// second granularity, so a file rewritten in place, in the same second and with the same size
+    /// and inode as its index entry, was silently treated as unchanged and the snapshot kept the
+    /// old blob. The setup retries until the base write and the rewrite land in the same second,
+    /// then waits for the clock to cross into the next second before capturing: at that point
+    /// git's racy-timestamp safety net (which only re-hashes entries from the same second as the
+    /// index file) does not save a stat-trusting capture, so with the old code this fails.
+    #[test]
+    fn capture_sees_same_size_rewrite_in_the_same_second() {
+        let d = mk_repo();
+        let secs = |p: &Path| {
+            std::fs::metadata(p).unwrap().modified().unwrap()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+        };
+        // Base commit, then rewrite in place with same-size content. Retry until the rewrite
+        // lands in the same second as the base write, so the index entry's stat matches it.
+        let entry_sec = loop {
+            std::fs::write(d.join("file.txt"), "v1 broken").unwrap();
+            commit_all(&d, "base");
+            let sec = secs(&d.join("file.txt"));
+            std::fs::write(d.join("file.txt"), "v2 broken").unwrap();
+            if std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() == sec {
+                break sec;
+            }
+        };
+        // Wait for the clock to move into a later second than the entry before capturing.
+        while std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() == entry_sec {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after = capture(&d, None).unwrap();
+        assert_eq!(git(&d, &["show", &format!("{after}:file.txt")], None).unwrap(), "v2 broken");
     }
 
     #[test]
