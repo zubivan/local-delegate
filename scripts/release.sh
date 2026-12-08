@@ -12,7 +12,10 @@ tag="${1:?usage: scripts/release.sh vX.Y.Z [--upload]}"
 upload="${2:-}"
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 out="$repo/dist/$tag"
-image="docker.io/library/rust:latest"
+# Debian 11 (glibc 2.31): Linux binaries run on any distribution at least that old (Ubuntu 20.04+, Debian 11+,
+# RHEL 9). The image's Rust is updated to the current stable before building.
+image="docker.io/library/rust:bullseye"
+max_glibc="2.31"
 
 git -C "$repo" rev-parse -q --verify "refs/tags/$tag" >/dev/null || { echo "no tag $tag"; exit 1; }
 [ "$(uname -s)-$(uname -m)" = "Darwin-arm64" ] || { echo "run this on an Apple silicon Mac"; exit 1; }
@@ -44,7 +47,11 @@ for arch in arm64 amd64; do
   mkdir -p "$out/.bin-$arch"
   container run --rm --arch "$arch" -v "$src":/src -v "$out/.bin-$arch":/out -w /src \
     -e CARGO_TARGET_DIR=/tmp/target "$image" \
-    sh -c 'cargo test --release --locked -q && RUSTFLAGS="-D warnings" cargo build --release --locked -q && cp /tmp/target/release/ldg /out/ldg'
+    sh -c 'rustup -q default stable >/dev/null 2>&1 && cargo test --release --locked -q && RUSTFLAGS="-D warnings" cargo build --release --locked -q && cp /tmp/target/release/ldg /out/ldg'
+  need=$(strings "$out/.bin-$arch/ldg" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n | tail -1)
+  [ "$(printf '%s\n' "$need" "$max_glibc" | sort -t. -k1,1n -k2,2n | tail -1)" = "$max_glibc" ] \
+    || { echo "$target needs glibc $need, newer than $max_glibc: it would not run on older distributions"; exit 1; }
+  echo "$target needs glibc >= $need"
   package "$out/.bin-$arch/ldg" "$target"
   rm -rf "$out/.bin-$arch"
 done

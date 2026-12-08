@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# One-shot setup for local delegation on Apple Silicon.
-#   scripts/setup.sh                 build+install ldg, pull models, create aliases
+# One-shot setup for local delegation (macOS on Apple silicon, Linux x86_64/arm64).
+#   scripts/setup.sh                 install ldg from the GitHub release, pull models, create aliases
+#   scripts/setup.sh --from-source   ...building ldg from this checkout instead (needs Rust; installs to ~/.cargo/bin)
+#   scripts/setup.sh --version vX.Y.Z  ...installing that release (default: the version in Cargo.toml)
 #   scripts/setup.sh --register      ...and register the MCP server + symlink skills for all your projects
 #   scripts/setup.sh --server-env    ...and set recommended Ollama server env (restarts Ollama.app)
 #   scripts/setup.sh --hooks         ...and install the token-budget handoff guard + status line (user settings)
+# The release binary goes to ~/.local/bin (override: LDG_BIN_DIR=<dir>).
 # Override models: LD_SMART=<tag> LD_FAST=<tag> LD_HANDOFF=<tag> scripts/setup.sh (choices: docs/benchmarks.md)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,15 +14,23 @@ SMART=${LD_SMART:-qwen3.6:35b-a3b-coding-nvfp4}
 FAST=${LD_FAST:-qwen3.6:35b-a3b-coding-nvfp4}
 # Unattended handoff runs: slower (dense) but the only model that passed every agentic task.
 HANDOFF=${LD_HANDOFF:-qwen3.8:27b-dflash2-nvfp4}
-REGISTER=0; SERVER_ENV=0; HOOKS=0
-for a in "$@"; do
-  case $a in
+ARGS=("$@")
+REGISTER=0; SERVER_ENV=0; HOOKS=0; FROM_SOURCE=0
+VERSION="v$(sed -nE 's/^version = "(.*)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
+REPO=${LDG_REPO:-zubivan/local-delegate}
+BIN_DIR=${LDG_BIN_DIR:-$HOME/.local/bin}
+while (($#)); do
+  case $1 in
     --register) REGISTER=1 ;;
     --server-env) SERVER_ENV=1 ;;
     --hooks) HOOKS=1 ;;
-    *) echo "unknown flag $a"; exit 2 ;;
+    --from-source) FROM_SOURCE=1 ;;
+    --version) VERSION=${2:?--version needs a tag, e.g. v0.1.1}; shift ;;
+    *) echo "unknown flag $1"; exit 2 ;;
   esac
+  shift
 done
+[[ $VERSION == v* ]] || VERSION="v$VERSION"
 
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 
@@ -38,10 +49,12 @@ else
 fi
 (cd / && claude mcp get local-delegate >/dev/null 2>&1) && echo yes > "$SNAP/mcp-registered" || echo no > "$SNAP/mcp-registered"
 ls -1 "$HOME/.claude/skills" 2>/dev/null > "$SNAP/skills.txt" || true
-[[ -e "$HOME/.cargo/bin/ldg" ]] && echo yes > "$SNAP/ldg-installed" || echo no > "$SNAP/ldg-installed"
+if [[ $FROM_SOURCE == 1 ]]; then LD="$HOME/.cargo/bin/ldg"; else LD="$BIN_DIR/ldg"; fi
+echo "$LD" > "$SNAP/ldg-path"
+[[ -e "$LD" ]] && echo yes > "$SNAP/ldg-installed" || echo no > "$SNAP/ldg-installed"
 ollama list 2>/dev/null | awk 'NR>1{print $1}' > "$SNAP/models.txt" || true
 [[ -f "$HOME/.claude/settings.json" ]] && cp "$HOME/.claude/settings.json" "$SNAP/settings.json"
-printf '%s\n' "$@" > "$SNAP/flags"
+printf '%s\n' ${ARGS[@]+"${ARGS[@]}"} > "$SNAP/flags"
 say "snapshot of the current state: $SNAP (undo with scripts/revert-setup.sh)"
 
 if [[ $OS == Darwin ]]; then
@@ -62,9 +75,38 @@ fi
 ver=$(curl -s localhost:11434/api/version | sed -E 's/.*"([0-9.]+)".*/\1/')
 say "ollama $ver (MLX models need >= 0.19)"
 
-say "building ldg"
 mkdir -p "$HOME/.local/state"
-cargo install --path "$ROOT" --locked --quiet
+if [[ $FROM_SOURCE == 1 ]]; then
+  command -v cargo >/dev/null || { echo "--from-source needs Rust: https://rustup.rs"; exit 1; }
+  say "building ldg from source"
+  cargo install --path "$ROOT" --locked --quiet
+else
+  case "$OS-$(uname -m)" in
+    Darwin-arm64) TARGET=aarch64-apple-darwin ;;
+    Linux-x86_64) TARGET=x86_64-unknown-linux-gnu ;;
+    Linux-aarch64|Linux-arm64) TARGET=aarch64-unknown-linux-gnu ;;
+    *) echo "no release binary for $OS $(uname -m): use --from-source"; exit 1 ;;
+  esac
+  NAME="ldg-$VERSION-$TARGET.tar.gz"
+  URL="https://github.com/$REPO/releases/download/$VERSION/$NAME"
+  say "downloading ldg $VERSION ($TARGET)"
+  DL=$(mktemp -d)
+  curl -fsSL "$URL" -o "$DL/$NAME" && curl -fsSL "$URL.sha256" -o "$DL/$NAME.sha256" || {
+    echo "   could not download $URL"
+    echo "   (no release $VERSION? pick one with --version, or build with --from-source)"; exit 1; }
+  if command -v sha256sum >/dev/null; then (cd "$DL" && sha256sum -c --quiet "$NAME.sha256")
+  else (cd "$DL" && shasum -a 256 -c --quiet "$NAME.sha256"); fi || { echo "   checksum mismatch: not installing"; exit 1; }
+  tar -xzf "$DL/$NAME" -C "$DL"
+  mkdir -p "$BIN_DIR"
+  install -m 0755 "$DL/ldg-$VERSION-$TARGET/ldg" "$LD"
+  rm -rf "$DL"
+  say "installed $("$LD" --version) to $LD"
+fi
+# Another ldg earlier on PATH would shadow this one.
+if [[ "$(command -v ldg || true)" != "$LD" ]]; then
+  say "note: ldg on your PATH is $(command -v ldg || echo "missing"), not $LD"
+  echo "   put $(dirname "$LD") first on PATH (the MCP server and hooks use $LD either way)"
+fi
 
 if [[ $OS != Darwin ]]; then
   # The Linux sandbox is bubblewrap: workers can't be confined without it.
@@ -81,7 +123,6 @@ if [[ $OS != Darwin ]]; then
     fi
   fi
 fi
-LD="$HOME/.cargo/bin/ldg"
 
 if [[ $SERVER_ENV == 1 ]]; then
   if [[ $OS == Darwin ]]; then

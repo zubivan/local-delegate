@@ -57,10 +57,10 @@ git clone https://github.com/zubivan/local-delegate && cd local-delegate
 scripts/setup.sh --register --server-env --hooks
 ```
 
-This builds `ldg`, pulls the model and creates its aliases, tunes Ollama, registers the MCP server and the
-skills with Claude Code, and installs the guard hooks. `scripts/revert-setup.sh` undoes it. Prebuilt
-binaries are on the [releases page](https://github.com/zubivan/local-delegate/releases); details, Linux
-notes and what each step changes are in [docs/install.md](docs/install.md) and
+This installs `ldg` from the matching GitHub release (no Rust toolchain needed; add `--from-source` to
+build it from the checkout instead), pulls the model and creates its aliases, tunes Ollama, registers the
+MCP server and the skills with Claude Code, and installs the guard hooks. `scripts/revert-setup.sh` undoes
+it. Details, Linux notes and what each step changes are in [docs/install.md](docs/install.md) and
 [docs/platforms.md](docs/platforms.md).
 
 ## Use
