@@ -3,7 +3,8 @@
 # `container` (https://github.com/apple/container; x86_64 runs under Rosetta).
 #
 #   scripts/release.sh vX.Y.Z            build and test into dist/vX.Y.Z/
-#   scripts/release.sh vX.Y.Z --upload  ... then attach the tarballs to the GitHub release (gh)
+#   scripts/release.sh vX.Y.Z --upload  ... then attach the tarballs and install.sh to the GitHub release (gh),
+#                                        marked as the latest release (what install.sh installs by default)
 #
 # The tag must exist; the build uses a clean checkout of it, so uncommitted work never ships.
 set -euo pipefail
@@ -26,12 +27,19 @@ git -C "$repo" worktree add -q --detach "$src" "$tag"
 trap 'git -C "$repo" worktree remove --force "$src"' EXIT
 rm -rf "$out" && mkdir -p "$out"
 
+# What a bundle carries besides the binary: everything setup needs, so install.sh needs nothing else.
+# evaluate-local-model is left out: it works on a clone (benchmarks, cargo).
+bundle_skills="analyze-delegations delegate-local handoff local-delegate-setup resume-handoff"
+
 package() { # package <binary> <target>
-  local name="ldg-$tag-$2" stage
+  local name="ldg-$tag-$2" stage sk
   stage="$(mktemp -d)/$name"
-  mkdir -p "$stage"
+  mkdir -p "$stage/scripts" "$stage/skills"
   cp "$1" "$stage/ldg"
   cp "$src/README.md" "$src/LICENSE-MIT" "$src/LICENSE-APACHE" "$stage/"
+  cp "$src/scripts/setup.sh" "$src/scripts/revert-setup.sh" "$src/scripts/setup-harnesses.sh" "$stage/scripts/"
+  cp -R "$src/modelfiles" "$stage/"
+  for sk in $bundle_skills; do cp -R "$src/.claude/skills/$sk" "$stage/skills/"; done
   tar -czf "$out/$name.tar.gz" -C "$(dirname "$stage")" "$name"
   (cd "$out" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
   echo "packaged $name"
@@ -56,9 +64,11 @@ for arch in arm64 amd64; do
   rm -rf "$out/.bin-$arch"
 done
 
+cp "$src/scripts/install.sh" "$out/install.sh"   # served at releases/latest/download/install.sh
 ls -l "$out"
 if [ "$upload" = "--upload" ]; then
-  gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --verify-tag --generate-notes --title "$tag"
-  gh release upload "$tag" "$out"/*.tar.gz "$out"/*.sha256 --clobber
+  gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --verify-tag --generate-notes --title "$tag" --latest
+  gh release upload "$tag" "$out"/*.tar.gz "$out"/*.sha256 "$out/install.sh" --clobber
+  gh release edit "$tag" --latest >/dev/null
   echo "uploaded to $(gh release view "$tag" --json url -q .url)"
 fi

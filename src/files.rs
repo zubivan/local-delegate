@@ -411,8 +411,11 @@ mod tests {
 
     // ── expand_images_and_texts (image globs must reach the model as pictures) ──
 
+    /// A fresh directory per call: tests run in parallel and each removes its own at the end.
     fn image_fixture() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ld-files-imgs-{}", std::process::id()));
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ld-files-imgs-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.png"), b"\x89PNG-a").unwrap();
         std::fs::write(dir.join("b.png"), b"\x89PNG-b").unwrap();

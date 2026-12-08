@@ -86,5 +86,8 @@ scripts/release.sh vX.Y.Z            # build and test into dist/vX.Y.Z/
 scripts/release.sh vX.Y.Z --upload   # ... and attach them to the GitHub release
 ```
 
-Each target becomes `ldg-<tag>-<target>.tar.gz` (the binary, `README.md` and both `LICENSE` files) with a
-`.sha256` beside it. Users install from the tarball as shown in [docs/install.md](docs/install.md).
+Each target becomes a self-contained bundle `ldg-<tag>-<target>.tar.gz` with a `.sha256` beside it: the
+binary, `README.md`, both `LICENSE` files, `scripts/` (setup, revert, harnesses), `modelfiles/` and the
+user-facing skills in `skills/` (`bundle_skills` in `scripts/release.sh`; a new skill must be added there). The release also carries `scripts/install.sh` and is marked as the latest release, which
+is what `releases/latest/download/install.sh` serves. Bump the version and release together: `setup.sh`
+installs the release matching `Cargo.toml`, so a bump without its release breaks the default setup from a clone. Users install from the tarball as shown in [docs/install.md](docs/install.md).

@@ -1,12 +1,26 @@
 # Installing
 
-With Ollama running, from a clone of the repository:
+With Ollama running:
+
+```bash
+curl -fsSL https://github.com/zubivan/local-delegate/releases/latest/download/install.sh | bash -s -- --register --server-env --hooks
+```
+
+`install.sh` downloads your platform's release bundle (`LDG_VERSION=vX.Y.Z` for another release than the
+latest), checks its `.sha256`, unpacks it to `~/.local/share/local-delegate` (`LDG_HOME`), replacing an earlier
+copy, and runs its `scripts/setup.sh` with the options given after `--`. Running it again upgrades. A bundle
+holds everything setup needs: `ldg`, `scripts/` (setup, revert, `setup-harnesses.sh`), `modelfiles/` and
+`skills/`. It stays where it was unpacked: the skills are linked from it, and its `scripts/revert-setup.sh`
+undoes the setup. To read the installer before running it, download it first:
+`curl -fsSLO …/install.sh && less install.sh && bash install.sh --register --server-env --hooks`.
+
+From a clone of the repository, run the same setup directly:
 
 ```bash
 scripts/setup.sh --register --server-env --hooks
 ```
 
-By default the script downloads `ldg` from the GitHub release matching the checkout's version
+Run from a bundle, `setup.sh` installs the bundled binary. From a clone, it downloads `ldg` from the GitHub release matching the checkout's version
 (`Cargo.toml`), checks its `.sha256`, and installs it to `~/.local/bin` (override with
 `LDG_BIN_DIR=<dir>`). Options:
 
@@ -19,13 +33,13 @@ Release binaries exist for `aarch64-apple-darwin` (macOS), `x86_64-unknown-linux
 another `ldg` comes first on your `PATH`, the script says so; the MCP server and hooks are registered with
 the path it installed either way.
 
-To install only the binary, by hand: download `ldg-<tag>-<target>.tar.gz` and its `.sha256` from the
+By hand: download `ldg-<tag>-<target>.tar.gz` and its `.sha256` from the
 [releases page](https://github.com/zubivan/local-delegate/releases), then:
 
 ```sh
 shasum -a 256 -c ldg-<tag>-<target>.tar.gz.sha256     # Linux: sha256sum -c
 tar -xzf ldg-<tag>-<target>.tar.gz
-install -m 0755 ldg-<tag>-<target>/ldg ~/.local/bin/
+ldg-<tag>-<target>/scripts/setup.sh --register --server-env --hooks   # or copy just ldg-<tag>-<target>/ldg to your PATH
 ```
 
 This does five things:

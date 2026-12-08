@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# One-shot setup for local delegation (macOS on Apple silicon, Linux x86_64/arm64).
-#   scripts/setup.sh                 install ldg from the GitHub release, pull models, create aliases
+# One-shot setup for local delegation (macOS on Apple silicon, Linux x86_64/arm64). Runs from a release
+# bundle (installs its ldg; see scripts/install.sh) or from a clone of the repository (downloads the release).
+#   scripts/setup.sh                 install ldg, pull models, create aliases
 #   scripts/setup.sh --from-source   ...building ldg from this checkout instead (needs Rust; installs to ~/.cargo/bin)
 #   scripts/setup.sh --version vX.Y.Z  ...installing that release (default: the version in Cargo.toml)
 #   scripts/setup.sh --register      ...and register the MCP server + symlink skills for all your projects
@@ -16,7 +17,11 @@ FAST=${LD_FAST:-qwen3.6:35b-a3b-coding-nvfp4}
 HANDOFF=${LD_HANDOFF:-qwen3.8:27b-dflash2-nvfp4}
 ARGS=("$@")
 REGISTER=0; SERVER_ENV=0; HOOKS=0; FROM_SOURCE=0
-VERSION="v$(sed -nE 's/^version = "(.*)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
+# A release bundle has the binary at its top and the skills in skills/; a clone has Cargo.toml and .claude/skills.
+BUNDLED=0; [[ -x "$ROOT/ldg" && ! -f "$ROOT/Cargo.toml" ]] && BUNDLED=1
+SKILLS="$ROOT/.claude/skills"; [[ $BUNDLED == 1 ]] && SKILLS="$ROOT/skills"
+VERSION=""
+[[ -f "$ROOT/Cargo.toml" ]] && VERSION="v$(sed -nE 's/^version = "(.*)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
 REPO=${LDG_REPO:-zubivan/local-delegate}
 BIN_DIR=${LDG_BIN_DIR:-$HOME/.local/bin}
 while (($#)); do
@@ -25,12 +30,12 @@ while (($#)); do
     --server-env) SERVER_ENV=1 ;;
     --hooks) HOOKS=1 ;;
     --from-source) FROM_SOURCE=1 ;;
-    --version) VERSION=${2:?--version needs a tag, e.g. v0.1.1}; shift ;;
+    --version) VERSION=${2:?--version needs a tag, e.g. v0.1.2}; shift; BUNDLED=0 ;;
     *) echo "unknown flag $1"; exit 2 ;;
   esac
   shift
 done
-[[ $VERSION == v* ]] || VERSION="v$VERSION"
+[[ -z $VERSION || $VERSION == v* ]] || VERSION="v$VERSION"
 
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 
@@ -77,10 +82,16 @@ say "ollama $ver (MLX models need >= 0.19)"
 
 mkdir -p "$HOME/.local/state"
 if [[ $FROM_SOURCE == 1 ]]; then
+  [[ -f "$ROOT/Cargo.toml" ]] || { echo "--from-source needs a clone of the repository"; exit 1; }
   command -v cargo >/dev/null || { echo "--from-source needs Rust: https://rustup.rs"; exit 1; }
   say "building ldg from source"
   cargo install --path "$ROOT" --locked --quiet
+elif [[ $BUNDLED == 1 ]]; then
+  mkdir -p "$BIN_DIR"
+  install -m 0755 "$ROOT/ldg" "$LD"
+  say "installed $("$LD" --version) to $LD"
 else
+  [[ -n $VERSION ]] || { echo "which release? pass --version vX.Y.Z"; exit 1; }
   case "$OS-$(uname -m)" in
     Darwin-arm64) TARGET=aarch64-apple-darwin ;;
     Linux-x86_64) TARGET=x86_64-unknown-linux-gnu ;;
@@ -169,7 +180,7 @@ if [[ $REGISTER == 1 ]]; then
   mkdir -p "$HOME/.local/state"
   say "linking skills into ~/.claude/skills (the repo stays the source of truth)"
   mkdir -p "$HOME/.claude/skills"
-  for d in "$ROOT"/.claude/skills/*/; do
+  for d in "$SKILLS"/*/; do
     n=$(basename "$d")
     if [[ -e "$HOME/.claude/skills/$n" && ! -L "$HOME/.claude/skills/$n" ]]; then
       echo "   skip $n: ~/.claude/skills/$n exists and is not a symlink"; continue

@@ -30,7 +30,8 @@ OS=$(uname -s)
 # where setup installed ldg (~/.local/bin from a release, ~/.cargo/bin from source; older snapshots: the latter)
 LD=$(cat "$SNAP/ldg-path" 2>/dev/null || echo "$HOME/.cargo/bin/ldg")
 INSTALLED=$LD
-[[ -x "$LD" ]] || LD="$ROOT/target/release/ldg"
+[[ -x "$LD" ]] || LD="$ROOT/ldg"                    # a release bundle
+[[ -x "$LD" ]] || LD="$ROOT/target/release/ldg"     # a clone
 if [[ -x "$LD" ]]; then
   say "removing ldg's hooks and status line from ~/.claude/settings.json"
   run "$LD" hooks uninstall
@@ -45,11 +46,11 @@ else
   run claude mcp remove --scope user local-delegate || true
 fi
 
-say "removing skill symlinks that point into this repo (and were not there before)"
+say "removing skill symlinks that point here (and were not there before)"
 for l in "$HOME"/.claude/skills/*; do
   [[ -L "$l" ]] || continue
   n=$(basename "$l")
-  [[ "$(readlink "$l")" == "$ROOT"/.claude/skills/* ]] || continue
+  case "$(readlink "$l")" in "$ROOT"/.claude/skills/*|"$ROOT"/skills/*) ;; *) continue ;; esac
   if grep -qx "$n" "$SNAP/skills.txt" 2>/dev/null; then echo "   keep $n (existed before)"; continue; fi
   run rm "$l" && echo "   $n"
 done
