@@ -1,5 +1,11 @@
 # Alias for unattended handoff runs (`ldg handoff`, MCP handoff_start): the most reliable model in
 # docs/benchmarks.md, even if slower. scripts/setup.sh substitutes {{MODEL}}.
 FROM {{MODEL}}
-# Keep the tag's own sampling (what the benchmark measured); only size the context to the compaction window.
+# Same PARAMETERs as ld-coder.Modelfile (what the benchmark measured). When the handoff model is also the
+# ld-coder base, identical parameters give one Ollama model id, so handoffs and interactive work share one
+# loaded runner instead of evicting each other.
 PARAMETER num_ctx 131072
+PARAMETER temperature 0.6
+PARAMETER top_p 0.95
+PARAMETER top_k 20
+PARAMETER presence_penalty 0

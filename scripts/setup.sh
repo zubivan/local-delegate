@@ -13,8 +13,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SMART=${LD_SMART:-qwen4:35b-a3b-dflash2-nvfp4}
 FAST=${LD_FAST:-qwen4:35b-a3b-dflash2-nvfp4}
-# Unattended handoff runs: slower (dense) but the only model that passed every agentic task.
-HANDOFF=${LD_HANDOFF:-qwen3.8:27b-dflash2-nvfp4}
+# Unattended handoff runs: the most reliable model in docs/benchmarks.md (currently the same as ld-coder).
+HANDOFF=${LD_HANDOFF:-qwen4:35b-a3b-dflash2-nvfp4}
 ARGS=("$@")
 REGISTER=0; SERVER_ENV=0; HOOKS=0; FROM_SOURCE=0
 # A release bundle has the binary at its top and the skills in skills/; a clone has Cargo.toml and .claude/skills.
@@ -79,11 +79,11 @@ else
 fi
 ver=$(curl -s localhost:11434/api/version | sed -E 's/.*"([0-9.]+)".*/\1/')
 say "ollama $ver"
-# The default ld-coder/ld-fast model (qwen4 dflash2) needs 0.40.22; older servers fail to pull or load it.
+# The default model (qwen4 dflash2) needs 0.40.22; older servers fail to pull or load it.
 min_ollama=0.40.22
-if [[ -z ${LD_SMART:-}${LD_FAST:-} && $(printf '%s\n' "$min_ollama" "$ver" | sort -V | head -1) != "$min_ollama" ]]; then
+if [[ -z ${LD_SMART:-}${LD_FAST:-}${LD_HANDOFF:-} && $(printf '%s\n' "$min_ollama" "$ver" | sort -V | head -1) != "$min_ollama" ]]; then
   echo "Ollama $ver is too old for the default models (needs $min_ollama+): update Ollama, or pick other models"
-  echo "with LD_SMART=<tag> LD_FAST=<tag> (choices: docs/benchmarks.md)"; exit 1
+  echo "with LD_SMART=<tag> LD_FAST=<tag> LD_HANDOFF=<tag> (choices: docs/benchmarks.md)"; exit 1
 fi
 
 mkdir -p "$HOME/.local/state"

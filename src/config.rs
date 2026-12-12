@@ -103,11 +103,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fast_and_coder_modelfiles_share_parameters() {
-        // Same base + same parameters = same Ollama model id = one loaded runner for both tiers.
+    fn alias_modelfiles_share_parameters() {
+        // Same base + same parameters = same Ollama model id = one loaded runner for every tier.
         let params = |m: &'static str| m.lines().filter(|l| l.starts_with("PARAMETER")).collect::<Vec<_>>();
-        assert_eq!(params(include_str!("../modelfiles/ld-fast.Modelfile")),
-                   params(include_str!("../modelfiles/ld-coder.Modelfile")));
+        let coder = params(include_str!("../modelfiles/ld-coder.Modelfile"));
+        assert_eq!(params(include_str!("../modelfiles/ld-fast.Modelfile")), coder);
+        assert_eq!(params(include_str!("../modelfiles/ld-handoff.Modelfile")), coder);
     }
 
     /// Build a Config with known values (avoids from_env which reads real env).
