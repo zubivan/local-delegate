@@ -7,24 +7,40 @@ See [docs/benchmarks.md](docs/benchmarks.md).
 <!-- RESULTS -->
 | Alias | Model | Agentic tasks (hidden tests) | 7 tasks took | Prefill / decode |
 |---|---|---|---|---|
-| `ld-coder` | qwen3.6:35b-a3b-coding-nvfp4 (MoE, 3B active) | 6/7 | **11 min** | 2,386 / 100 tok/s |
+| `ld-coder` | qwen4:35b-a3b-dflash2-nvfp4 (MoE, 3B active) | **7/7** (and 7/7 with `pi`) | **6 min** with `pi`, 11 min with `claude` | 880 / 78 tok/s |
 | `ld-handoff` | qwen3.8:27b-dflash2-nvfp4 (dense) | **7/7** | 29 min | 408 / 45 tok/s |
 
 Interactive delegation uses the fast model, since you review the diff anyway and a miss costs seconds; unattended handoffs use the model that got everything right.
 
-Hardware: **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26, Ollama 0.40.21** (MLX runner for `nvfp4`/`-mlx` tags, llama.cpp for GGUF). Numbers from `ldg bench` (`src/bench.rs`). Raw data in `bench/results/`. Each model ran alone on the GPU.
+Hardware: **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26, Ollama 0.40.21** (0.40.22 for the 2026-12-12 Qwen4 run) (MLX runner for `nvfp4`/`-mlx` tags, llama.cpp for GGUF). Numbers from `ldg bench` (`src/bench.rs`). Raw data in `bench/results/`. Each model ran alone on the GPU.
 
 ## Decision
 
 | Alias | Model | Why |
 |---|---|---|
-| `ld-coder` (`local_task`, `local_ask`) | **qwen3.6:35b-a3b-coding-nvfp4** | Fastest (7 agentic tasks in 11 min vs 26–41 min for the rest). Perfect tool calling, 5/5 at choosing delegation tools. Misses are fast and cheap to retry under supervision. |
+| `ld-coder` (`local_task`, `local_ask`) | **qwen4:35b-a3b-dflash2-nvfp4** | 14/14 agentic tasks across both harnesses (qwen3.6 coding: 12/14), executed the delegated plan, 5/5 at choosing delegation tools. Slower per token than qwen3.6 coding but needs fewer turns and a quarter of the input tokens, so tasks finish sooner. Needs Ollama 0.40.22+. See "Qwen4" below. |
 | `ld-handoff` (unattended `ldg handoff` runs) | **qwen3.8:27b-dflash2-nvfp4** | Only model to pass **all 7** agentic tasks; executed the delegated plan correctly. Dense and ~2.7× slower, irrelevant when nobody is waiting. |
-| `ld-fast` | qwen3.6:35b-a3b-coding-nvfp4 | Shares the loaded runner with `ld-coder` (same base, same `num_ctx`), so no reload. |
+| `ld-fast` | qwen4:35b-a3b-dflash2-nvfp4 | Same base as `ld-coder`. (Switching between the two aliases still reloads the model, ~3 s, on Ollama 0.40.22.) |
 
 `ldg handoff` / `handoff_start` default to `ld-handoff` when installed, `ld-coder` otherwise. Override with `LD_SMART`, `LD_FAST` and `LD_HANDOFF` in `scripts/setup.sh`.
 
 Worker harness for `local_task` and handoff: **pi with thinking off** (`pi+think-off`). See [harnesses.md](harnesses.md).
+
+## Qwen4 vs qwen3.6 coding (2026-12-12, `bench/results/2026-12-12-qwen4.json`)
+
+Both models ran through the same `ld-coder` Modelfile (`ld-coder-q36` = qwen3.6 coding with it), on Ollama 0.40.22, with the `claude` and `pi` harnesses.
+
+| Model | Prefill tok/s @1k / 8k / 24k | Decode tok/s | Tool calls | Quality | Agent `claude` | Agent `pi` | Input tokens (`claude`) | Delegation: tool choice / plan run |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **qwen4:35b-a3b-dflash2-nvfp4** | 675 / 880 / 1,459 | 77.7 | 7/10 ‡ | **4/4** | **7/7** in **676 s** | **7/7** in **356 s** | **250k** | **5/5** / **1/1** |
+| qwen3.6:35b-a3b-coding-nvfp4 | **2,293 / 2,415 / 1,980** | **93.8** | **10/10** | **4/4** | 6/7 in 973 s | 6/7 in 424 s | 1,052k | **5/5** / 0/1 |
+
+‡ Two of the three misses are grading bugs: `glob="crates/**/*.rs"` without `path`, and a `grep` before editing. The third (`run_tests` instead of `set_config`) is a real miss.
+
+* **Qwen4 finishes sooner despite slower tokens.** It takes fewer turns and re-reads far less context (250k input tokens vs 1,052k for the same 7 tasks), which outweighs 2.7× slower prefill on small prompts.
+* **qwen3.6 coding's misses were real bugs**: py-bugfix (nearest-rank percentile at `p=0`, again) and py-feature with `pi` (treated `#` without a preceding space as a comment).
+* **Use the dflash2 tag with Ollama 0.40.22+.** Plain `qwen4:35b-a3b-nvfp4` measured 1,681 prefill / 66 decode tok/s vs 1,786 / 71 for dflash2 in a quick check; dflash2 requires 0.40.22.
+* **Tool calls need a system prompt.** With a bare user prompt and thinking off, Qwen4 answered "I can't access files" instead of calling the tool; with any agent system prompt it called tools 3/3 at every thinking level. ldg's harnesses always send one.
 
 ## Results (2026-12-05, `bench/results/2026-12-05-full.json`)
 

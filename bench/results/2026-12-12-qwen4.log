@@ -1,0 +1,59 @@
+
+=== ld-coder @claude
+ speed: {"decode_tok_s":77.7,"load_s":4.4,"prefill_1000":{"tok_s":674.8,"tokens":1046,"ttft_s":1.55},"prefill_24000":{"tok_s":1459.3,"tokens":23762,"ttft_s":16.28},"prefill_8000":{"tok_s":880.1,"tokens":8028,"ttft_s":9.12}}
+ tools:   7/10 avg 1.2s
+   FAIL "In src/a.ts and src/b.ts replace the identifier foo_bar with fooBar (one occurrence in each)." -> ["grep({\"path\":\"src\",\"pattern\":\"foo_bar\"})"]
+   FAIL "Look for TODO comments in the Rust files under crates/." -> ["grep({\"glob\":\"crates/**/*.rs\",\"pattern\":\"TODO\"})"]
+   FAIL "Turn on telemetry=false just for this checkout, not globally." -> ["run_tests({\"verbose\":true})","grep({\"glob\":\"*\",\"pattern\":\"telemetry\"})"]
+ quality: {"extract-json":{"ok":true,"out_tokens":30,"secs":0.6},"passed":4,"review":{"ok":true,"out_tokens":172,"secs":2.8},"rust-fn":{"ok":true,"out_tokens":369,"secs":4.6},"total":4,"write-fn":{"ok":true,"out_tokens":140,"secs":1.5}}
+   agent explore              PASS    30s turns=11 in=  16235 out=  1463 status=success
+   agent py-bugfix            PASS    19s turns= 3 in=   8279 out=  1232 status=success
+   agent py-debug             PASS    81s turns=14 in=  64988 out=  4546 status=success
+   agent py-feature           PASS   377s turns=10 in=  63063 out= 22626 status=success
+   agent py-rename            PASS    50s turns=13 in=  30654 out=  2618 status=success
+   agent rs-feature           PASS    82s turns= 8 in=  44765 out=  5973 status=success
+   agent rs-refactor          PASS    38s turns= 6 in=  22919 out=  2548 status=success
+ agent:   7/7 in 676.0s
+   plan  handoff-ini-booking  PASS plan_ok=true shape_ok=true 125s
+ delegate: tool-choice 5/5  plans 1/1
+
+=== ld-coder @pi
+   agent explore              PASS    13s turns= 4 in=   9435 out=   574 status=success
+   agent py-bugfix            PASS    21s turns= 4 in=  12164 out=  1322 status=success
+   agent py-debug             PASS    81s turns=13 in=  75278 out=  4301 status=success
+   agent py-feature           PASS    92s turns= 9 in=  50423 out=  5270 status=success
+   agent py-rename            PASS    37s turns= 5 in=  16802 out=  2220 status=success
+   agent rs-feature           PASS    59s turns= 6 in=  26798 out=  3792 status=success
+   agent rs-refactor          PASS    54s turns= 8 in=  33497 out=  2851 status=success
+ agent:   7/7 in 356.0s
+
+=== ld-coder-q36 @claude
+ speed: {"decode_tok_s":93.8,"load_s":5.1,"prefill_1000":{"tok_s":2292.9,"tokens":1035,"ttft_s":0.45},"prefill_24000":{"tok_s":1980.4,"tokens":23751,"ttft_s":11.99},"prefill_8000":{"tok_s":2414.6,"tokens":8017,"ttft_s":3.32}}
+ tools:   10/10 avg 0.6s
+ quality: {"extract-json":{"ok":true,"out_tokens":25,"secs":0.4},"passed":4,"review":{"ok":true,"out_tokens":233,"secs":3.0},"rust-fn":{"ok":true,"out_tokens":338,"secs":3.9},"total":4,"write-fn":{"ok":true,"out_tokens":148,"secs":1.7}}
+   agent explore              PASS    20s turns=12 in=  22262 out=  1584 status=success
+   agent py-bugfix            FAIL    63s turns= 9 in=  55263 out=  5038 status=success
+   agent py-debug             PASS   405s turns=17 in= 219362 out= 33314 status=success
+   agent py-feature           PASS   212s turns=25 in= 439030 out= 16766 status=success
+   agent py-rename            PASS   168s turns=25 in= 208449 out= 13720 status=success
+   agent rs-feature           PASS    58s turns= 9 in=  50329 out=  4560 status=success
+   agent rs-refactor          PASS    48s turns=15 in=  57453 out=  3844 status=success
+ agent:   6/7 in 973.0s
+   plan  handoff-ini-booking  FAIL plan_ok=true shape_ok=true 42s
+ delegate: tool-choice 5/5  plans 0/1
+
+=== ld-coder-q36 @pi
+   agent explore              PASS    13s turns= 5 in=  13245 out=   940 status=success
+   agent py-bugfix            PASS    28s turns= 5 in=  21728 out=  2253 status=success
+   agent py-debug             PASS    83s turns=14 in= 104158 out=  6836 status=success
+   agent py-feature           FAIL    66s turns=11 in=  78224 out=  5285 status=success
+   agent py-rename            PASS    53s turns= 7 in=  37979 out=  4460 status=success
+   agent rs-feature           PASS   137s turns=11 in= 106813 out= 10874 status=success
+   agent rs-refactor          PASS    45s turns=11 in=  84934 out=  3404 status=success
+ agent:   6/7 in 424.0s
+
+model                                        pf@8k t/s   dec t/s   tools quality   agent  agent s    in tok delegate
+ld-coder @claude                                   880      77.7    7/10     4/4     7/7      676      250k      6/6
+ld-coder @pi                                         -         -       -       -     7/7      356      224k        -
+ld-coder-q36 @claude                              2415      93.8   10/10     4/4     6/7      973     1052k      5/6
+ld-coder-q36 @pi                                     -         -       -       -     6/7      424      447k        -

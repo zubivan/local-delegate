@@ -11,8 +11,8 @@
 # Override models: LD_SMART=<tag> LD_FAST=<tag> LD_HANDOFF=<tag> scripts/setup.sh (choices: docs/benchmarks.md)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SMART=${LD_SMART:-qwen3.6:35b-a3b-coding-nvfp4}
-FAST=${LD_FAST:-qwen3.6:35b-a3b-coding-nvfp4}
+SMART=${LD_SMART:-qwen4:35b-a3b-dflash2-nvfp4}
+FAST=${LD_FAST:-qwen4:35b-a3b-dflash2-nvfp4}
 # Unattended handoff runs: slower (dense) but the only model that passed every agentic task.
 HANDOFF=${LD_HANDOFF:-qwen3.8:27b-dflash2-nvfp4}
 ARGS=("$@")
@@ -78,7 +78,13 @@ else
   fi
 fi
 ver=$(curl -s localhost:11434/api/version | sed -E 's/.*"([0-9.]+)".*/\1/')
-say "ollama $ver (MLX models need >= 0.19)"
+say "ollama $ver"
+# The default ld-coder/ld-fast model (qwen4 dflash2) needs 0.40.22; older servers fail to pull or load it.
+min_ollama=0.40.22
+if [[ -z ${LD_SMART:-}${LD_FAST:-} && $(printf '%s\n' "$min_ollama" "$ver" | sort -V | head -1) != "$min_ollama" ]]; then
+  echo "Ollama $ver is too old for the default models (needs $min_ollama+): update Ollama, or pick other models"
+  echo "with LD_SMART=<tag> LD_FAST=<tag> (choices: docs/benchmarks.md)"; exit 1
+fi
 
 mkdir -p "$HOME/.local/state"
 if [[ $FROM_SOURCE == 1 ]]; then
