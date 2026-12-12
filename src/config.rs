@@ -102,6 +102,14 @@ impl Config {
 mod tests {
     use super::*;
 
+    #[test]
+    fn fast_and_coder_modelfiles_share_parameters() {
+        // Same base + same parameters = same Ollama model id = one loaded runner for both tiers.
+        let params = |m: &'static str| m.lines().filter(|l| l.starts_with("PARAMETER")).collect::<Vec<_>>();
+        assert_eq!(params(include_str!("../modelfiles/ld-fast.Modelfile")),
+                   params(include_str!("../modelfiles/ld-coder.Modelfile")));
+    }
+
     /// Build a Config with known values (avoids from_env which reads real env).
     fn cfg() -> Config {
         Config {

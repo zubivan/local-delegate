@@ -20,7 +20,7 @@ Hardware: **M5 Pro (16-core GPU), 48 GB unified memory, macOS 26, Ollama 0.40.21
 |---|---|---|
 | `ld-coder` (`local_task`, `local_ask`) | **qwen4:35b-a3b-dflash2-nvfp4** | 14/14 agentic tasks across both harnesses (qwen3.6 coding: 12/14), executed the delegated plan, 5/5 at choosing delegation tools. Slower per token than qwen3.6 coding but needs fewer turns and a quarter of the input tokens, so tasks finish sooner. Needs Ollama 0.40.22+. See "Qwen4" below. |
 | `ld-handoff` (unattended `ldg handoff` runs) | **qwen3.8:27b-dflash2-nvfp4** | Only model to pass **all 7** agentic tasks; executed the delegated plan correctly. Dense and ~2.7× slower, irrelevant when nobody is waiting. |
-| `ld-fast` | qwen4:35b-a3b-dflash2-nvfp4 | Same base as `ld-coder`. (Switching between the two aliases still reloads the model, ~3 s, on Ollama 0.40.22.) |
+| `ld-fast` | qwen4:35b-a3b-dflash2-nvfp4 | Same base and same Modelfile parameters as `ld-coder`, so both are one Ollama model id and share the loaded runner (a differing parameter, even temperature, made each switch reload it for ~3–4 s). |
 
 `ldg handoff` / `handoff_start` default to `ld-handoff` when installed, `ld-coder` otherwise. Override with `LD_SMART`, `LD_FAST` and `LD_HANDOFF` in `scripts/setup.sh`.
 

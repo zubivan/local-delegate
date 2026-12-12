@@ -13,7 +13,7 @@ def parse_ini(text: str) -> dict:
     Rules:
     - Blank lines and lines whose first non-space char is ';' or '#' are ignored.
     - '[name]' starts a section; surrounding whitespace in the name is stripped.
-      Keys before any section go in section "" (empty string).
+      Keys before any section go in section "" (empty string), which exists only if there are such keys.
     - 'key = value' or 'key: value' (first '=' or ':' wins). Key and value are stripped.
       Keys are case-insensitive: store them lower-cased.
     - Values wrapped in matching double quotes have the quotes removed (inner text kept verbatim).

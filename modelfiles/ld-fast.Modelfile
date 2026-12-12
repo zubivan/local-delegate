@@ -1,7 +1,11 @@
 # Alias for the "fast" tier: quick one-shot jobs and Claude Code's background/"haiku" calls.
 FROM {{MODEL}}
-# Same num_ctx as ld-coder: when both aliases share a base model, Ollama reuses the loaded runner instead of
-# reloading it (a different num_ctx forces a reload, and with OLLAMA_MAX_LOADED_MODELS=1 they would thrash).
+# Keep every PARAMETER identical to ld-coder.Modelfile. With the same base and the same parameters both aliases
+# get the same model id, and Ollama serves them from one loaded runner. Any difference (num_ctx, even just
+# temperature) makes a separate model: each switch then reloads it (~3-4 s), and with OLLAMA_MAX_LOADED_MODELS=1
+# the two tiers thrash. local_ask sets its own temperature per request, so the tier needs no sampling of its own.
 PARAMETER num_ctx 131072
-PARAMETER temperature 0.4
+PARAMETER temperature 0.6
+PARAMETER top_p 0.95
+PARAMETER top_k 20
 PARAMETER presence_penalty 0

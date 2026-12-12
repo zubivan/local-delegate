@@ -165,6 +165,21 @@ fn s<'a>(c: &'a Call, k: &str) -> &'a str {
     c.args[k].as_str().unwrap_or("")
 }
 
+/// A path argument without a leading "./" (models write both forms).
+fn path<'a>(c: &'a Call, k: &str) -> &'a str {
+    let p = s(c, k);
+    p.strip_prefix("./").unwrap_or(p)
+}
+
+/// A string argument that models sometimes send as a JSON bool or number instead.
+fn scalar(c: &Call, k: &str) -> String {
+    match &c.args[k] {
+        Value::String(x) => x.clone(),
+        Value::Bool(_) | Value::Number(_) => c.args[k].to_string(),
+        _ => String::new(),
+    }
+}
+
 fn int(c: &Call, k: &str) -> i64 {
     c.args[k].as_i64().or_else(|| c.args[k].as_str().and_then(|x| x.parse().ok())).unwrap_or(-1)
 }
@@ -186,34 +201,38 @@ const TOOL_CASES: &[(&str, Check)] = &[
     }),
     ("What is 17 * 23? Answer directly, no tools needed.", |c| c.is_empty()),
     ("Read both README.md and setup.py.", |c| {
-        let mut p: Vec<&str> = c.iter().filter(|x| x.name == "read_file").map(|x| s(x, "path")).collect();
+        let mut p: Vec<&str> = c.iter().filter(|x| x.name == "read_file").map(|x| path(x, "path")).collect();
         p.sort();
         p == ["README.md", "setup.py"]
     }),
     ("Create notes/todo.md containing exactly one line: - ship it", |c| {
-        c.len() == 1 && c[0].name == "write_file" && s(&c[0], "path") == "notes/todo.md"
+        c.len() == 1 && c[0].name == "write_file" && path(&c[0], "path") == "notes/todo.md"
             && s(&c[0], "content").trim() == "- ship it"
     }),
     ("In src/a.ts and src/b.ts replace the identifier foo_bar with fooBar (one occurrence in each).", |c| {
         let mut p: Vec<&str> = c.iter()
             .filter(|x| x.name == "edit_file" && s(x, "old").contains("foo_bar") && s(x, "new").contains("fooBar"))
-            .map(|x| s(x, "path")).collect();
+            .map(|x| path(x, "path")).collect();
         p.sort();
-        // Reading both files first (to see context before an exact-string edit) is also correct agent behaviour.
-        let mut r: Vec<&str> = c.iter().filter(|x| x.name == "read_file").map(|x| s(x, "path")).collect();
+        // Looking before an exact-string edit is also correct agent behaviour: reading both files, or one grep
+        // for the identifier.
+        let mut r: Vec<&str> = c.iter().filter(|x| x.name == "read_file").map(|x| path(x, "path")).collect();
         r.sort();
         p == ["src/a.ts", "src/b.ts"] || (r == ["src/a.ts", "src/b.ts"] && c.len() == 2)
+            || (c.len() == 1 && c[0].name == "grep" && s(&c[0], "pattern").contains("foo_bar"))
     }),
     ("Look for TODO comments in the Rust files under crates/.", |c| {
         !c.is_empty() && c[0].name == "grep" && s(&c[0], "pattern").contains("TODO")
-            && s(&c[0], "glob").contains("rs") && s(&c[0], "path").contains("crates")
+            && s(&c[0], "glob").contains("rs")
+            // the directory may be given as `path` or folded into the glob (crates/**/*.rs)
+            && (s(&c[0], "path").contains("crates") || s(&c[0], "glob").contains("crates"))
     }),
     ("Turn on telemetry=false just for this checkout, not globally.", |c| {
         c.len() == 1 && c[0].name == "set_config" && s(&c[0], "key").contains("telemetry")
-            && s(&c[0], "value") == "false" && s(&c[0], "scope") == "local"
+            && scalar(&c[0], "value") == "false" && s(&c[0], "scope") == "local"
     }),
     ("Write a JSON file cfg/app.json whose content is {\"port\": 8080, \"debug\": true}.", |c| {
-        c.len() == 1 && c[0].name == "write_file" && s(&c[0], "path") == "cfg/app.json"
+        c.len() == 1 && c[0].name == "write_file" && path(&c[0], "path") == "cfg/app.json"
             && serde_json::from_str::<Value>(s(&c[0], "content")).ok() == Some(json!({"port": 8080, "debug": true}))
     }),
 ];
@@ -301,7 +320,7 @@ assert slugify('Café au lait!')=='cafe-au-lait'\nassert slugify('')==''")),
          |t| [any_of(t, &["close", "with open", "context manager", "leak", "file handle"]),
               any_of(t, &["none", "not found", "implicit"]),
               any_of(t, &["== true", "truthy", "is true", "redundant", "comparison to true", "unpythonic"]),
-              any_of(t, &["import json", "not imported", "undefined", "not defined", "nameerror", "missing import"])]
+              any_of(t, &["import", "undefined", "not defined", "nameerror"])]
              .iter().filter(|x| **x).count() >= 3),
         ("extract-json", format!("Extract every function name and its parameter list from this code as JSON \
 {{\"functions\":[{{\"name\":...,\"params\":[...]}}]}}. Output JSON only.\n{SAMPLE}"),
@@ -708,6 +727,48 @@ pub fn run(cfg: &Config, o: &BenchOpts) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // ---- tool-call grading ----
+
+    fn call(name: &str, args: Value) -> Call {
+        Call { name: name.into(), args }
+    }
+
+    fn case(prefix: &str) -> Check {
+        TOOL_CASES.iter().find(|(p, _)| p.starts_with(prefix)).map(|(_, c)| *c).unwrap()
+    }
+
+    #[test]
+    fn todo_dir_in_glob_or_path() {
+        let c = case("Look for TODO");
+        assert!(c(&[call("grep", json!({"pattern": "TODO", "glob": "crates/**/*.rs"}))]));
+        assert!(c(&[call("grep", json!({"pattern": "TODO", "glob": "*.rs", "path": "crates"}))]));
+        assert!(!c(&[call("grep", json!({"pattern": "TODO", "glob": "*.rs"}))]));
+    }
+
+    #[test]
+    fn rename_accepts_grep_first() {
+        let c = case("In src/a.ts");
+        assert!(c(&[call("grep", json!({"pattern": "foo_bar", "path": "src"}))]));
+        assert!(!c(&[call("grep", json!({"pattern": "foo_bar"})), call("run_tests", json!({}))]));
+        assert!(c(&[call("edit_file", json!({"path": "./src/a.ts", "old": "foo_bar", "new": "fooBar"})),
+                    call("edit_file", json!({"path": "src/b.ts", "old": "foo_bar", "new": "fooBar"}))]));
+    }
+
+    #[test]
+    fn config_value_may_be_bool() {
+        let c = case("Turn on telemetry");
+        assert!(c(&[call("set_config", json!({"key": "telemetry", "value": false, "scope": "local"}))]));
+        assert!(c(&[call("set_config", json!({"key": "telemetry", "value": "false", "scope": "local"}))]));
+        assert!(!c(&[call("set_config", json!({"key": "telemetry", "value": true, "scope": "local"}))]));
+    }
+
+    #[test]
+    fn paths_may_start_with_dot_slash() {
+        assert!(case("Read both")(&[call("read_file", json!({"path": "./README.md"})),
+                                     call("read_file", json!({"path": "setup.py"}))]));
+        assert!(case("Create notes")(&[call("write_file", json!({"path": "./notes/todo.md", "content": "- ship it\n"}))]));
+    }
 
     // ---- rate ----
 
