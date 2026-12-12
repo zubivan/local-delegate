@@ -248,6 +248,7 @@ pub fn install(settings: &Path, exe: &Path, statusline: bool) -> Result<String> 
     let mut added = vec![];
     if !v["hooks"].is_object() { v["hooks"] = json!({}); }
     let migrated = migrate_commands(&mut v);
+    let repointed = repoint_commands(&mut v, &exe);
     for (event, matcher, cmd, timeout) in entries {
         let list = v["hooks"][event].as_array().cloned().unwrap_or_default();
         let present = list.iter().any(|g| g["hooks"].as_array().into_iter().flatten()
@@ -263,6 +264,9 @@ pub fn install(settings: &Path, exe: &Path, statusline: bool) -> Result<String> 
     let mut msg = format!("hooks added: {}", if added.is_empty() { "none (already present)".into() } else { added.join(", ") });
     if migrated > 0 {
         msg += &format!("; {migrated} command(s) moved to the new names (`ldg hooks run ...`, `ldg hooks statusline`)");
+    }
+    if repointed > 0 {
+        msg += &format!("; {repointed} command(s) now run {exe}");
     }
     if statusline {
         let cur = v["statusLine"]["command"].as_str().map(String::from);
@@ -329,6 +333,38 @@ fn migrate_commands(v: &mut Value) -> usize {
         }
     }
     if let Some(new) = v["statusLine"]["command"].as_str().and_then(renamed) {
+        v["statusLine"]["command"] = new.into();
+        n += 1;
+    }
+    n
+}
+
+/// `c` with the ldg binary that runs it replaced by `exe`, when it is an ldg hook or status line command
+/// (`<prefix><path>/ldg hooks run ...` or `... hooks statusline`) that runs another binary; None otherwise.
+/// Everything around the binary (a chained status line, the arguments) is kept.
+fn repointed(c: &str, exe: &str) -> Option<String> {
+    let at = c.rfind(" hooks run ").or_else(|| c.trim_end().ends_with(" hooks statusline").then(|| c.trim_end().len() - " hooks statusline".len()))?;
+    let start = c[..at].rfind(' ').map_or(0, |i| i + 1);
+    let prog = &c[start..at];
+    let is_ldg = Path::new(prog).file_name().is_some_and(|f| f == "ldg");
+    (is_ldg && prog != exe).then(|| format!("{}{exe}{}", &c[..start], &c[at..]))
+}
+
+/// Point ldg's hook and status line commands at `exe`, the binary being installed: after a move (say, from a
+/// cargo install to a release) they would otherwise keep running the old one. Returns how many changed.
+fn repoint_commands(v: &mut Value, exe: &str) -> usize {
+    let mut n = 0;
+    if let Some(events) = v["hooks"].as_object_mut() {
+        for groups in events.values_mut().filter_map(|g| g.as_array_mut()) {
+            for h in groups.iter_mut().filter_map(|g| g["hooks"].as_array_mut()).flatten() {
+                if let Some(new) = h["command"].as_str().and_then(|c| repointed(c, exe)) {
+                    h["command"] = new.into();
+                    n += 1;
+                }
+            }
+        }
+    }
+    if let Some(new) = v["statusLine"]["command"].as_str().and_then(|c| repointed(c, exe)) {
         v["statusLine"]["command"] = new.into();
         n += 1;
     }
@@ -904,5 +940,35 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
         assert_eq!(v["statusLine"]["command"], "mine.sh");
         assert!(renamed("/x/ldg hooks run guard").is_none() && renamed("/x/ldg hooks statusline").is_none());
+    }
+
+    #[test]
+    fn install_points_existing_hooks_at_the_new_binary() {
+        let d = crate::test_dir("hooks-repoint");
+        let f = d.join("settings.json");
+        std::fs::write(&f, r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/old/.cargo/bin/ldg hooks run guard"}]}],
+            "PreCompact": [{"hooks": [{"type": "command", "command": "/old/ldg hook pre-compact"}]}],
+            "PostToolUse": [{"hooks": [{"type": "command", "command": "/opt/notldg hooks run guard"}]}]},
+            "statusLine": {"type": "command", "command": "LDG_STATUSLINE_CHAIN='mine.sh' /old/.cargo/bin/ldg hooks statusline"}}"#).unwrap();
+        let msg = install(&f, Path::new("/new/bin/ldg"), true).unwrap();
+        assert!(msg.contains("3 command(s) now run /new/bin/ldg"), "{msg}");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 1, "repointed, not duplicated");
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "/new/bin/ldg hooks run guard");
+        assert_eq!(v["hooks"]["PreCompact"][0]["hooks"][0]["command"], "/new/bin/ldg hooks run pre-compact");
+        assert_eq!(v["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "/opt/notldg hooks run guard", "not ours");
+        assert_eq!(v["statusLine"]["command"], "LDG_STATUSLINE_CHAIN='mine.sh' /new/bin/ldg hooks statusline");
+        // a second install changes nothing
+        let msg = install(&f, Path::new("/new/bin/ldg"), true).unwrap();
+        assert!(!msg.contains("now run"), "{msg}");
+    }
+
+    #[test]
+    fn repointed_only_touches_ldg_binaries() {
+        assert_eq!(repointed("ldg hooks run guard", "/b/ldg").as_deref(), Some("/b/ldg hooks run guard"));
+        assert_eq!(repointed("/b/ldg hooks run guard", "/b/ldg"), None);
+        assert_eq!(repointed("/a/ldg-dev hooks run guard", "/b/ldg"), None);
+        assert_eq!(repointed("/a/ldg statusline-other", "/b/ldg"), None);
+        assert_eq!(repointed("echo hi", "/b/ldg"), None);
     }
 }
