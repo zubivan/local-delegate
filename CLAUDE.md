@@ -4,7 +4,7 @@ Rust tooling (`ldg`) that lets Claude delegate to local Ollama models on the ben
 (Apple M5 Pro, 48 GB). See README.md for the architecture and docs/ for research and benchmark results.
 
 ## Working rules for this repo
-- Tooling is Rust (`src/`). Keep dependencies minimal (anyhow, clap, serde + serde_json, ureq, glob). No Python.
+- Tooling is Rust (`src/`). Keep dependencies minimal (anyhow, clap, glob, serde_json, ureq). No Python.
 - After each working milestone, commit; first run `cargo test --release` and `cargo build --release` (no warnings).
 - New fixtures: validate hidden tests against a reference solution (must fail on the original repo, pass on a
 correct fix). Skill: `evaluate-local-model`.
