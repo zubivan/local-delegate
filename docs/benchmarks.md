@@ -42,6 +42,21 @@ Both models ran through the same `ld-coder` Modelfile (`ld-coder-q36` = qwen3.6 
 * **Use the dflash2 tag with Ollama 0.40.22+.** Plain `qwen4:35b-a3b-nvfp4` measured 1,681 prefill / 66 decode tok/s vs 1,786 / 71 for dflash2 in a quick check; dflash2 requires 0.40.22.
 * **Tool calls need a system prompt.** With a bare user prompt and thinking off, Qwen4 answered "I can't access files" instead of calling the tool; with any agent system prompt it called tools 3/3 at every thinking level. ldg's harnesses always send one.
 
+### Follow-up: fixed grading, repeats, and the handoff model (2026-12-12)
+
+After the grading fixes in `src/bench.rs` and the `py-feature` docstring clarification (`bench/results/2026-12-12-tools-rescore.json`, `-pyfeature.json`, `-handoff-agent.json`, `-handoff-delegate.json`):
+
+* **Tool calls, re-scored:** Qwen4 9/10 (the one miss is real: `run_tests` instead of `set_config`), qwen3.6 coding 10/10.
+* **py-feature re-run:** Qwen4 passed with both harnesses; qwen3.6 coding passed with `claude` and failed with `pi` (its edit hit the 16k output limit).
+* **Handoff candidates, `pi` harness, every task twice:**
+
+| Model | Agentic tasks (2 runs) | Time per 7-task pass | Input tokens | Delegation: tool choice | Delegation: plan run |
+|---|---:|---:|---:|---:|---:|
+| **qwen4:35b-a3b-dflash2-nvfp4** (`ld-coder`) | **14/14** | **345 s** | **309k** | **5/5** | **1/1** (181 s) |
+| qwen3.8:27b-dflash2-nvfp4 (`ld-handoff`) | 13/14 (py-bugfix run 1) | 1,259 s | 524k | 3/5 | **1/1** (314 s) |
+
+qwen3.8 chose `local_task` in read mode for the rename (should be edit) and delegated the event-sourcing design question instead of answering it.
+
 ## Results (2026-12-05, `bench/results/2026-12-05-full.json`)
 
 | Model | Prefill tok/s @8k | Decode tok/s | Tool calls | Quality | Agentic tasks | Agent time (s) | Delegation: tool choice | Delegation: plan run |

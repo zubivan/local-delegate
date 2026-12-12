@@ -1,0 +1,82 @@
+{
+  "ld-coder @claude": {
+    "agent": {
+      "harness": "claude",
+      "in_tokens_per_pass": 128759,
+      "passed": 1,
+      "py-feature": {
+        "denials": [],
+        "in_tokens": 128759,
+        "ok": true,
+        "out_tokens": 13171,
+        "secs": 226.0,
+        "status": "success",
+        "turns": 11,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1797097466773606000"
+      },
+      "repeat": 1,
+      "total": 1,
+      "total_secs": 226.0
+    }
+  },
+  "ld-coder @pi": {
+    "agent": {
+      "harness": "pi",
+      "in_tokens_per_pass": 42043,
+      "passed": 1,
+      "py-feature": {
+        "denials": [],
+        "in_tokens": 42043,
+        "ok": true,
+        "out_tokens": 6051,
+        "secs": 103.0,
+        "status": "success",
+        "turns": 7,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1797097693378892000"
+      },
+      "repeat": 1,
+      "total": 1,
+      "total_secs": 103.0
+    }
+  },
+  "qwen3.6:35b-a3b-coding-nvfp4 @claude": {
+    "agent": {
+      "harness": "claude",
+      "in_tokens_per_pass": 104198,
+      "passed": 1,
+      "py-feature": {
+        "denials": [],
+        "in_tokens": 104198,
+        "ok": true,
+        "out_tokens": 6817,
+        "secs": 90.0,
+        "status": "success",
+        "turns": 14,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1797097796930659000"
+      },
+      "repeat": 1,
+      "total": 1,
+      "total_secs": 90.0
+    }
+  },
+  "qwen3.6:35b-a3b-coding-nvfp4 @pi": {
+    "agent": {
+      "harness": "pi",
+      "in_tokens_per_pass": 156938,
+      "passed": 0,
+      "py-feature": {
+        "denials": [],
+        "in_tokens": 156938,
+        "ok": false,
+        "out_tokens": 43487,
+        "secs": 514.0,
+        "status": "truncated",
+        "turns": 10,
+        "workdir": "/var/folders/m0/7mk6j4z17g94xlkrlf6xqtcm0000gn/T/ld-agent-py-feature-1797097887707832000"
+      },
+      "repeat": 1,
+      "total": 1,
+      "total_secs": 514.0
+    }
+  }
+}

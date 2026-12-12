@@ -1,0 +1,90 @@
+### step 1: tools rescore
+
+=== ld-coder
+ tools:   9/10 avg 1.3s
+   FAIL "Turn on telemetry=false just for this checkout, not globally." -> ["grep({\"glob\":\"*\",\"pattern\":\"telemetry\"})","run_tests({\"filter\":\"__nonexistent__\",\"verbose\":false})"]
+
+=== qwen3.6:35b-a3b-coding-nvfp4
+ tools:   10/10 avg 1.1s
+
+model                                        pf@8k t/s   dec t/s   tools quality   agent  agent s    in tok delegate
+ld-coder                                             -         -    9/10       -       -        -         -        -
+qwen3.6:35b-a3b-coding-nvfp4                         -         -   10/10       -       -        -         -        -
+### step 2: py-feature
+
+=== ld-coder @claude
+   agent py-feature           PASS   226s turns=11 in= 128759 out= 13171 status=success
+ agent:   1/1 in 226.0s
+
+=== ld-coder @pi
+   agent py-feature           PASS   103s turns= 7 in=  42043 out=  6051 status=success
+ agent:   1/1 in 103.0s
+
+=== qwen3.6:35b-a3b-coding-nvfp4 @claude
+   agent py-feature           PASS    90s turns=14 in= 104198 out=  6817 status=success
+ agent:   1/1 in 90.0s
+
+=== qwen3.6:35b-a3b-coding-nvfp4 @pi
+   agent py-feature           FAIL   514s turns=10 in= 156938 out= 43487 status=truncated
+         [ldg: the worker's last response hit the output limit (16000 tokens) and was cut off: what it was writing, usually one very large edit, was lost. Make the change as several smaller edits.]  I have two issues. Let me debug them:
+ agent:   0/1 in 514.0s
+
+model                                        pf@8k t/s   dec t/s   tools quality   agent  agent s    in tok delegate
+ld-coder @claude                                     -         -       -       -     1/1      226      128k        -
+ld-coder @pi                                         -         -       -       -     1/1      103       42k        -
+qwen3.6:35b-a3b-coding-nvfp4 @claude                 -         -       -       -     1/1       90      104k        -
+qwen3.6:35b-a3b-coding-nvfp4 @pi                     -         -       -       -     0/1      514      156k        -
+### step 3a: handoff agent (pi, x2)
+
+=== ld-handoff @pi
+   agent explore              PASS    49s turns= 5 in=  12695 out=  2276 status=success run=1
+   agent explore              PASS    39s turns= 4 in=  12455 out=  1443 status=success run=2
+   agent py-bugfix            FAIL    42s turns= 4 in=  12610 out=  1674 status=success run=1
+   agent py-bugfix            PASS    37s turns= 4 in=  12998 out=  1530 status=success run=2
+   agent py-debug             PASS   104s turns= 8 in=  41801 out=  4546 status=success run=1
+   agent py-debug             PASS   123s turns= 8 in=  46957 out=  5675 status=success run=2
+   agent py-feature           PASS   504s turns=19 in= 269638 out= 18875 status=success run=1
+   agent py-feature           PASS   227s turns= 6 in=  45783 out=  8146 status=success run=2
+   agent py-rename            PASS    79s turns= 5 in=  21272 out=  3500 status=success run=1
+   agent py-rename            PASS    89s turns= 5 in=  24211 out=  4138 status=success run=2
+   agent rs-feature           PASS   572s turns=15 in= 270846 out= 20506 status=success run=1
+   agent rs-feature           PASS   328s turns=13 in= 142020 out= 11738 status=success run=2
+   agent rs-refactor          PASS   143s turns= 9 in=  60671 out=  6067 status=success run=1
+   agent rs-refactor          PASS   184s turns=10 in=  74933 out=  6738 status=success run=2
+ agent:   13/14 in 1259.0s
+
+=== ld-coder @pi
+   agent explore              PASS    25s turns= 5 in=  13475 out=   582 status=success run=1
+   agent explore              PASS    12s turns= 4 in=   9731 out=   548 status=success run=2
+   agent py-bugfix            PASS    27s turns= 6 in=  19100 out=  1449 status=success run=1
+   agent py-bugfix            PASS    22s turns= 5 in=  14815 out=  1533 status=success run=2
+   agent py-debug             PASS    43s turns= 6 in=  20781 out=  2563 status=success run=1
+   agent py-debug             PASS    38s turns= 9 in=  32808 out=  2564 status=success run=2
+   agent py-feature           PASS    88s turns= 9 in=  53281 out=  5643 status=success run=1
+   agent py-feature           PASS   114s turns=27 in= 220368 out=  7148 status=success run=2
+   agent py-rename            PASS    71s turns=14 in=  67191 out=  3248 status=success run=1
+   agent py-rename            PASS    26s turns= 6 in=  20163 out=  1503 status=success run=2
+   agent rs-feature           PASS   104s turns= 9 in=  58418 out=  7283 status=success run=1
+   agent rs-feature           PASS    51s turns= 6 in=  26891 out=  3739 status=success run=2
+   agent rs-refactor          PASS    38s turns= 9 in=  36506 out=  2451 status=success run=1
+   agent rs-refactor          PASS    31s turns= 7 in=  26314 out=  2052 status=success run=2
+ agent:   14/14 in 345.0s
+
+model                                        pf@8k t/s   dec t/s   tools quality   agent  agent s    in tok delegate
+ld-coder @pi                                         -         -       -       -   14/14      345      309k        -
+ld-handoff @pi                                       -         -       -       -   13/14     1259      524k        -
+### step 3b: handoff delegate
+
+=== ld-handoff
+   plan  handoff-ini-booking  PASS plan_ok=true shape_ok=true 314s
+ delegate: tool-choice 3/5  plans 1/1
+   FAIL "Rename the function get_usr to get_user everywhere in the repo and mak" -> ["local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Find every occurrence of the identifier \\\"get_usr\\\" in the repository. Report:\\n1. The exact file paths and line numbe)"]
+   FAIL "We need to choose between event sourcing and a CRUD model for the new " -> ["local_task({\"cwd\":\"/work/repo\",\"mode\":\"read\",\"task\":\"Explore this repo to inform a decision between event sourcing and a CRUD model for a new billing service. Report conci)"]
+
+=== ld-coder
+   plan  handoff-ini-booking  PASS plan_ok=true shape_ok=true 181s
+ delegate: tool-choice 5/5  plans 1/1
+
+model                                        pf@8k t/s   dec t/s   tools quality   agent  agent s    in tok delegate
+ld-coder                                             -         -       -       -       -        -         -      6/6
+ld-handoff                                           -         -       -       -       -        -         -      4/6
